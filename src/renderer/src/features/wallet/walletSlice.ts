@@ -1,0 +1,354 @@
+import { createSlice, type PayloadAction } from '@reduxjs/toolkit'
+import type {
+  WalletPortfolioSnapshot,
+  WalletRuntimeStatus
+} from '../../../../shared/wallet'
+import type { WalletAssetCatalog } from '../../../../shared/assets'
+import { customAssetToWalletAsset, walletAssets } from './assets'
+import type {
+  AssetId,
+  AssetSort,
+  NetworkId,
+  WalletAsset,
+  WalletTransaction
+} from './types'
+import { getNetworkFiatBalance, resolvePreferredNetwork } from './walletMath'
+
+export interface WalletState {
+  assets: WalletAsset[]
+  selectedAssetId: AssetId
+  selectedNetworks: Partial<Record<AssetId, NetworkId>>
+  search: string
+  sort: AssetSort
+  onlyWithBalance: boolean
+  hiddenAssetIds: AssetId[]
+  assetCatalogLoaded: boolean
+  assetCatalogProfileId: string | null
+  runtimeStatus: WalletRuntimeStatus | null
+  runtimeLoading: boolean
+  runtimeError: string | null
+  portfolioRefreshing: boolean
+}
+
+const initialAsset = walletAssets[0]
+
+function compareMergedTransactions(
+  left: WalletTransaction,
+  right: WalletTransaction
+): number {
+  const leftPending = left.status === 'pending'
+  const rightPending = right.status === 'pending'
+  if (leftPending !== rightPending) return leftPending ? -1 : 1
+  return right.timestamp.localeCompare(left.timestamp)
+}
+
+const initialState: WalletState = {
+  assets: structuredClone(walletAssets),
+  selectedAssetId: initialAsset.id,
+  selectedNetworks: {},
+  search: '',
+  sort: 'default',
+  onlyWithBalance: false,
+  hiddenAssetIds: [],
+  assetCatalogLoaded: false,
+  assetCatalogProfileId: null,
+  runtimeStatus: null,
+  runtimeLoading: true,
+  runtimeError: null,
+  portfolioRefreshing: false
+}
+
+const walletSlice = createSlice({
+  name: 'wallet',
+  initialState,
+  reducers: {
+    selectAsset(state, action: PayloadAction<AssetId>) {
+      state.selectedAssetId = action.payload
+    },
+    selectNetwork(
+      state,
+      action: PayloadAction<{ assetId: AssetId; networkId: NetworkId }>
+    ) {
+      state.selectedNetworks[action.payload.assetId] = action.payload.networkId
+      const asset = state.assets.find(
+        (candidate) => candidate.id === action.payload.assetId
+      )
+      if (asset) asset.lastUsedNetwork = action.payload.networkId
+    },
+    setSearch(state, action: PayloadAction<string>) {
+      state.search = action.payload
+    },
+    setSort(state, action: PayloadAction<AssetSort>) {
+      state.sort = action.payload
+    },
+    setOnlyWithBalance(state, action: PayloadAction<boolean>) {
+      state.onlyWithBalance = action.payload
+    },
+    applyAssetCatalog(state, action: PayloadAction<WalletAssetCatalog>) {
+      const builtInAssets = state.assets.filter((asset) => !asset.custom)
+      const customAssets = action.payload.customAssets.map((definition) => {
+        const current = state.assets.find((asset) => asset.id === definition.id)
+        if (!current) return customAssetToWalletAsset(definition)
+        return {
+          ...customAssetToWalletAsset(definition),
+          price: current.price,
+          dayChange: current.dayChange,
+          lastUsedNetwork: current.lastUsedNetwork,
+          networks: current.networks.map((network) => ({ ...network }))
+        }
+      })
+      state.assets = [...builtInAssets, ...customAssets]
+      state.hiddenAssetIds = [...action.payload.hiddenAssetIds]
+      state.assetCatalogLoaded = true
+      state.assetCatalogProfileId = action.payload.profileId ?? null
+      if (!state.assets.some((asset) => asset.id === state.selectedAssetId)) {
+        state.selectedAssetId = state.assets[0].id
+      }
+      if (state.hiddenAssetIds.includes(state.selectedAssetId)) {
+        const firstVisible = state.assets.find(
+          (asset) => !state.hiddenAssetIds.includes(asset.id)
+        )
+        if (firstVisible) state.selectedAssetId = firstVisible.id
+      }
+    },
+    setRuntimeStatus(state, action: PayloadAction<WalletRuntimeStatus>) {
+      const previousProfileId = state.runtimeStatus?.profile?.id
+      const nextProfileId = action.payload.profile?.id
+      if (
+        previousProfileId &&
+        nextProfileId &&
+        previousProfileId !== nextProfileId
+      ) {
+        state.assetCatalogLoaded = false
+        state.assetCatalogProfileId = null
+      }
+      state.runtimeStatus = action.payload
+      state.runtimeLoading = false
+      state.runtimeError = null
+    },
+    prepareProfileSwitch(state) {
+      state.assets = structuredClone(walletAssets)
+      state.selectedAssetId = walletAssets[0].id
+      state.selectedNetworks = {}
+      state.hiddenAssetIds = []
+      state.assetCatalogLoaded = false
+      state.assetCatalogProfileId = null
+      state.runtimeStatus = null
+      state.runtimeLoading = true
+      state.runtimeError = null
+      state.portfolioRefreshing = false
+    },
+    setRuntimeError(state, action: PayloadAction<string>) {
+      state.runtimeError = action.payload
+      state.runtimeLoading = false
+    },
+    setPortfolioRefreshing(state, action: PayloadAction<boolean>) {
+      state.portfolioRefreshing = action.payload
+    },
+    resetWalletPortfolio(state) {
+      for (const asset of state.assets) {
+        for (const network of asset.networks) {
+          network.balance = 0
+          network.feeBalance = undefined
+          network.transactions = []
+        }
+      }
+      state.portfolioRefreshing = false
+      state.runtimeError = null
+    },
+    upsertLocalPendingTransaction(
+      state,
+      action: PayloadAction<{
+        assetId: AssetId
+        networkId: NetworkId
+        txid: string
+        amount: number
+        counterparty: string
+        timestamp: string
+      }>
+    ) {
+      const asset = state.assets.find(
+        (candidate) => candidate.id === action.payload.assetId
+      )
+      const network = asset?.networks.find(
+        (candidate) => candidate.id === action.payload.networkId
+      )
+      if (!asset || !network) return
+      const txid = action.payload.txid.toLowerCase()
+      network.transactions = [
+        {
+          id: txid,
+          txid,
+          direction: 'sent',
+          amount: action.payload.amount,
+          fiatAmount: getNetworkFiatBalance(
+            network.id,
+            action.payload.amount,
+            asset.price
+          ),
+          counterparty: action.payload.counterparty,
+          timestamp: action.payload.timestamp,
+          status: 'pending'
+        },
+        ...network.transactions.filter(
+          (transaction) =>
+            (transaction.txid ?? transaction.id).toLowerCase() !== txid
+        )
+      ]
+    },
+    applyLocalEvmBroadcastSpend(
+      state,
+      action: PayloadAction<{
+        assetId: AssetId
+        networkId: NetworkId
+        amount: string
+        feeAmount: string
+        nativeAssetId?: AssetId
+      }>
+    ) {
+      const amount = Number.parseFloat(action.payload.amount)
+      const feeAmount = Number.parseFloat(action.payload.feeAmount)
+      if (
+        !Number.isFinite(amount) ||
+        amount < 0 ||
+        !Number.isFinite(feeAmount) ||
+        feeAmount < 0
+      ) {
+        return
+      }
+
+      const spentAsset = state.assets.find(
+        (candidate) => candidate.id === action.payload.assetId
+      )
+      const spentNetwork = spentAsset?.networks.find(
+        (candidate) => candidate.id === action.payload.networkId
+      )
+      if (spentNetwork) {
+        spentNetwork.balance = Math.max(0, spentNetwork.balance - amount)
+        if (spentNetwork.feeBalance) {
+          spentNetwork.feeBalance.balance = Math.max(
+            0,
+            spentNetwork.feeBalance.balance - feeAmount
+          )
+        }
+      }
+
+      if (action.payload.nativeAssetId) {
+        const nativeAsset = state.assets.find(
+          (candidate) => candidate.id === action.payload.nativeAssetId
+        )
+        const nativeNetwork = nativeAsset?.networks.find(
+          (candidate) => candidate.id === action.payload.networkId
+        )
+        if (nativeNetwork) {
+          nativeNetwork.balance = Math.max(
+            0,
+            nativeNetwork.balance - feeAmount
+          )
+        }
+      }
+    },
+    applyPortfolioSnapshot(
+      state,
+      action: PayloadAction<WalletPortfolioSnapshot>
+    ) {
+      const updatedAssetIds: AssetId[] = []
+
+      for (const market of action.payload.market) {
+        const asset = state.assets.find((candidate) => candidate.id === market.assetId)
+        if (!asset) continue
+        asset.price = market.priceUsd
+        asset.dayChange = market.dayChangePercent ?? 0
+      }
+
+      for (const snapshot of action.payload.networks) {
+        const asset = state.assets.find(
+          (candidate) => candidate.id === snapshot.assetId
+        )
+        const network = asset?.networks.find(
+          (candidate) => candidate.id === snapshot.networkId
+        )
+        if (!asset || !network) continue
+        if (!snapshot.error) {
+          if (snapshot.priceUsd !== undefined) {
+            asset.price = snapshot.priceUsd
+            asset.dayChange = snapshot.dayChangePercent ?? asset.dayChange
+          }
+          if (!updatedAssetIds.includes(asset.id)) updatedAssetIds.push(asset.id)
+          network.balance = Number.parseFloat(snapshot.balance) || 0
+          network.feeBalance = snapshot.feeBalance
+            ? {
+                symbol: snapshot.feeBalance.symbol,
+                balance: Number.parseFloat(snapshot.feeBalance.balance) || 0
+              }
+            : undefined
+        }
+        const incomingTransactions = snapshot.activity.map((transaction) => {
+          const amount = Number.parseFloat(transaction.amount) || 0
+          return {
+            id: transaction.id,
+            txid: transaction.txid,
+            direction: transaction.direction,
+            amount,
+            fiatAmount: getNetworkFiatBalance(
+              network.id,
+              amount,
+              asset.price
+            ),
+            counterparty: transaction.counterparty,
+            timestamp: transaction.timestamp ?? action.payload.updatedAt,
+            status: transaction.status,
+            replaceable: transaction.replaceable
+          }
+        })
+        if (snapshot.activityComplete && !snapshot.error) {
+          network.transactions = incomingTransactions
+        } else {
+          const incomingTxids = new Set(
+            incomingTransactions.map((transaction) =>
+              (transaction.txid ?? transaction.id).toLowerCase()
+            )
+          )
+          network.transactions = [
+            ...incomingTransactions,
+            ...network.transactions.filter(
+              (transaction) =>
+                !incomingTxids.has(
+                  (transaction.txid ?? transaction.id).toLowerCase()
+                )
+            )
+          ].sort(compareMergedTransactions)
+        }
+      }
+
+      for (const assetId of updatedAssetIds) {
+        const asset = state.assets.find((candidate) => candidate.id === assetId)
+        if (!asset || asset.lastUsedNetwork) continue
+        state.selectedNetworks[assetId] =
+          resolvePreferredNetwork(asset) as NetworkId
+      }
+
+      state.portfolioRefreshing = false
+      state.runtimeError = null
+    }
+  }
+})
+
+export const {
+  selectAsset,
+  selectNetwork,
+  setSearch,
+  setSort,
+  setOnlyWithBalance,
+  applyAssetCatalog,
+  prepareProfileSwitch,
+  setRuntimeStatus,
+  setRuntimeError,
+  setPortfolioRefreshing,
+  resetWalletPortfolio,
+  upsertLocalPendingTransaction,
+  applyLocalEvmBroadcastSpend,
+  applyPortfolioSnapshot
+} = walletSlice.actions
+
+export default walletSlice.reducer

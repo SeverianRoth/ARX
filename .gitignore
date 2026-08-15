@@ -1,0 +1,34 @@
+node_modules/
+out/
+dist/
+!/vendor/bigint-buffer-safe/dist/
+!/vendor/bigint-buffer-safe/dist/**
+dist-update/
+coverage/
+*.log
+*.tsbuildinfo
+.DS_Store
+captures/
+.tmp/
+.local/
+.electron-builder-cache/
+NUL
+
+# Local Codex command output and process markers.
+/.codex-*
+
+# Private recovery/evidence bundles retained locally but never published.
+/removed providers/
+/docs/anonymous-funded-evidence.md
+
+# Local configuration and secret-bearing wallet artifacts must never be
+# committed. Keep a sanitized `.env.example` if environment documentation is
+# needed later.
+.env
+.env.*
+!.env.example
+wallet-vault.json
+*.pem
+*.key
+*.p12
+*.pfx

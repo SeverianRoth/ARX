@@ -1,0 +1,19 @@
+{
+  "schemaVersion": 1,
+  "name": "monero-wallet-rpc",
+  "version": "0.18.5.1",
+  "upstreamCommit": "4f92268d7c16741cfb41e5bbe2aa46cc260a9ea5",
+  "archive": {
+    "fileName": "monero-win-x64-v0.18.5.1.zip",
+    "url": "https://downloads.getmonero.org/cli/win64",
+    "sha256": "cf2ae8273977697d9ef2031c7337b781e6e5936578f602444b2990a173a2437d"
+  },
+  "files": {
+    "monero-wallet-rpc.exe": "f79594585ad0e094aa104c1aaa246ad5605ad256989f086712f7e9e91cf6ac1d",
+    "cacert.pem": "f66dff1bdf8f96060b8177976f8b7d9254bc89bc4db933d769f7384d28480bc9"
+  },
+  "caBundle": {
+    "url": "https://curl.se/ca/cacert-2026-08-13.pem",
+    "hashUrl": "https://curl.se/ca/cacert-2026-08-13.pem.sha256"
+  }
+}

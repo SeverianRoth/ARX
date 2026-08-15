@@ -1,0 +1,23 @@
+{
+  "name": "@arx/railgun-runtime",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Pinned isolated RAILGUN runtime for the ARX Anonymous profile",
+  "license": "UNLICENSED",
+  "dependencies": {
+    "@libp2p/websockets": "9.2.16",
+    "@railgun-community/cookbook": "2.12.4",
+    "@railgun-community/engine": "9.6.0",
+    "@railgun-community/shared-models": "8.0.1",
+    "@railgun-community/waku-broadcaster-client-node": "9.1.1",
+    "@railgun-community/wallet": "10.9.0",
+    "axios": "1.16.1",
+    "ethers": "6.14.3",
+    "leveldown": "6.1.1",
+    "snarkjs": "0.7.1",
+    "socks": "2.8.9"
+  },
+  "overrides": {
+    "axios": "$axios"
+  }
+}

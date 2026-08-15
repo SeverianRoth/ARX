@@ -1,0 +1,28 @@
+[package]
+name = "arx-zcash-sidecar"
+version = "0.1.0"
+edition = "2024"
+license = "UNLICENSED"
+publish = false
+
+[dependencies]
+base64 = "0.22"
+hex.workspace = true
+http.workspace = true
+nonempty.workspace = true
+rand.workspace = true
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+sha2.workspace = true
+tokio = { workspace = true, features = ["io-std", "io-util", "macros", "rt-multi-thread"] }
+zcash_address.workspace = true
+zcash_client_backend.workspace = true
+zcash_keys.workspace = true
+zcash_protocol.workspace = true
+zingo-status.workspace = true
+zingolib = { path = "../zingolib", features = ["arx-socks5-indexer"] }
+zip32.workspace = true
+zeroize = "1.8"
+
+[dev-dependencies]
+bip0039.workspace = true

@@ -1,0 +1,14 @@
+{
+  "schemaVersion": 1,
+  "name": "gost",
+  "version": "3.2.6",
+  "upstreamCommit": "340ba32ef0bebc7293908007cc423dd5f33dd88c",
+  "archive": {
+    "url": "https://github.com/go-gost/gost/releases/download/v3.2.6/gost_3.2.6_windows_amd64.zip",
+    "fileName": "gost_3.2.6_windows_amd64.zip",
+    "sha256": "32f4edf3d94b622e67f1979f6f5de82dac62abc0977772cf96215dd199ef7e7b"
+  },
+  "files": {
+    "gost.exe": "0276a24b765cdf05ed60e7d9c026de11cbfd5600cc8b7a39a0b2c36565103c50"
+  }
+}

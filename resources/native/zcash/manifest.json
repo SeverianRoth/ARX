@@ -1,0 +1,16 @@
+{
+  "schemaVersion": 2,
+  "name": "arx-zcash-sidecar",
+  "version": "0.1.0",
+  "protocolVersion": 1,
+  "upstream": {
+    "name": "zingolib",
+    "version": "5.0.0",
+    "commit": "aa7e8e861de76c388f23fcf4acb96a6fc8a5ce5a"
+  },
+  "patchSha256": "795313639f9abbb57368aeebb6132cb47882e88c70e07c007ddc7b19be067931",
+  "sourceSha256": "241c97b64ae92a9a537d64c7bacdd951082d8d1b618bc5420e72ac176d6cd4a6",
+  "files": {
+    "arx-zcash-sidecar.exe": "6084ae80f0dbaa7f99c30747d051e630f3ab9630186bd29573aea74da8df4763"
+  }
+}

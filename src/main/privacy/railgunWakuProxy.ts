@@ -1,0 +1,326 @@
+import { Agent, type RequestOptions } from 'node:https'
+import { isIP } from 'node:net'
+import { join } from 'node:path'
+import { type Duplex } from 'node:stream'
+import {
+  connect as connectTLS,
+  type ConnectionOptions,
+  type TLSSocket
+} from 'node:tls'
+import { pathToFileURL } from 'node:url'
+
+import type { ARXProxyEndpoint } from '../../shared/proxy'
+import { RAILGUN_WAKU_DIRECT_PEERS } from './railgunProtocol'
+
+const WAKU_TLS_TIMEOUT_MS = 30_000
+export const RAILGUN_BROADCASTER_READY_TIMEOUT_MS = 60_000
+const RAILGUN_BROADCASTER_READY_POLL_MS = 250
+
+export function safeRailgunWakuDiagnostic(error: unknown): string {
+  const value = error instanceof Error ? error.message : String(error)
+  return (
+    value
+      .replaceAll(/(?:https?|wss?):\/\/\S+/giu, '[endpoint]')
+      .replaceAll(/\b(?:\d{1,3}\.){3}\d{1,3}:\d+\b/gu, '[endpoint]')
+      .replaceAll(/[A-Za-z]:\\[^\r\n]+/gu, '[path]')
+      .replaceAll(/\s+/gu, ' ')
+      .trim()
+      .slice(0, 200) || 'RAILGUN Waku connection failed'
+  )
+}
+
+export async function waitForRailgunBroadcasterStatus(
+  readStatus: () => string | undefined,
+  connectedStatus: string,
+  options: {
+    readonly timeoutMs?: number
+    readonly pollIntervalMs?: number
+    readonly now?: () => number
+    readonly sleep?: (milliseconds: number) => Promise<void>
+  } = {}
+): Promise<string | undefined> {
+  const timeoutMs =
+    options.timeoutMs ?? RAILGUN_BROADCASTER_READY_TIMEOUT_MS
+  const pollIntervalMs =
+    options.pollIntervalMs ?? RAILGUN_BROADCASTER_READY_POLL_MS
+  const now = options.now ?? Date.now
+  const sleep =
+    options.sleep ??
+    ((milliseconds: number) =>
+      new Promise<void>((resolve) => setTimeout(resolve, milliseconds)))
+  const startedAt = now()
+  let current = readStatus()
+  while (current !== connectedStatus && now() - startedAt < timeoutMs) {
+    await sleep(pollIntervalMs)
+    current = readStatus()
+  }
+  return current
+}
+
+export const RAILGUN_WAKU_ALLOWED_DESTINATIONS = Object.freeze(
+  RAILGUN_WAKU_DIRECT_PEERS.map((peer) => {
+    const match = /^\/dns4\/([^/]+)\/tcp\/(\d+)\/wss\/p2p\/[^/]+$/u.exec(
+      peer
+    )
+    if (!match) throw new Error('Pinned RAILGUN Waku peer is invalid')
+    return Object.freeze({ host: match[1].toLowerCase(), port: Number(match[2]) })
+  })
+)
+
+interface SocksConnectionOptions {
+  readonly command: 'connect'
+  readonly proxy: {
+    readonly host: string
+    readonly port: number
+    readonly type: 5
+  }
+  readonly destination: {
+    readonly host: string
+    readonly port: number
+  }
+  readonly timeout: number
+  readonly set_tcp_nodelay: true
+}
+
+interface SocksConnectionResult {
+  readonly socket: Duplex
+}
+
+interface SocksConnector {
+  createConnection(
+    options: SocksConnectionOptions
+  ): Promise<SocksConnectionResult>
+}
+
+type TLSConnector = (
+  options: ConnectionOptions & { readonly socket: Duplex }
+) => TLSSocket
+
+function cleanWakuError(error: unknown): Error {
+  return new Error(safeRailgunWakuDiagnostic(error))
+}
+
+function validateProxyEndpoint(endpoint: ARXProxyEndpoint): void {
+  if (
+    endpoint.protocol !== 'socks5' ||
+    isIP(endpoint.host) === 0 ||
+    !Number.isSafeInteger(endpoint.port) ||
+    endpoint.port < 1 ||
+    endpoint.port > 65_535
+  ) {
+    throw new Error('RAILGUN Waku requires a verified numeric SOCKS5 endpoint')
+  }
+}
+
+function destination(options: RequestOptions): { host: string; port: number } {
+  const host = String(options.servername ?? options.hostname ?? options.host ?? '')
+    .replace(/^\[|\]$/gu, '')
+    .toLowerCase()
+  const port = Number(options.port ?? 443)
+  const admitted = RAILGUN_WAKU_ALLOWED_DESTINATIONS.some(
+    (candidate) => candidate.host === host && candidate.port === port
+  )
+  if (!admitted) {
+    throw new Error('RAILGUN Waku attempted an unapproved peer connection')
+  }
+  return { host, port }
+}
+
+export class RailgunSocksHttpsAgent extends Agent {
+  readonly #endpoint: ARXProxyEndpoint
+  readonly #socks: SocksConnector
+  readonly #connectTLS: TLSConnector
+
+  constructor(
+    endpoint: ARXProxyEndpoint,
+    socks: SocksConnector,
+    tlsConnector: TLSConnector = connectTLS
+  ) {
+    validateProxyEndpoint(endpoint)
+    super({
+      keepAlive: true,
+      maxSockets: 5,
+      maxFreeSockets: 2,
+      scheduling: 'fifo',
+      timeout: WAKU_TLS_TIMEOUT_MS,
+      rejectUnauthorized: true,
+      minVersion: 'TLSv1.2'
+    })
+    this.#endpoint = structuredClone(endpoint)
+    this.#socks = socks
+    this.#connectTLS = tlsConnector
+  }
+
+  override createConnection(
+    options: RequestOptions,
+    callback?: (error: Error | null, stream: Duplex) => void
+  ): Duplex | null | undefined {
+    if (!callback) {
+      throw new Error('RAILGUN Waku proxy connections require async callbacks')
+    }
+    let target: { host: string; port: number }
+    try {
+      target = destination(options)
+    } catch (error) {
+      queueMicrotask(() => callback(cleanWakuError(error), undefined as never))
+      return undefined
+    }
+
+    let completed = false
+    const finish = (error: Error | null, socket?: Duplex): void => {
+      if (completed) return
+      completed = true
+      if (error || !socket) {
+        callback(
+          cleanWakuError(error ?? new Error('RAILGUN Waku TLS socket is missing')),
+          undefined as never
+        )
+        return
+      }
+      callback(null, socket)
+    }
+
+    void this.#socks
+      .createConnection({
+        command: 'connect',
+        proxy: {
+          host: this.#endpoint.host,
+          port: this.#endpoint.port,
+          type: 5
+        },
+        destination: target,
+        timeout: WAKU_TLS_TIMEOUT_MS,
+        set_tcp_nodelay: true
+      })
+      .then(({ socket }) => {
+        const secureSocket = this.#connectTLS({
+          socket,
+          servername: target.host,
+          rejectUnauthorized: true,
+          minVersion: 'TLSv1.2'
+        })
+        secureSocket.once('secureConnect', () => finish(null, secureSocket))
+        secureSocket.once('error', (error) => finish(error))
+      })
+      .catch((error) => finish(cleanWakuError(error)))
+    return undefined
+  }
+}
+
+interface WakuCoreClass {
+  getDefaultPeers(): readonly string[]
+  getBaseLibp2pOptions(): unknown
+  getEnrTrees(): unknown
+  createDnsPeerDiscovery(...args: unknown[]): unknown
+  createPeerExchangeDiscovery(...args: unknown[]): unknown
+}
+
+interface BroadcasterConfigClass {
+  useDNSDiscovery: boolean
+  customDNS: unknown
+  additionalDirectPeers: string[]
+  storePeers: string[]
+  configurePeerConnections(options: unknown): void
+  shouldUseDefaultBootstrap(): boolean
+}
+
+interface WebSocketsModule {
+  webSockets(options: {
+    websocket: {
+      agent: Agent
+      rejectUnauthorized: true
+    }
+  }): unknown
+}
+
+function runtimeModuleURL(runtimeDirectory: string, ...segments: string[]): string {
+  return pathToFileURL(join(runtimeDirectory, 'node_modules', ...segments)).href
+}
+
+export interface RailgunWakuProxyConfiguration {
+  readonly agent: RailgunSocksHttpsAgent
+  readonly directPeers: readonly string[]
+  readonly dnsDiscovery: false
+  readonly peerExchange: false
+  readonly defaultBootstrap: false
+  readonly rawTcpTransport: false
+}
+
+export async function configureRailgunWakuProxy(
+  runtimeDirectory: string,
+  runtimeRequire: NodeRequire,
+  proxyEndpoint: ARXProxyEndpoint
+): Promise<RailgunWakuProxyConfiguration> {
+  const socks = runtimeRequire('socks') as { SocksClient: SocksConnector }
+  const [webSocketsModule, coreModule, configModule] = await Promise.all([
+    import(
+      runtimeModuleURL(
+        runtimeDirectory,
+        '@libp2p',
+        'websockets',
+        'dist',
+        'src',
+        'index.js'
+      )
+    ) as Promise<WebSocketsModule>,
+    import(
+      runtimeModuleURL(
+        runtimeDirectory,
+        '@railgun-community',
+        'waku-broadcaster-client-node',
+        'dist',
+        'waku',
+        'waku-broadcaster-waku-core.js'
+      )
+    ) as Promise<{ WakuBroadcasterWakuCore: WakuCoreClass }>,
+    import(
+      runtimeModuleURL(
+        runtimeDirectory,
+        '@railgun-community',
+        'waku-broadcaster-client-node',
+        'dist',
+        'models',
+        'broadcaster-config.js'
+      )
+    ) as Promise<{ BroadcasterConfig: BroadcasterConfigClass }>
+  ])
+  const agent = new RailgunSocksHttpsAgent(proxyEndpoint, socks.SocksClient)
+  const directPeers = [...RAILGUN_WAKU_DIRECT_PEERS]
+  const { WakuBroadcasterWakuCore: core } = coreModule
+  const { BroadcasterConfig: config } = configModule
+
+  core.getDefaultPeers = () => [...directPeers]
+  core.getBaseLibp2pOptions = () => ({
+    hideWebSocketInfo: true,
+    transports: [
+      webSocketsModule.webSockets({
+        websocket: { agent, rejectUnauthorized: true }
+      })
+    ]
+  })
+  core.getEnrTrees = () => []
+  core.createDnsPeerDiscovery = () => {
+    throw new Error('RAILGUN Waku DNS discovery is disabled by ARX')
+  }
+  core.createPeerExchangeDiscovery = () => {
+    throw new Error('RAILGUN Waku peer exchange is disabled by ARX')
+  }
+
+  config.configurePeerConnections = () => {
+    config.useDNSDiscovery = false
+    config.customDNS = undefined
+    config.additionalDirectPeers = [...directPeers]
+    config.storePeers = [...directPeers]
+  }
+  config.shouldUseDefaultBootstrap = () => false
+  config.configurePeerConnections({})
+
+  return Object.freeze({
+    agent,
+    directPeers: Object.freeze(directPeers),
+    dnsDiscovery: false,
+    peerExchange: false,
+    defaultBootstrap: false,
+    rawTcpTransport: false
+  })
+}

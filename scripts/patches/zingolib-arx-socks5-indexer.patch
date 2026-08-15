@@ -1,0 +1,258 @@
+diff --git a/zingo-netutils/src/lib.rs b/zingo-netutils/src/lib.rs
+index 468d8a9..0c3b4e4 100644
+--- a/zingo-netutils/src/lib.rs
++++ b/zingo-netutils/src/lib.rs
+@@ -88,7 +88,8 @@ mod socks5_transmit;
+ #[cfg(feature = "socks5-transmit")]
+ pub use socks5_transmit::{
+     ProxyDialFailure, Socks5TransmitError, TunnelFailure, get_lightd_info_via_socks5,
+-    send_transaction_via_socks5, transaction_known_via_socks5,
++    grpc_indexer_via_socks5, send_transaction_via_socks5,
++    transaction_known_via_socks5,
+ };
+ 
+ fn client_tls_config() -> ClientTlsConfig {
+diff --git a/zingo-netutils/src/socks5_transmit.rs b/zingo-netutils/src/socks5_transmit.rs
+index 5f9b7b9..23a9573 100644
+--- a/zingo-netutils/src/socks5_transmit.rs
++++ b/zingo-netutils/src/socks5_transmit.rs
+@@ -442,6 +442,23 @@ async fn connect_via_socks5(
+     Ok(CompactTxStreamerClient::new(channel))
+ }
+ 
++/// Creates the ordinary [`crate::GrpcIndexer`] API over a SOCKS5-routed
++/// channel. Unlike the transmission-only helpers above, every operation on
++/// the returned indexer (sync, query, and broadcast) uses the same tunneled
++/// channel. HTTPS remains mandatory and TLS still authenticates the original
++/// indexer hostname after the SOCKS5 tunnel is established.
++pub async fn grpc_indexer_via_socks5(
++    socks5_addr: &str,
++    indexer: &Uri,
++    timeout: Duration,
++) -> Result<crate::GrpcIndexer, Socks5TransmitError> {
++    let clear_net_client = connect_via_socks5(socks5_addr, indexer, timeout).await?;
++    Ok(crate::GrpcIndexer {
++        uri: indexer.clone(),
++        clear_net_client,
++    })
++}
++
+ /// Whether the indexer, reached through the SOCKS5 proxy, knows the
+ /// transaction identified by `txid_hash`, the SOCKS5 mirror of the clearnet
+ /// `get_transaction` delivery check the resilient transmit policy runs after
+diff --git a/zingolib/Cargo.toml b/zingolib/Cargo.toml
+index 19bcf48..0e37002 100644
+--- a/zingolib/Cargo.toml
++++ b/zingolib/Cargo.toml
+@@ -11,6 +11,9 @@ license = "MIT"
+ [features]
+ default = []
+ nym = ["zingo-netutils/socks5-transmit", "zingo-price/socks5-fetch"]
++# ARX consumes zingolib through a native sidecar and requires every indexer
++# operation, not only transmission, to use its verified SOCKS5 endpoint.
++arx-socks5-indexer = ["zingo-netutils/socks5-transmit"]
+ # Let the wallet open the on-disk indexer diary (indexer-history.tsv beside
+ # the wallet). Off by default; even when compiled, recording is a per-session
+ # runtime opt-in, the outcome column is a sanitized category token, and the
+diff --git a/zingolib/src/netutils.rs b/zingolib/src/netutils.rs
+index c66a6ce..777b50c 100644
+--- a/zingolib/src/netutils.rs
++++ b/zingolib/src/netutils.rs
+@@ -20,7 +20,12 @@
+ //! Widening the set is a deliberate API decision, not a convenience.
+ #![forbid(unsafe_code)]
+ 
+ pub use zingo_netutils::{GrpcIndexer, Indexer, ensure_default_crypto_provider};
++#[cfg(feature = "arx-socks5-indexer")]
++pub use zingo_netutils::{
++    grpc_indexer_via_socks5,
++    lightwallet_protocol,
++};
+ 
+ pub use zingo_netutils::indexers;
+ pub use zingo_netutils::time;
+diff --git a/zingolib/src/lightclient.rs b/zingolib/src/lightclient.rs
+index 72cfedb..8273291 100644
+--- a/zingolib/src/lightclient.rs
++++ b/zingolib/src/lightclient.rs
+@@ -307,14 +307,16 @@ impl LightClient {
+     /// subsequent save operations, but no file is read here.
+     #[allow(clippy::result_large_err)]
+     pub async fn from_bytes(
+-        bytes: Vec<u8>,
++        mut bytes: Vec<u8>,
+         config: ClientConfig,
+     ) -> Result<Self, LightClientError> {
+         // For https URIs GrpcIndexer::new pre-builds a TLS endpoint, which requires a rustls CryptoProvider.
+         zingo_netutils::ensure_default_crypto_provider();
+ 
+-        let wallet = LightWallet::read(Cursor::new(bytes), config.chain_type())
+-            .map_err(LightClientError::FileError)?;
++        let wallet = LightWallet::read(Cursor::new(bytes.as_slice()), config.chain_type())
++            .map_err(LightClientError::FileError);
++        bytes.fill(0);
++        let wallet = wallet?;
+ 
+         let indexer = if let Some(uri) = config.indexer_uri() {
+             Some(zingo_netutils::GrpcIndexer::new(uri).await?)
+@@ -505,6 +507,27 @@ impl LightClient {
+         Ok(())
+     }
+ 
++    /// Connect to an HTTPS indexer through a caller-owned SOCKS5 endpoint.
++    /// The resulting indexer is stored in the same slot as [`Self::set_indexer_uri`],
++    /// so sync, queries, transaction fetches, and broadcast all reuse the
++    /// tunneled channel and cannot fall back to a direct connection.
++    #[cfg(feature = "arx-socks5-indexer")]
++    pub async fn set_indexer_via_socks5(
++        &mut self,
++        server: http::Uri,
++        socks5_addr: &str,
++    ) -> Result<(), zingo_netutils::Socks5TransmitError> {
++        self.indexer = Some(
++            zingo_netutils::grpc_indexer_via_socks5(
++                socks5_addr,
++                &server,
++                DEFAULT_REQUEST_TIMEOUT,
++            )
++            .await?,
++        );
++        Ok(())
++    }
++
+     /// Returns a reference to the indexer, or `LightClientError::Offline` if none is configured.
+     fn require_indexer(&self) -> Result<&zingo_netutils::GrpcIndexer, LightClientError> {
+         self.indexer.as_ref().ok_or(LightClientError::Offline)
+diff --git a/zingolib/src/lightclient/propose.rs b/zingolib/src/lightclient/propose.rs
+index b8c8d02..d7b2733 100644
+--- a/zingolib/src/lightclient/propose.rs
++++ b/zingolib/src/lightclient/propose.rs
+@@ -56,6 +56,30 @@ impl LightClient {
+         result
+     }
+ 
++    /// Creates and stores a proposal that spends only transparent UTXOs.
++    pub async fn propose_transparent_send(
++        &mut self,
++        request: TransactionRequest,
++        account_id: zip32::AccountId,
++    ) -> Result<ProportionalFeeProposal, ProposeSendError> {
++        let minted = self.hold_proposal_pause();
++        let result = {
++            let mut wallet = self.wallet().write().await;
++            wallet
++                .create_transparent_send_proposal(request, account_id)
++                .inspect(|proposal| {
++                    wallet.store_proposal(ZingoProposal::Send {
++                        proposal: proposal.clone(),
++                        sending_account: account_id,
++                    });
++                })
++        };
++        if result.is_err() && minted {
++            self.release_proposal_pause(true);
++        }
++        result
++    }
++
+     /// Creates and stores a proposal for sending all shielded funds from a specified account to a given `address`.
+     ///
+     /// The pause a proposal holds (see [`Self::propose_send`]) is
+diff --git a/zingolib/src/wallet/propose.rs b/zingolib/src/wallet/propose.rs
+index a8f2722..10f0519 100644
+--- a/zingolib/src/wallet/propose.rs
++++ b/zingolib/src/wallet/propose.rs
+@@ -3,7 +3,7 @@
+ use zcash_client_backend::{
+     data_api::wallet::{
+         ConfirmationsPolicy,
+-        input_selection::{GreedyInputSelector, SpendPolicy},
++        input_selection::{GreedyInputSelector, SpendPolicy, TransparentSpendPolicy},
+     },
+     fees::{DustAction, DustOutputPolicy},
+     zip321::TransactionRequest,
+@@ -34,6 +34,30 @@ impl LightWallet {
+         &mut self,
+         request: TransactionRequest,
+         account_id: zip32::AccountId,
++    ) -> Result<ProportionalFeeProposal, ProposeSendError> {
++        self.create_send_proposal_with_policy(request, account_id, SpendPolicy::default())
++    }
++
++    /// Creates a transfer proposal that can spend only transparent UTXOs.
++    /// Change remains shielded under the ordinary ZIP-317 change strategy.
++    pub(crate) fn create_transparent_send_proposal(
++        &mut self,
++        request: TransactionRequest,
++        account_id: zip32::AccountId,
++    ) -> Result<ProportionalFeeProposal, ProposeSendError> {
++        self.create_send_proposal_with_policy(
++            request,
++            account_id,
++            SpendPolicy::shielded_pools([])
++                .with_transparent(TransparentSpendPolicy::any_account_addr()),
++        )
++    }
++
++    fn create_send_proposal_with_policy(
++        &mut self,
++        request: TransactionRequest,
++        account_id: zip32::AccountId,
++        spend_policy: SpendPolicy,
+     ) -> Result<ProportionalFeeProposal, ProposeSendError> {
+         let memo = self.change_memo_from_transaction_request(&request);
+         let input_selector = GreedyInputSelector::new();
+@@ -77,7 +101,7 @@ impl LightWallet {
+             request,
+             // TODO: replace wallet min_confirmations field with confirmation policy to unify for all proposals
+             ConfirmationsPolicy::new_symmetrical(self.wallet_settings.min_confirmations, false),
+-            &SpendPolicy::default(),
++            &spend_policy,
+             None,
+         )
+         .map_err(ProposeSendError::Proposal)
+diff --git a/zingolib/src/lightclient/sync.rs b/zingolib/src/lightclient/sync.rs
+index 8d3711d..b055ca6 100644
+--- a/zingolib/src/lightclient/sync.rs
++++ b/zingolib/src/lightclient/sync.rs
+@@ -7,10 +7,11 @@ use std::time::Duration;
+ 
+ use futures::FutureExt;
+ use pepper_sync::error::{SyncError, SyncModeError, SyncRecoveryObservables};
+-use pepper_sync::wallet::SyncMode;
++use pepper_sync::wallet::{ScanTarget, SyncMode};
+ use tokio::time::MissedTickBehavior;
+ use tokio::time::interval;
+ use tokio::time::timeout;
++use zcash_protocol::{TxId, consensus::BlockHeight};
+ 
+ use crate::data::PollReport;
+ use crate::wallet::error::WalletError;
+@@ -22,6 +23,27 @@ use super::error::LightClientError;
+ use zingo_netutils::time::SYNC_START_TIMEOUT;
+ 
+ impl LightClient {
++    /// Adds an exact confirmed transaction to Pepper Sync's maintained
++    /// targeted-scanning queue unless it is already present in the wallet.
++    ///
++    /// This is useful when an application already knows the transaction ID
++    /// and height and must not depend on the deprecated transparent-address
++    /// history RPC to discover it.
++    pub async fn add_targeted_scan(&self, block_height: BlockHeight, transaction_id: TxId) {
++        let mut wallet = self.wallet().write().await;
++        if wallet.wallet_transactions.contains_key(&transaction_id) {
++            return;
++        }
++        pepper_sync::add_scan_targets(
++            &mut wallet.sync_state,
++            &[ScanTarget {
++                block_height,
++                txid: transaction_id,
++                narrow_scan_area: true,
++            }],
++        );
++    }
++
+     /// Launches a task for syncing the wallet to the latest state of the block chain, storing the handle in the
+     /// `sync_handle` field.
+     // TODO: add realtime sync updates to zingo-cli when it can handle printing during user input

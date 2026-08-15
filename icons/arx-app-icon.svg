@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+  <title>ARX app icon</title>
+  <rect
+    x="16"
+    y="16"
+    width="992"
+    height="992"
+    rx="224"
+    fill="#0A0A0B"
+  />
+  <path
+    fill="#FFFFFF"
+    transform="translate(196 196) scale(0.61718750)"
+    d="M 0 0 C 502.40 357.77, 521.60 357.77, 1024 0 C 666.23 502.40, 666.23 521.60, 1024 1024 C 521.60 666.23, 502.40 666.23, 0 1024 C 357.77 521.60, 357.77 502.40, 0 0 Z"
+  />
+</svg>

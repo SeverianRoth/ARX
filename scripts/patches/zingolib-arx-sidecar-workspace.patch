@@ -1,0 +1,64 @@
+diff --git a/.cargo/config.toml b/.cargo/config.toml
+index aa239be..ebf29ac 100644
+--- a/.cargo/config.toml
++++ b/.cargo/config.toml
+@@ -7,3 +7,13 @@
+ # builds the Ironwood code paths, without needing a RUSTFLAGS prefix each time.
+ [build]
+ rustflags = ["--cfg", "zcash_unstable=\"nu6.3\""]
++
++# GNU PE/COFF linkers otherwise insert the wall-clock build time into the
++# executable header. Keep the ARX Windows sidecar byte-for-byte reproducible
++# while retaining the upstream Ironwood cfg for this target.
++[target.x86_64-pc-windows-gnu]
++linker = "x86_64-w64-mingw32-gcc"
++rustflags = [
++    "--cfg", "zcash_unstable=\"nu6.3\"",
++    "-C", "link-arg=-Wl,--no-insert-timestamp",
++]
+diff --git a/Cargo.lock b/Cargo.lock
+index ef64cb4..8522b26 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -126,6 +126,30 @@ version = "0.7.6"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "7c02d123df017efcdfbd739ef81735b36c5ba83ec3c59c80a9d7ecc718f92e50"
+ 
++[[package]]
++name = "arx-zcash-sidecar"
++version = "0.1.0"
++dependencies = [
++ "base64",
++ "bip0039",
++ "hex",
++ "http",
++ "nonempty",
++ "rand 0.8.5",
++ "serde",
++ "serde_json",
++ "sha2 0.10.9",
++ "tokio",
++ "zcash_address 0.13.0 (registry+https://github.com/rust-lang/crates.io-index)",
++ "zcash_client_backend",
++ "zcash_keys",
++ "zcash_protocol 0.10.0",
++ "zeroize",
++ "zingo-status",
++ "zingolib",
++ "zip32",
++]
++
+ [[package]]
+ name = "async-trait"
+ version = "0.1.89"
+diff --git a/Cargo.toml b/Cargo.toml
+index 549d6d9..38c977b 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -1,5 +1,6 @@
+ [workspace]
+ members = [
++    "arx-zcash-sidecar",
+     "libtonode-tests",
+     "pepper-sync",
+     "zingo-cli",

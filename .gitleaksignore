@@ -1,0 +1,17 @@
+# Reviewed public protocol constants and deterministic never-funded test vectors.
+# Fingerprints are exact to the clean 0.1.35 source snapshot so changed values
+# are scanned again instead of inheriting a broad path or rule exemption.
+b1aeb02862443370b8e99fed664e9669bdd0d38f:src/main/chains/xrp/__tests__/adapter.test.ts:generic-api-key:29
+b1aeb02862443370b8e99fed664e9669bdd0d38f:src/main/chains/xrp/__tests__/codec.test.ts:generic-api-key:14
+b1aeb02862443370b8e99fed664e9669bdd0d38f:src/main/privacy/railgunProtocol.ts:generic-api-key:39
+b1aeb02862443370b8e99fed664e9669bdd0d38f:src/main/swap/chainlinkCcipConfig.ts:generic-api-key:108
+b1aeb02862443370b8e99fed664e9669bdd0d38f:src/main/swap/ethereumUniswapAdapter.ts:generic-api-key:33
+b1aeb02862443370b8e99fed664e9669bdd0d38f:src/main/swap/thorchainConfig.ts:generic-api-key:202
+b1aeb02862443370b8e99fed664e9669bdd0d38f:tests/anonymousFundingJournal.test.ts:generic-api-key:58
+b1aeb02862443370b8e99fed664e9669bdd0d38f:tests/chains/tron/history.test.ts:generic-api-key:24
+b1aeb02862443370b8e99fed664e9669bdd0d38f:tests/evmTransactionJournal.test.ts:generic-api-key:492
+b1aeb02862443370b8e99fed664e9669bdd0d38f:tests/stellarVectors.test.ts:generic-api-key:51
+b1aeb02862443370b8e99fed664e9669bdd0d38f:tests/stellarVectors.test.ts:generic-api-key:59
+b1aeb02862443370b8e99fed664e9669bdd0d38f:tests/suiVectors.test.ts:generic-api-key:19
+b1aeb02862443370b8e99fed664e9669bdd0d38f:tests/wormholeWttSolanaFoundation.test.ts:generic-api-key:59
+b1aeb02862443370b8e99fed664e9669bdd0d38f:tests/wormholeWttSolanaFoundation.test.ts:generic-api-key:70
