@@ -1,8 +1,8 @@
 import { styled } from '@linaria/react'
 import {
   ArrowDownToLine,
-  ArrowLeft,
   ArrowLeftRight,
+  ArrowUpFromLine,
   Check,
   Clock3,
   Copy,
@@ -56,32 +56,11 @@ const Inner = styled.div`
 
 const Header = styled.header`
   display: grid;
-  grid-template-columns: auto minmax(0, 1fr) auto;
+  grid-template-columns: minmax(0, 1fr) auto;
   align-items: start;
   gap: 16px;
   padding-bottom: 24px;
   border-bottom: 1px solid #191919;
-`
-
-const BackButton = styled.button`
-  width: 38px;
-  height: 38px;
-  display: grid;
-  place-items: center;
-  border: 1px solid #242424;
-  border-radius: 11px;
-  color: #a1a1a1;
-  background: #050505;
-
-  &:hover {
-    color: #ededed;
-    border-color: #414141;
-  }
-
-  &:focus-visible {
-    outline: 2px solid #006efe;
-    outline-offset: 2px;
-  }
 `
 
 const AssetHeading = styled.div`
@@ -204,7 +183,7 @@ const Address = styled.button`
 
 const Actions = styled.div`
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 10px;
   padding-bottom: 23px;
 `
@@ -697,8 +676,13 @@ const Note = styled.div`
 const POLL_MS = 8_000
 const ETH_SHIELD_FEE_RESERVE = 0.002
 
+// UI-HIDDEN PRIVATE CONVERSION: keep `swap` in this internal state machine so
+// existing reviewed operations and a future advanced-mode button can reuse the
+// exact retained backend. The ordinary 0zk action row intentionally does not
+// expose it; see railgunPrivateSwap.ts for the complete execution boundary.
 type AssetAction = 'shield' | 'send' | 'swap' | 'out'
 type ViewTab = 'activity' | 'route'
+type ShieldOutReceiveAsset = 'usdt' | 'eth'
 
 interface PrivateAssetViewProps {
   activeProfile: OperationalWalletProfileKind
@@ -806,8 +790,9 @@ function operationName(kind: AnonymousPrivateOperation['kind']): string {
     'private-weth-to-usdt': 'Swap to 0zk USDT',
     'private-usdt-transfer': 'Private 0zk USDT send',
     'private-weth-transfer': 'Private 0zk ETH send',
-    usdt: 'USDT Out',
-    'weth-to-native-eth': 'ETH Out'
+    usdt: 'Shield out USDT',
+    'weth-to-native-eth': 'Shield out ETH',
+    'usdt-to-native-eth': 'Shield out USDT to ETH'
   }
   return names[kind]
 }
@@ -854,6 +839,8 @@ export function PrivateAssetView({
   const [action, setAction] = useState<AssetAction | null>(null)
   const [sourceAsset, setSourceAsset] =
     useState<AnonymousFundingSourceAsset>(isUsdt ? 'usdt' : 'eth')
+  const [shieldOutReceiveAsset, setShieldOutReceiveAsset] =
+    useState<ShieldOutReceiveAsset>(isUsdt ? 'usdt' : 'eth')
   const [amount, setAmount] = useState('')
   const [recipient, setRecipient] = useState('')
   const [fundingPreview, setFundingPreview] =
@@ -929,6 +916,7 @@ export function PrivateAssetView({
   useEffect(() => {
     setAction(null)
     setSourceAsset(isUsdt ? 'usdt' : 'eth')
+    setShieldOutReceiveAsset(isUsdt ? 'usdt' : 'eth')
     setAmount('')
     setRecipient('')
     setFundingPreview(null)
@@ -1110,10 +1098,15 @@ export function PrivateAssetView({
                 asset,
                 amount
               })
-            : await window.arxAnonymous.previewUnshield({
-                kind: isUsdt ? 'usdt' : 'weth-to-native-eth',
-                netOutput: amount
-              })
+            : isUsdt && shieldOutReceiveAsset === 'eth'
+              ? await window.arxAnonymous.previewUnshield({
+                  kind: 'usdt-to-native-eth',
+                  amount
+                })
+              : await window.arxAnonymous.previewUnshield({
+                  kind: isUsdt ? 'usdt' : 'weth-to-native-eth',
+                  amount
+                })
         setPrivatePreview(next)
         setFundingPreview(null)
         if (next.withdrawalActivity) setActivity(next.withdrawalActivity)
@@ -1173,18 +1166,20 @@ export function PrivateAssetView({
     window.setTimeout(() => setCopied(false), 1_400)
   }
 
+  const shieldOutPublicSymbol =
+    !isUsdt || shieldOutReceiveAsset === 'eth' ? 'ETH' : 'USDT'
   const actionTitle = action === 'shield'
     ? `Shield into ${symbol}`
     : action === 'send'
       ? `Send ${symbol} privately`
       : action === 'swap'
         ? `Swap to ${isUsdt ? '0zk ETH' : '0zk USDT'}`
-        : `${publicSymbol} Out to ${profileLabel(activeProfile)}`
+        : `Receive ${shieldOutPublicSymbol} in ${profileLabel(activeProfile)}`
   const amountUnit = action === 'shield'
     ? (isUsdt ? sourceAsset.toUpperCase() : 'ETH')
     : symbol
   const amountLabel = action === 'out'
-    ? `Exact net ${publicSymbol} output`
+    ? `Total ${symbol} to spend`
     : 'Amount'
   const selectedPreview = fundingPreview ?? privatePreview
 
@@ -1192,9 +1187,6 @@ export function PrivateAssetView({
     <Page aria-label={`${symbol} wallet`}>
       <Inner>
         <Header>
-          <BackButton type="button" aria-label="Back to wallet" onClick={onBack}>
-            <ArrowLeft size={18} strokeWidth={1.8} />
-          </BackButton>
           <AssetHeading>
             <Context>
               <LockKeyhole size={12} strokeWidth={1.9} />
@@ -1203,8 +1195,8 @@ export function PrivateAssetView({
             <Title>{symbol}</Title>
             <Subtitle>
               {isUsdt
-                ? 'Private RAILGUN USDT. Its balance and history are shared across all wallet views.'
-                : 'Private RAILGUN WETH, presented as 0zk ETH. ETH Out unwraps to native ETH.'}
+                ? 'Private RAILGUN USDT. Shield out can receive USDT or native ETH in the active public wallet.'
+                : 'Private RAILGUN WETH, presented as 0zk ETH. Shield out unwraps to native ETH.'}
             </Subtitle>
           </AssetHeading>
           <SharedBadge>
@@ -1261,14 +1253,11 @@ export function PrivateAssetView({
           <ActionButton type="button" data-active={action === 'shield'} onClick={() => chooseAction('shield')}>
             <ArrowDownToLine size={17} /> Shield in
           </ActionButton>
+          <ActionButton type="button" data-active={action === 'out'} onClick={() => chooseAction('out')}>
+            <ArrowUpFromLine size={17} /> Shield out
+          </ActionButton>
           <ActionButton type="button" data-active={action === 'send'} onClick={() => chooseAction('send')}>
             <Send size={16} /> Private send
-          </ActionButton>
-          <ActionButton type="button" data-active={action === 'swap'} onClick={() => chooseAction('swap')}>
-            <ArrowLeftRight size={17} /> Swap
-          </ActionButton>
-          <ActionButton type="button" data-active={action === 'out'} onClick={() => chooseAction('out')}>
-            <ArrowLeft size={16} /> {publicSymbol} Out
           </ActionButton>
         </Actions>
 
@@ -1279,7 +1268,9 @@ export function PrivateAssetView({
                 <PanelTitle>{actionTitle}</PanelTitle>
                 <PanelMeta>
                   {action === 'out'
-                    ? `The reviewed output is fixed to the ${profileLabel(activeProfile)} public Ethereum address.`
+                    ? isUsdt
+                      ? `The entered total includes the RAILGUN and broadcaster deductions. Output is fixed to the ${profileLabel(activeProfile)} public Ethereum address.`
+                      : `The entered total includes the RAILGUN and broadcaster deductions, both paid in 0zk ETH. Output is fixed to the ${profileLabel(activeProfile)} public Ethereum address.`
                     : action === 'shield'
                       ? `Source: ${profileLabel(activeProfile)} public wallet · terminal asset: ${symbol}.`
                       : 'This is a separate, explicitly authorized private operation.'}
@@ -1301,6 +1292,25 @@ export function PrivateAssetView({
                     }}
                   >
                     {source.toUpperCase()}
+                  </SourceButton>
+                ))}
+              </SourceToggle>
+            )}
+            {action === 'out' && isUsdt && (
+              <SourceToggle aria-label="Shield out receive asset">
+                {(['usdt', 'eth'] as const).map((receiveAsset) => (
+                  <SourceButton
+                    key={receiveAsset}
+                    type="button"
+                    disabled={busy !== null || selectedPreview !== null}
+                    data-active={shieldOutReceiveAsset === receiveAsset}
+                    onClick={() => {
+                      setShieldOutReceiveAsset(receiveAsset)
+                      setAmount('')
+                      resetReview()
+                    }}
+                  >
+                    Receive {receiveAsset.toUpperCase()}
                   </SourceButton>
                 ))}
               </SourceToggle>
@@ -1335,7 +1345,11 @@ export function PrivateAssetView({
                     inputMode="decimal"
                     value={amount}
                     placeholder="0.00"
-                    disabled={busy !== null}
+                    disabled={
+                      busy !== null ||
+                      ((action === 'swap' || action === 'out') &&
+                        selectedPreview !== null)
+                    }
                     onChange={(event) => {
                       setAmount(event.target.value.trim())
                       resetReview()
@@ -1417,7 +1431,7 @@ export function PrivateAssetView({
                 <PreviewRow><span>Route</span><strong>{privatePreview.routeLabel}</strong></PreviewRow>
                 <PreviewRow><span>Minimum output</span><strong>{formatAtomicAmount(privatePreview.minimumOutputAtomic, privatePreview.outputAsset === '0zk-usdt' || privatePreview.outputAsset === 'usdt' ? 6 : 18, 8)} {privatePreview.outputAsset === '0zk-weth' ? '0zk ETH' : privatePreview.outputAsset.toUpperCase()}</strong></PreviewRow>
                 <PreviewRow><span>Protocol deductions</span><strong>{privatePreview.protocolFees.map((fee) => `${formatAtomicAmount(fee.amountAtomic, fee.asset === 'usdt' ? 6 : 18, 8)} ${fee.asset.toUpperCase()}`).join(' + ') || 'None'}</strong></PreviewRow>
-                <PreviewRow><span>Broadcaster fee</span><strong>{formatAtomicAmount(privatePreview.broadcasterFeeUsdtAtomic, 6, 6)} USDT</strong></PreviewRow>
+                <PreviewRow><span>Broadcaster fee</span><strong>{formatAtomicAmount(privatePreview.broadcasterFeeUsdtAtomic, privatePreview.broadcasterFeeAsset === 'weth' ? 18 : 6, privatePreview.broadcasterFeeAsset === 'weth' ? 8 : 6)} {privatePreview.broadcasterFeeAsset === 'weth' ? '0zk ETH' : 'USDT'}</strong></PreviewRow>
                 <PreviewRow><span>Route hops</span><strong>{privatePreview.routeHops.join(' → ')}</strong></PreviewRow>
               </Preview>
             )}

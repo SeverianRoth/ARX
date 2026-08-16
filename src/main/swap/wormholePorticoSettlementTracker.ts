@@ -96,6 +96,7 @@ const wormholescanEnvelopeSchema = z
 function exactAddress(left: string, right: string): boolean {
   return getAddress(left).toLowerCase() === getAddress(right).toLowerCase()
 }
+
 export class WormholePorticoSettlementTracker {
   readonly #transport: NetworkTransport
   readonly #store: PublicStateStore

@@ -5,6 +5,8 @@ import type { UnifiedCrossChainSwapOperation } from '../src/shared/wallet'
 import {
   assertPersistedEvmCrossChainBatch,
   crossChainEvmMaximumRequiredGasLimit,
+  shortDeadlineEvmPriorityFeeFromHistory,
+  shortDeadlineEvmPriorityFeePerGas,
   signEvmCrossChainBatch,
   submitSignedEvmCrossChainOperation
 } from '../src/main/swap/crossChainEvmTransactions'
@@ -80,6 +82,62 @@ function noReceiptProvider(transaction: unknown = null): JsonRpcProvider {
 }
 
 describe('signed EVM cross-chain batch', () => {
+  it('uses a bounded recent inclusion tip without raising maxFeePerGas', async () => {
+    expect(
+      shortDeadlineEvmPriorityFeeFromHistory({
+        reward: [['0x1'], ['0x4c4b40'], ['0x989680']]
+      })
+    ).toBe(5_000_000n)
+    expect(
+      shortDeadlineEvmPriorityFeeFromHistory({
+        reward: [['0x12a05f200'], ['0x12a05f200'], ['0x12a05f200']]
+      })
+    ).toBe(2_000_000_000n)
+
+    const send = vi.fn().mockResolvedValue({
+      reward: [['0x1'], ['0x4c4b40'], ['0x989680']]
+    })
+    await expect(
+      shortDeadlineEvmPriorityFeePerGas({ send })
+    ).resolves.toBe(5_000_000n)
+    expect(send).toHaveBeenCalledWith('eth_feeHistory', [
+      '0x8',
+      'latest',
+      [25]
+    ])
+
+    const signer = new Wallet(`0x${'32'.repeat(32)}`)
+    const signed = await signEvmCrossChainBatch({
+      runtime: ETHEREUM_DIRECT_SWAP_RUNTIME,
+      publicProvider: {
+        getFeeData: vi.fn().mockResolvedValue({
+          maxFeePerGas: 95_000_000n,
+          maxPriorityFeePerGas: 100_000n,
+          gasPrice: 45_000_000n
+        }),
+        estimateGas: vi.fn().mockResolvedValue(120_000n),
+        getBalance: vi.fn().mockResolvedValue(10n ** 18n)
+      } as unknown as JsonRpcProvider,
+      privateProvider: {
+        send: vi.fn().mockResolvedValue('0x0')
+      } as unknown as JsonRpcProvider,
+      signer,
+      authorizations: [],
+      sourceTransaction: {
+        chainId: 1,
+        to: '0x4444444444444444444444444444444444444444',
+        data: '0x1234',
+        value: 1n
+      },
+      minimumPriorityFeePerGas: 5_000_000n
+    })
+    const transaction = Transaction.from(
+      signed.sourceTransaction.rawTransaction
+    )
+    expect(transaction.maxPriorityFeePerGas).toBe(5_000_000n)
+    expect(transaction.maxFeePerGas).toBe(95_000_000n)
+  })
+
   it.each(['thorchain', 'mayachain'] as const)(
     'terminates a dropped expired native %s source without rebroadcasting',
     async (providerId) => {

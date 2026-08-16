@@ -1,4 +1,4 @@
-import { Interface, ZeroAddress } from 'ethers'
+import { Interface, Transaction, Wallet, ZeroAddress } from 'ethers'
 import {
   ASSOCIATED_TOKEN_PROGRAM_ID,
   TOKEN_PROGRAM_ID
@@ -17,7 +17,9 @@ import {
   estimateMayanEvmSourceGas,
   mayanArxFeeDisclosure,
   mayanEnforceableMinimumAtomic,
+  mayanEffectiveEvmSourceDeadlineMs,
   mayanEvmReferrerBasisPoints,
+  mayanEvmSourceTransactionDeadlineMs,
   mayanExecutionSourceGasLimit,
   mayanExpectedGasPrice,
   mayanFailureMessage,
@@ -25,10 +27,14 @@ import {
   mayanProviderFeeBps,
   mayanQuoteOptions,
   mayanSolanaReferrerInitializationInstruction,
+  normalizeMayanEvmSourceExpiry,
   type MayanAutomaticRoutePolicy,
   validateMayanAutomaticQuote
 } from '../src/main/swap/mayanAutomaticEvmRouteAdapter'
-import { MAYAN_EVM_GAS_ESTIMATE_API } from '../src/main/swap/mayanSwiftConfig'
+import {
+  MAYAN_EVM_GAS_ESTIMATE_API,
+  MAYAN_FORWARDER_ADDRESS
+} from '../src/main/swap/mayanSwiftConfig'
 import { getMayanAutomaticAsset } from '../src/main/swap/mayanAutomaticConfig'
 import { createMayanAutomaticRouteAdapters } from '../src/main/swap/mayanAutomaticRouteAdapters'
 import { getEvmSwapAsset } from '../src/main/swap/evmSwapConfig'
@@ -37,6 +43,7 @@ import {
   ARX_PUBLIC_TREASURY_ADDRESSES,
   ARX_SWAP_FEE_BASIS_POINTS
 } from '../src/shared/arxFees'
+import type { UnifiedCrossChainSwapOperation } from '../src/shared/wallet'
 
 const SOURCE = '0x000000000000000000000000000000000000dEaD'
 const DESTINATION = '0x2222222222222222222222222222222222222222'
@@ -47,6 +54,17 @@ const MEMO = '0x00112233445566778899aabbccddeeff'
 const FORWARDER = new Interface([
   'function swapAndForwardEth(uint256 amountIn,address swapProtocol,bytes swapData,address middleToken,uint256 minMiddleAmount,address mayanProtocol,bytes mayanData) payable'
 ])
+const ZERO_EX_ALLOWANCE_HOLDER = new Interface([
+  'function exec(address operator,address token,uint256 amount,address target,bytes data) payable'
+])
+const ZERO_EX_SETTLER = new Interface([
+  'function execute((address recipient,address buyToken,uint256 minAmountOut) slippage,bytes[] actions,bytes32 zid) payable returns (bool)'
+])
+const ZERO_EX_ACTIONS = new Interface([
+  'function NATIVE_CHECK(uint256 deadline,uint256 msgValue)'
+])
+const ZERO_EX_ALLOWANCE_HOLDER_ADDRESS =
+  '0x0000000000001fF3684f28c67538d4D072C22734'
 
 const policy: MayanAutomaticRoutePolicy = {
   providerId: 'mayan-swift',
@@ -152,6 +170,97 @@ describe('Mayan automatic EVM foundation', () => {
         maxFeePerGas: 250n
       })
     ).toBe(90n)
+    expect(
+      mayanExpectedGasPrice({
+        gasPrice: 100n,
+        maxFeePerGas: 250n,
+        maxPriorityFeePerGas: 1n,
+        minimumPriorityFeePerGas: 10n
+      })
+    ).toBe(109n)
+    expect(
+      mayanExpectedGasPrice({
+        gasPrice: 245n,
+        maxFeePerGas: 250n,
+        maxPriorityFeePerGas: 1n,
+        minimumPriorityFeePerGas: 10n
+      })
+    ).toBe(250n)
+  })
+
+  it('uses the embedded 0x source deadline and repairs legacy Mayan recovery state', async () => {
+    const sourceDeadlineSeconds = 2_000_000_000n
+    const bridgeDeadlineSeconds = sourceDeadlineSeconds + 4_200n
+    const nativeCheck = ZERO_EX_ACTIONS.encodeFunctionData('NATIVE_CHECK', [
+      sourceDeadlineSeconds,
+      300_000_000_000_000n
+    ])
+    const settlerData = ZERO_EX_SETTLER.encodeFunctionData('execute', [
+      [DESTINATION, ZeroAddress, 1n],
+      [nativeCheck],
+      `0x${'42'.repeat(32)}`
+    ])
+    const swapData = ZERO_EX_ALLOWANCE_HOLDER.encodeFunctionData('exec', [
+      SOURCE,
+      ZeroAddress,
+      0n,
+      '0x5555555555555555555555555555555555555555',
+      settlerData
+    ])
+    const data = FORWARDER.encodeFunctionData('swapAndForwardEth', [
+      300_000_000_000_000n,
+      ZERO_EX_ALLOWANCE_HOLDER_ADDRESS,
+      swapData,
+      '0x6666666666666666666666666666666666666666',
+      1n,
+      SWIFT,
+      '0x12345678'
+    ])
+    const transaction = {
+      to: MAYAN_FORWARDER_ADDRESS,
+      data,
+      value: 300_000_000_000_000n
+    }
+    const sourceDeadlineMs = Number(sourceDeadlineSeconds * 1_000n)
+
+    expect(mayanEvmSourceTransactionDeadlineMs(transaction)).toBe(
+      sourceDeadlineMs
+    )
+    expect(
+      mayanEffectiveEvmSourceDeadlineMs(
+        { deadline64: bridgeDeadlineSeconds.toString() } as never,
+        transaction
+      )
+    ).toBe(sourceDeadlineMs)
+
+    const signer = new Wallet(`0x${'31'.repeat(32)}`)
+    const rawTransaction = await signer.signTransaction({
+      type: 2,
+      chainId: 1,
+      nonce: 1,
+      ...transaction,
+      gasLimit: 500_000n,
+      maxFeePerGas: 2n,
+      maxPriorityFeePerGas: 1n
+    })
+    const signed = Transaction.from(rawTransaction)
+    const legacy = {
+      sourceTransaction: {
+        format: 'evm-raw-hex',
+        txHash: signed.hash!,
+        rawTransaction,
+        nonce: 1,
+        expiresAt: new Date(
+          Number(bridgeDeadlineSeconds * 1_000n)
+        ).toISOString()
+      }
+    } as unknown as UnifiedCrossChainSwapOperation
+    const normalized = normalizeMayanEvmSourceExpiry(legacy)
+
+    expect(normalized.sourceTransaction.expiresAt).toBe(
+      new Date(sourceDeadlineMs).toISOString()
+    )
+    expect(normalizeMayanEvmSourceExpiry(normalized)).toBe(normalized)
   })
 
   it('uses the quote-validated source gas cap when an exact approval must confirm first', () => {

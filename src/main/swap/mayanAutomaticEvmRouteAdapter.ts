@@ -73,6 +73,7 @@ import {
   assertPersistedEvmCrossChainBatch,
   planExactErc20Authorization,
   readExactAllowance,
+  shortDeadlineEvmPriorityFeePerGas,
   signEvmCrossChainBatch,
   submitSignedEvmCrossChainOperation,
   type EvmAuthorizationPlan
@@ -161,6 +162,141 @@ const MAYAN_FORWARDER = new Interface([
   'function mayanProtocols(address) view returns (bool)',
   'function swapProtocols(address) view returns (bool)'
 ])
+
+// Mayan's indirect EVM routes currently reuse the maintained 0x AllowanceHolder
+// and Settler calldata model. The bridge quote deadline and the source-side 0x
+// swap deadline are independent: the latter can expire much earlier. Decode
+// only the official ABI boundary so ARX never presents an expired source swap
+// as an indefinitely pending bridge operation.
+const ZERO_EX_ALLOWANCE_HOLDER_ADDRESS = getAddress(
+  '0x0000000000001fF3684f28c67538d4D072C22734'
+)
+const ZERO_EX_ALLOWANCE_HOLDER = new Interface([
+  'function exec(address operator,address token,uint256 amount,address target,bytes data) payable'
+])
+const ZERO_EX_SETTLER = new Interface([
+  'function execute((address recipient,address buyToken,uint256 minAmountOut) slippage,bytes[] actions,bytes32 zid) payable returns (bool)'
+])
+const ZERO_EX_ACTIONS = new Interface([
+  'function NATIVE_CHECK(uint256 deadline,uint256 msgValue)'
+])
+const ZERO_EX_NATIVE_CHECK_SELECTOR = ZERO_EX_ACTIONS.getFunction(
+  'NATIVE_CHECK'
+)!.selector.toLowerCase()
+
+function mayanDeadlineMilliseconds(seconds: bigint): number {
+  const milliseconds = Number(seconds * 1_000n)
+  if (!Number.isSafeInteger(milliseconds) || milliseconds <= 0) {
+    throw new Error('Mayan returned an invalid source-swap deadline')
+  }
+  return milliseconds
+}
+
+/**
+ * Returns the earliest source-side deadline encoded by a reviewed indirect
+ * EVM route. Undefined means the route has no recognized source-swap deadline,
+ * so the provider's bridge deadline remains the recovery boundary.
+ */
+export function mayanEvmSourceTransactionDeadlineMs(
+  transaction: TransactionRequest | Transaction
+): number | undefined {
+  if (
+    typeof transaction.data !== 'string' ||
+    (transaction.to &&
+      getAddress(String(transaction.to)) !== getAddress(MAYAN_FORWARDER_ADDRESS))
+  ) {
+    return undefined
+  }
+  const forwarder = MAYAN_FORWARDER.parseTransaction({
+    data: transaction.data,
+    value: transaction.value ?? undefined
+  })
+  if (
+    !forwarder ||
+    (forwarder.name !== 'swapAndForwardEth' &&
+      forwarder.name !== 'swapAndForwardERC20')
+  ) {
+    return undefined
+  }
+  const routerIndex = forwarder.name === 'swapAndForwardEth' ? 1 : 3
+  const swapDataIndex = forwarder.name === 'swapAndForwardEth' ? 2 : 4
+  if (
+    getAddress(String(forwarder.args[routerIndex])) !==
+    ZERO_EX_ALLOWANCE_HOLDER_ADDRESS
+  ) {
+    return undefined
+  }
+  const swapData = forwarder.args[swapDataIndex]
+  if (typeof swapData !== 'string') {
+    throw new Error('Mayan 0x source-swap calldata is invalid')
+  }
+  const allowanceHolder = ZERO_EX_ALLOWANCE_HOLDER.parseTransaction({
+    data: swapData
+  })
+  if (!allowanceHolder || allowanceHolder.name !== 'exec') {
+    throw new Error('Mayan 0x source-swap calldata is unrecognized')
+  }
+  const settlerData = allowanceHolder.args[4]
+  if (typeof settlerData !== 'string') {
+    throw new Error('Mayan 0x Settler calldata is invalid')
+  }
+  const settler = ZERO_EX_SETTLER.parseTransaction({ data: settlerData })
+  if (!settler || settler.name !== 'execute') {
+    throw new Error('Mayan 0x Settler calldata is unrecognized')
+  }
+  const deadlines: number[] = []
+  for (const action of settler.args[1] as readonly unknown[]) {
+    if (
+      typeof action !== 'string' ||
+      action.slice(0, 10).toLowerCase() !== ZERO_EX_NATIVE_CHECK_SELECTOR
+    ) {
+      continue
+    }
+    const nativeCheck = ZERO_EX_ACTIONS.parseTransaction({ data: action })
+    if (!nativeCheck || nativeCheck.name !== 'NATIVE_CHECK') {
+      throw new Error('Mayan 0x source-swap deadline action is invalid')
+    }
+    deadlines.push(mayanDeadlineMilliseconds(BigInt(nativeCheck.args[0])))
+  }
+  return deadlines.length > 0 ? Math.min(...deadlines) : undefined
+}
+
+export function mayanEffectiveEvmSourceDeadlineMs(
+  quote: ValidatedMayanQuote,
+  transaction: TransactionRequest | Transaction
+): number {
+  return Math.min(
+    mayanQuoteDeadlineMs(quote),
+    mayanEvmSourceTransactionDeadlineMs(transaction) ?? Number.POSITIVE_INFINITY
+  )
+}
+
+export function normalizeMayanEvmSourceExpiry(
+  operation: UnifiedCrossChainSwapOperation
+): UnifiedCrossChainSwapOperation {
+  if (operation.sourceTransaction.format !== 'evm-raw-hex') return operation
+  const embeddedDeadline = mayanEvmSourceTransactionDeadlineMs(
+    Transaction.from(operation.sourceTransaction.rawTransaction)
+  )
+  if (embeddedDeadline === undefined) return operation
+  const persistedExpiry = operation.sourceTransaction.expiresAt
+    ? Date.parse(operation.sourceTransaction.expiresAt)
+    : Number.POSITIVE_INFINITY
+  if (
+    !Number.isFinite(persistedExpiry) &&
+    operation.sourceTransaction.expiresAt
+  ) {
+    throw new Error('Persisted Mayan source expiry is invalid')
+  }
+  if (persistedExpiry <= embeddedDeadline) return operation
+  return {
+    ...operation,
+    sourceTransaction: {
+      ...operation.sourceTransaction,
+      expiresAt: new Date(embeddedDeadline).toISOString()
+    }
+  }
+}
 
 const MAYAN_SWIFT_V2 = new Interface([
   'function createOrderWithToken(address tokenIn,uint256 amountIn,(uint8 payloadType,bytes32 trader,bytes32 destAddr,uint16 destChainId,bytes32 referrerAddr,bytes32 tokenOut,uint64 minAmountOut,uint64 gasDrop,uint64 cancelFee,uint64 refundFee,uint64 deadline,uint8 referrerBps,uint8 auctionMode,bytes32 random) params,bytes customPayload) returns (bytes32 orderHash)'
@@ -263,15 +399,33 @@ export function mayanExpectedGasPrice(input: {
   readonly officialGasPrice?: bigint
   readonly gasPrice?: bigint | null
   readonly maxFeePerGas?: bigint | null
+  readonly maxPriorityFeePerGas?: bigint | null
+  readonly minimumPriorityFeePerGas?: bigint
 }): bigint | undefined {
   // maxFeePerGas is a user's hard ceiling, not the amount normally paid.
   // Prefer Mayan's current estimate or eth_gasPrice for UI cost estimates.
-  return (
+  const current =
     input.officialGasPrice ??
     input.gasPrice ??
     input.maxFeePerGas ??
     undefined
-  )
+  if (
+    current === undefined ||
+    input.minimumPriorityFeePerGas === undefined ||
+    input.maxPriorityFeePerGas === undefined ||
+    input.maxPriorityFeePerGas === null ||
+    input.minimumPriorityFeePerGas <= input.maxPriorityFeePerGas
+  ) {
+    return current
+  }
+  const adjusted =
+    current +
+    (input.minimumPriorityFeePerGas - input.maxPriorityFeePerGas)
+  return input.maxFeePerGas !== undefined &&
+    input.maxFeePerGas !== null &&
+    adjusted > input.maxFeePerGas
+    ? input.maxFeePerGas
+    : adjusted
 }
 const mayanTokenSchema = z
   .object({
@@ -399,6 +553,7 @@ interface InternalMayanEvmQuote {
   readonly destinationAddress: string
   readonly sourceTransaction: TransactionRequest
   readonly protocolTarget: string
+  readonly minimumPriorityFeePerGas?: bigint
   readonly orderHash?: string
 }
 
@@ -1780,29 +1935,38 @@ export class MayanAutomaticEvmRouteAdapter implements CrossChainRouteAdapter {
             intents: [],
             totalGasLimit: 0n
           } satisfies EvmAuthorizationPlan)
-      const [sourceGas, feeData, blockNumber] = await Promise.all([
-        estimateMayanEvmSourceGas(
-          provider,
-          sourceAddress,
-          payload.transaction,
-          {
-            transport: this.#transport,
-            chainId: runtime.chainId,
-            tokenIn: sourceAsset.canonicalToken
-          }
-        ),
-        provider.getFeeData(),
-        provider.getBlockNumber()
-      ])
+      const [sourceGas, feeData, blockNumber, minimumPriorityFeePerGas] =
+        await Promise.all([
+          estimateMayanEvmSourceGas(
+            provider,
+            sourceAddress,
+            payload.transaction,
+            {
+              transport: this.#transport,
+              chainId: runtime.chainId,
+              tokenIn: sourceAsset.canonicalToken
+            }
+          ),
+          provider.getFeeData(),
+          provider.getBlockNumber(),
+          runtime.networkId === 'ethereum'
+            ? shortDeadlineEvmPriorityFeePerGas(provider)
+            : Promise.resolve(undefined)
+        ])
       const gasPrice = mayanExpectedGasPrice({
         officialGasPrice: sourceGas.gasPrice,
         gasPrice: feeData.gasPrice,
-        maxFeePerGas: feeData.maxFeePerGas
+        maxFeePerGas: feeData.maxFeePerGas,
+        maxPriorityFeePerGas: feeData.maxPriorityFeePerGas,
+        minimumPriorityFeePerGas
       })
       const totalGas = sourceGas.gas + authorization.totalGasLimit
-      const deadline = new Date(
-        mayanQuoteDeadlineMs(protocolQuote)
-      ).toISOString()
+      const bridgeDeadlineMs = mayanQuoteDeadlineMs(protocolQuote)
+      const sourceDeadlineMs = mayanEffectiveEvmSourceDeadlineMs(
+        protocolQuote,
+        payload.transaction
+      )
+      const deadline = new Date(bridgeDeadlineMs).toISOString()
       const amountOut = BigInt(protocolQuote.expectedAmountOutBaseUnits)
       const amountOutMinimum = mayanEnforceableMinimumAtomic(protocolQuote)
       const protocol = mayanProtocolFor(protocolQuote)
@@ -1823,7 +1987,7 @@ export class MayanAutomaticEvmRouteAdapter implements CrossChainRouteAdapter {
       })
       const expiresAtMs = Math.min(
         Date.now() + QUOTE_TTL_MS,
-        mayanQuoteDeadlineMs(protocolQuote) - DEADLINE_SAFETY_MS
+        sourceDeadlineMs - DEADLINE_SAFETY_MS
       )
       if (expiresAtMs <= Date.now()) {
         throw new Error('Mayan route expired while ARX was verifying it')
@@ -1944,6 +2108,9 @@ export class MayanAutomaticEvmRouteAdapter implements CrossChainRouteAdapter {
         destinationAddress,
         sourceTransaction: payload.transaction,
         protocolTarget: payload.protocolTarget,
+        ...(minimumPriorityFeePerGas !== undefined
+          ? { minimumPriorityFeePerGas }
+          : {}),
         ...(orderHash ? { orderHash } : {})
       })
       return structuredClone(publicQuote)
@@ -2028,6 +2195,12 @@ export class MayanAutomaticEvmRouteAdapter implements CrossChainRouteAdapter {
                   const deadline = new Date(
                     mayanQuoteDeadlineMs(internal.protocolQuote)
                   ).toISOString()
+                  const sourceExpiresAt = new Date(
+                    mayanEffectiveEvmSourceDeadlineMs(
+                      internal.protocolQuote,
+                      payload.transaction
+                    )
+                  ).toISOString()
                   const commitment = calculateMayanEvmPreparedCommitment({
                     providerId: this.providerId,
                     protocol,
@@ -2070,7 +2243,13 @@ export class MayanAutomaticEvmRouteAdapter implements CrossChainRouteAdapter {
                     signer,
                     authorizations: authorization.intents,
                     sourceTransaction: payload.transaction,
-                    sourceExpiresAt: deadline,
+                    sourceExpiresAt,
+                    ...(internal.minimumPriorityFeePerGas !== undefined
+                      ? {
+                          minimumPriorityFeePerGas:
+                            internal.minimumPriorityFeePerGas
+                        }
+                      : {}),
                     ...(sourceGasLimit !== undefined ? { sourceGasLimit } : {})
                   })
                   const now = new Date().toISOString()
@@ -2256,22 +2435,27 @@ export class MayanAutomaticEvmRouteAdapter implements CrossChainRouteAdapter {
     initial: UnifiedCrossChainSwapOperation
   ): Promise<void> {
     if (!isMayanAutomaticEvmNetworkId(initial.sourceNetworkId)) return
+    let operation = normalizeMayanEvmSourceExpiry(initial)
+    if (operation !== initial) {
+      operation = { ...operation, updatedAt: new Date().toISOString() }
+      await this.#persistOperation(operation)
+    }
     const runtime = getDirectEvmSwapRuntime(initial.sourceNetworkId)
     let current = await withEvmProvider(
       runtime.network,
       this.#transport,
       (publicProvider) =>
         runtime.withPrivateProvider(this.#transport, async (privateProvider) => {
-          const target = this.#protocolTargetFromPersistedSource(initial)
+          const target = this.#protocolTargetFromPersistedSource(operation)
           await assertForwarderProtocol(publicProvider, target)
           const reconciled = await submitSignedEvmCrossChainOperation({
-            operation: initial,
+            operation,
             runtime,
             publicProvider,
             privateProvider,
             persist: (next) => this.#persistOperation(next),
             validateSource: (transaction) =>
-              this.#validatePersistedSource(transaction, initial)
+              this.#validatePersistedSource(transaction, operation)
           })
           if (reconciled.status === 'source-submitted') {
             const receipt = await publicProvider

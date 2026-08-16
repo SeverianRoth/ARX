@@ -11,6 +11,7 @@ transaction signing on the user's device.
 
 Download the current Windows installer from
 [GitHub Releases](https://github.com/SeverianRoth/ARX/releases/latest).
+Release changes are recorded in [CHANGELOG.md](./CHANGELOG.md).
 
 ## Features
 

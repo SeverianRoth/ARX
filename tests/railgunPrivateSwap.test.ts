@@ -1,3 +1,7 @@
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
+
+import { Interface, ZeroAddress } from 'ethers'
 import { describe, expect, it } from 'vitest'
 
 import {
@@ -152,5 +156,64 @@ describe('RAILGUN private direct-Uniswap calls', () => {
         crossContractCalls: calls
       })
     ).toThrow(/targets or values/)
+  })
+
+  it('uses the official Relay Adapt all-output unwrap and fixed public recipient', () => {
+    const recipient = '0x0000000000000000000000000000000000000042'
+    const deadline = Math.floor(Date.now() / 1000) + 180
+    const calls = buildRailgunPrivateSwapCalls({
+      route: route(),
+      dexInputUsdtAtomic: 4_950_000n,
+      minimumWethBeforeShieldAtomic: 2_000_000_000_000_000n,
+      publicRecipientAddress: recipient,
+      deadline
+    })
+    const officialRelayAdapt = new Interface(
+      JSON.parse(
+        readFileSync(
+          resolve(
+            'resources/railgun-runtime/node_modules/@railgun-community/engine/dist/abi/V2/RelayAdapt.json'
+          ),
+          'utf8'
+        )
+      )
+    )
+
+    expect(calls).toHaveLength(6)
+    expect(calls[4].to).toBe(RAILGUN_ETHEREUM_RELAY_ADAPT_ADDRESS)
+    expect(calls[5].to).toBe(RAILGUN_ETHEREUM_RELAY_ADAPT_ADDRESS)
+    expect(officialRelayAdapt.decodeFunctionData('unwrapBase', calls[4].data)[0]).toBe(0n)
+    const transfers = officialRelayAdapt.decodeFunctionData(
+      'transfer',
+      calls[5].data
+    )[0]
+    expect(transfers).toHaveLength(1)
+    expect(transfers[0].token.tokenType).toBe(0n)
+    expect(transfers[0].token.tokenAddress).toBe(ZeroAddress)
+    expect(transfers[0].token.tokenSubID).toBe(0n)
+    expect(transfers[0].to).toBe(recipient)
+    expect(transfers[0].value).toBe(0n)
+    expect(() =>
+      assertRailgunPrivateSwapCalls({
+        outputMode: 'public-native',
+        recipientAddress: recipient,
+        dexInputUsdtAtomic: '4950000',
+        minimumWethBeforeShieldAtomic: '2000000000000000',
+        deadline,
+        route: route(),
+        crossContractCalls: calls
+      })
+    ).not.toThrow()
+    expect(() =>
+      assertRailgunPrivateSwapCalls({
+        outputMode: 'public-native',
+        recipientAddress: '0x0000000000000000000000000000000000000043',
+        dexInputUsdtAtomic: '4950000',
+        minimumWethBeforeShieldAtomic: '2000000000000000',
+        deadline,
+        route: route(),
+        crossContractCalls: calls
+      })
+    ).toThrow(/recipient or all-output calls changed/)
   })
 })

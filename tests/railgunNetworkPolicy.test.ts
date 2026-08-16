@@ -5,9 +5,13 @@ import {
   performRailgunNetworkRequest,
   RailgunNetworkPolicy
 } from '../src/main/privacy/railgunNetworkPolicy'
-import type { RailgunWorkerNetworkRequest } from '../src/main/privacy/railgunProtocol'
+import {
+  RAILGUN_ETHEREUM_RPC_URLS,
+  RAILGUN_SCAN_HEAD_LAG_BLOCKS,
+  type RailgunWorkerNetworkRequest
+} from '../src/main/privacy/railgunProtocol'
 
-const RPC = 'https://ethereum-rpc.publicnode.com'
+const RPC = RAILGUN_ETHEREUM_RPC_URLS[0]
 const GRAPHQL =
   'https://rail-squid.squids.live/squid-railgun-ethereum-v2/graphql'
 const POI = 'https://ppoi.fdi.network'
@@ -52,6 +56,17 @@ function transportWith(
 }
 
 describe('RAILGUN fail-closed network policy', () => {
+  it('admits every exact current Ethereum fallback and no derived path', () => {
+    const policy = new RailgunNetworkPolicy(RAILGUN_ETHEREUM_RPC_URLS)
+    for (const rpcUrl of RAILGUN_ETHEREUM_RPC_URLS) {
+      expect(policy.classify(rpcUrl, 'POST')).toBe('rpc')
+      expect(() => policy.classify(`${rpcUrl}/extra`, 'POST')).toThrow()
+    }
+    expect(() =>
+      policy.classify('https://ethereum-rpc.publicnode.com', 'POST')
+    ).toThrow()
+  })
+
   it('admits only the exact required HTTPS endpoint and method pairs', () => {
     const policy = new RailgunNetworkPolicy([RPC])
     expect(policy.classify(RPC, 'POST')).toBe('rpc')
@@ -75,7 +90,8 @@ describe('RAILGUN fail-closed network policy', () => {
       ['https://ipfs-lb.com/ipfs/QmPinned/%2e%2e/outside', 'GET'],
       ['https://api.0x.org/swap', 'GET'],
       ['https://api.railway.xyz/quote', 'POST'],
-      ['wss://relay-a.rootedinprivacy.com:8000', 'GET']
+      ['wss://relay-a.rootedinprivacy.com:8000', 'GET'],
+      ['wss://waku1.privatepaymaster.com:443', 'GET']
     ]) {
       expect(() => policy.classify(url, method)).toThrow()
     }
@@ -107,6 +123,128 @@ describe('RAILGUN fail-closed network policy', () => {
     expect(result.status).toBe(200)
     expect(result.headers).toEqual([['content-type', 'application/json']])
     expect(new TextDecoder().decode(result.body)).toContain('"result":"0x1"')
+  })
+
+  it('turns malformed embedded transient RPC failures into provider failover', async () => {
+    for (const body of [
+      '{"jsonrpc":"2.0","id":1,"result":{"code":503,"message":"server unavailable"}}',
+      '[{"jsonrpc":"2.0","id":1,"result":"0x1"},{"jsonrpc":"2.0","id":2,"result":{"code":429,"message":"rate limited"}}]'
+    ]) {
+      const result = await performRailgunNetworkRequest(
+        transportWith(async () =>
+          new Response(body, {
+            status: 200,
+            headers: { 'content-type': 'application/json' }
+          })
+        ),
+        new RailgunNetworkPolicy([RPC]),
+        request(RPC)
+      )
+      expect(result.error).toBe(
+        'RAILGUN RPC returned an embedded transient provider failure'
+      )
+      expect(result.body).toBeUndefined()
+    }
+  })
+
+  it('exposes a conservative scan head only for the matching block-number response', async () => {
+    const upstreamBody = JSON.stringify({
+      jsonrpc: '2.0',
+      id: 'head',
+      result: '0x100'
+    })
+    const result = await performRailgunNetworkRequest(
+      transportWith(async () =>
+        new Response(upstreamBody, {
+          status: 200,
+          headers: {
+            'content-type': 'application/json',
+            'content-length': String(Buffer.byteLength(upstreamBody))
+          }
+        })
+      ),
+      new RailgunNetworkPolicy([RPC]),
+      request(
+        RPC,
+        'POST',
+        JSON.stringify({
+          jsonrpc: '2.0',
+          id: 'head',
+          method: 'eth_blockNumber',
+          params: []
+        })
+      )
+    )
+
+    const body = new TextDecoder().decode(result.body)
+    expect(JSON.parse(body)).toEqual({
+      jsonrpc: '2.0',
+      id: 'head',
+      result: `0x${(0x100 - RAILGUN_SCAN_HEAD_LAG_BLOCKS).toString(16)}`
+    })
+    expect(result.headers).toContainEqual([
+      'content-length',
+      String(Buffer.byteLength(body))
+    ])
+  })
+
+  it('normalizes matching batched heads without changing unrelated responses', async () => {
+    const requestBody = JSON.stringify([
+      {
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'eth_blockNumber',
+        params: []
+      },
+      { jsonrpc: '2.0', id: 2, method: 'eth_chainId', params: [] }
+    ])
+    const result = await performRailgunNetworkRequest(
+      transportWith(async () =>
+        new Response(
+          JSON.stringify([
+            { jsonrpc: '2.0', id: 2, result: '0x1' },
+            { jsonrpc: '2.0', id: 1, result: '0xa' }
+          ]),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        )
+      ),
+      new RailgunNetworkPolicy([RPC]),
+      request(RPC, 'POST', requestBody)
+    )
+
+    expect(JSON.parse(new TextDecoder().decode(result.body))).toEqual([
+      { jsonrpc: '2.0', id: 2, result: '0x1' },
+      { jsonrpc: '2.0', id: 1, result: '0x0' }
+    ])
+  })
+
+  it('preserves valid object results and standard JSON-RPC errors', async () => {
+    for (const body of [
+      '{"jsonrpc":"2.0","id":1,"result":{"code":1,"message":"valid application data","value":"0x1"}}',
+      '{"jsonrpc":"2.0","id":1,"error":{"code":503,"message":"server unavailable"}}'
+    ]) {
+      const result = await performRailgunNetworkRequest(
+        transportWith(async () =>
+          new Response(body, {
+            status: 200,
+            headers: { 'content-type': 'application/json' }
+          })
+        ),
+        new RailgunNetworkPolicy([RPC]),
+        request(
+          RPC,
+          'POST',
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: 1,
+            method: 'eth_blockNumber',
+            params: []
+          })
+        )
+      )
+      expect(result.error).toBeUndefined()
+      expect(new TextDecoder().decode(result.body)).toBe(body)
+    }
   })
 
   it('blocks forbidden destinations before the proxy transport can observe them', async () => {

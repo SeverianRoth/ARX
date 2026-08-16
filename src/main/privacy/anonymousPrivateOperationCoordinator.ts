@@ -11,12 +11,16 @@ import type {
   AnonymousPrivateOperation,
   AnonymousPrivateOperationPreview,
   AnonymousRailgunBucketBalances,
+  AnonymousShieldOutKind,
   WithdrawalActivityReport
 } from '../../shared/privacy'
 import type { OperationalWalletProfileKind } from '../../shared/wallet'
 import { parseDecimalUnits } from '../wallet/amounts'
 import type { WalletEngine } from '../wallet/engine'
-import { withEvmProvider } from '../wallet/evmRpc'
+import {
+  isRetryableEvmProviderError,
+  withEvmProvider
+} from '../wallet/evmRpc'
 import { EVM_NETWORKS } from '../wallet/networkConfig'
 import type { ProxyService } from '../network/proxyService'
 import {
@@ -28,19 +32,25 @@ import {
   RailgunPrivateSwapRoutePlanner,
   type RailgunPrivateSwapRoutePlan
 } from './railgunPrivateSwap'
-import type {
-  RailgunPreparePrivateSwapRequest,
-  RailgunPreparePrivateTransferRequest,
-  RailgunPrepareUnshieldRequest,
-  RailgunPrivateTransferEstimate,
-  RailgunUnshieldEstimate,
-  RailgunUnshieldKind
+import {
+  RAILGUN_ETHEREUM_USDT_ADDRESS,
+  RAILGUN_ETHEREUM_WETH_ADDRESS,
+  type RailgunBroadcasterQuote,
+  type RailgunPreparePrivateSwapRequest,
+  type RailgunPreparePrivateTransferRequest,
+  type RailgunPrepareUnshieldRequest,
+  type RailgunPrivateSwapEstimate,
+  type RailgunPrivateTransferEstimate,
+  type RailgunUnshieldEstimate,
+  type RailgunUnshieldKind
 } from './railgunProtocol'
 
 const CONFIRMATIONS = 2
 const RECEIPT_POLL_MS = 5_000
 const RECEIPT_TIMEOUT_MS = 20 * 60_000
 const BALANCE_SETTLE_TIMEOUT_MS = 90 * 60_000
+const PRIVATE_OBSERVATION_RETRY_TIMEOUT_MS = 2 * 60_000
+const PRIVATE_SWAP_TOTAL_REVIEW_ATTEMPTS = 5
 
 const ERC20_TRANSFER = new Interface([
   'event Transfer(address indexed from,address indexed to,uint256 value)'
@@ -89,6 +99,25 @@ function cleanError(error: unknown): string {
     .slice(0, 240)
 }
 
+export function isRetryablePrivateObservationError(error: unknown): boolean {
+  if (isRetryableEvmProviderError(error)) return true
+  return /(?:worker (?:is unavailable|exited)|timed out|temporarily unavailable|network (?:error|request)|connection (?:closed|failed|reset)|socket hang up|fetch failed|rate limit|cannot fulfill request|request aborted)/iu.test(
+    cleanError(error)
+  )
+}
+
+/**
+ * A broadcaster fee-policy rejection cannot reuse its checkpointed proof: the
+ * broadcaster address and exact fee are committed inside that proof. Retrying
+ * it would submit the same rejected payload forever. A fresh review is needed
+ * so the official estimator can bind a viable broadcaster and fee.
+ */
+export function privateFailureRequiresFreshReview(error: unknown): boolean {
+  return /(?:broadcaster rejected the private transaction|gas cost is too high(?: for this broadcaster)?|fee ratio\s*1:1)/iu.test(
+    cleanError(error)
+  )
+}
+
 function operationPreview(
   id: string,
   plan: RailgunPrivateSwapRoutePlan,
@@ -96,23 +125,41 @@ function operationPreview(
   walletContextProfile: OperationalWalletProfileKind
 ): AnonymousPrivateOperationPreview {
   const direction = plan.direction ?? 'usdt-to-weth'
+  const publicNative = plan.outputMode === 'public-native'
   const inputAsset = direction === 'weth-to-usdt' ? '0zk-weth' : '0zk-usdt'
-  const outputAsset = direction === 'weth-to-usdt' ? '0zk-usdt' : '0zk-weth'
-  const inputFeeAsset = direction === 'weth-to-usdt' ? 'weth' : 'usdt'
-  const outputFeeAsset = direction === 'weth-to-usdt' ? 'usdt' : 'weth'
+  const outputAsset = publicNative
+    ? 'eth'
+    : direction === 'weth-to-usdt'
+      ? '0zk-usdt'
+      : '0zk-weth'
+  const inputFeeAsset: 'usdt' | 'weth' =
+    direction === 'weth-to-usdt' ? 'weth' : 'usdt'
+  const outputFeeAsset: 'usdt' | 'weth' =
+    direction === 'weth-to-usdt' ? 'usdt' : 'weth'
+  const grossInputAtomic =
+    estimate.grossInputAmountAtomic ?? estimate.grossUsdtAmountAtomic
+  const totalInputAtomic = direction === 'usdt-to-weth'
+    ? (
+        BigInt(grossInputAtomic) +
+        BigInt(estimate.broadcasterFeeUsdtAtomic)
+      ).toString()
+    : grossInputAtomic
   return {
     version: 1,
     id,
-    kind: direction === 'weth-to-usdt'
-      ? 'private-weth-to-usdt'
-      : 'private-usdt-to-weth',
+    kind: publicNative
+      ? 'usdt-to-native-eth'
+      : direction === 'weth-to-usdt'
+        ? 'private-weth-to-usdt'
+        : 'private-usdt-to-weth',
     inputAsset,
     outputAsset,
-    inputAmountAtomic:
-      estimate.grossInputAmountAtomic ?? estimate.grossUsdtAmountAtomic,
+    inputAmountAtomic: totalInputAtomic,
     outputAmountAtomic: plan.quotedOutputAtomic ?? plan.quotedWethAtomic,
-    minimumOutputAtomic:
-      estimate.minimumPrivateOutputAtomic ?? estimate.minimumPrivateWethAtomic,
+    minimumOutputAtomic: publicNative
+      ? estimate.minimumOutputBeforeShieldAtomic ??
+        estimate.minimumWethBeforeShieldAtomic
+      : estimate.minimumPrivateOutputAtomic ?? estimate.minimumPrivateWethAtomic,
     protocolFeeAtomic:
       estimate.unshieldFeeInputAtomic ?? estimate.unshieldFeeUsdtAtomic,
     protocolFees: [
@@ -120,23 +167,32 @@ function operationPreview(
         asset: inputFeeAsset,
         amountAtomic:
           estimate.unshieldFeeInputAtomic ?? estimate.unshieldFeeUsdtAtomic,
-        label: 'RAILGUN unshield deduction'
+        label: 'RAILGUN unshield deduction' as const
       },
-      {
-        asset: outputFeeAsset,
-        amountAtomic:
-          estimate.shieldFeeOutputAtomic ?? estimate.shieldFeeWethAtomic,
-        label: 'RAILGUN reshield deduction'
-      }
+      ...(publicNative
+        ? []
+        : [{
+            asset: outputFeeAsset,
+            amountAtomic:
+              estimate.shieldFeeOutputAtomic ?? estimate.shieldFeeWethAtomic,
+            label: 'RAILGUN reshield deduction' as const
+          }])
     ],
+    broadcasterFeeAsset: 'usdt',
     broadcasterFeeUsdtAtomic: estimate.broadcasterFeeUsdtAtomic,
     gasEstimate: estimate.gasEstimate,
     gasPrice: estimate.gasPrice,
+    recipientAddress: publicNative ? plan.recipientAddress : undefined,
     walletContextProfile,
-    routeLabel: 'RAILGUN + direct Uniswap private swap',
-    routeHops: plan.publicRoute.map(
-      (hop) => `${hop.tokenInSymbol} → ${hop.tokenOutSymbol}`
-    ),
+    routeLabel: publicNative
+      ? 'RAILGUN + direct Uniswap shield out to native ETH'
+      : 'RAILGUN + direct Uniswap private swap',
+    routeHops: [
+      ...plan.publicRoute.map(
+        (hop) => `${hop.tokenInSymbol} → ${hop.tokenOutSymbol}`
+      ),
+      ...(publicNative ? ['WETH → native ETH', 'ETH → active public address'] : [])
+    ],
     expiresAt: new Date(
       Math.min(Date.parse(plan.expiresAt), estimate.broadcaster.expiration)
     ).toISOString(),
@@ -145,11 +201,25 @@ function operationPreview(
   }
 }
 
+function broadcasterFeeAsset(
+  broadcaster: RailgunBroadcasterQuote
+): 'usdt' | 'weth' {
+  const tokenAddress = broadcaster.tokenAddress.toLowerCase()
+  if (tokenAddress === RAILGUN_ETHEREUM_USDT_ADDRESS.toLowerCase()) {
+    return 'usdt'
+  }
+  if (tokenAddress === RAILGUN_ETHEREUM_WETH_ADDRESS.toLowerCase()) {
+    return 'weth'
+  }
+  throw new Error('Reviewed RAILGUN broadcaster fee token is unsupported')
+}
+
 function unshieldPreview(
   id: string,
   estimate: Awaited<ReturnType<AnonymousRailgunService['estimateUnshield']>>,
   walletContextProfile: OperationalWalletProfileKind,
-  withdrawalActivity?: WithdrawalActivityReport
+  withdrawalActivity?: WithdrawalActivityReport,
+  totalInputAtomic?: string
 ): AnonymousPrivateOperationPreview {
   const native = estimate.kind === 'weth-to-native-eth'
   return {
@@ -158,7 +228,7 @@ function unshieldPreview(
     kind: estimate.kind,
     inputAsset: native ? '0zk-weth' : '0zk-usdt',
     outputAsset: native ? 'eth' : 'usdt',
-    inputAmountAtomic: estimate.grossPrivateDebitAtomic,
+    inputAmountAtomic: totalInputAtomic ?? estimate.grossPrivateDebitAtomic,
     outputAmountAtomic: estimate.netPublicOutputAtomic,
     minimumOutputAtomic: estimate.netPublicOutputAtomic,
     protocolFeeAtomic: estimate.protocolFeeAtomic,
@@ -167,6 +237,7 @@ function unshieldPreview(
       amountAtomic: estimate.protocolFeeAtomic,
       label: 'RAILGUN unshield deduction'
     }],
+    broadcasterFeeAsset: broadcasterFeeAsset(estimate.broadcaster),
     broadcasterFeeUsdtAtomic: estimate.broadcasterFeeUsdtAtomic,
     gasEstimate: estimate.gasEstimate,
     gasPrice: estimate.gasPrice,
@@ -206,6 +277,7 @@ function privateTransferPreview(
     minimumOutputAtomic: amountAtomic,
     protocolFeeAtomic: '0',
     protocolFees: [],
+    broadcasterFeeAsset: 'usdt',
     broadcasterFeeUsdtAtomic: estimate.broadcasterFeeUsdtAtomic,
     gasEstimate: estimate.gasEstimate,
     gasPrice: estimate.gasPrice,
@@ -291,21 +363,20 @@ export class AnonymousPrivateOperationCoordinator {
         walletContextProfile
       })
     }
-    const gross = parseDecimalUnits(request.amount ?? request.amountUsdt ?? '', 6)
-    if (gross <= 0n) throw new Error('Private swap amount must be positive')
+    const totalSpend = parseDecimalUnits(
+      request.amount ?? request.amountUsdt ?? '',
+      6
+    )
+    if (totalSpend <= 0n) throw new Error('Private swap amount must be positive')
     const id = randomUUID()
     const status = await this.#service.getStatus()
-    const amounts = await this.#service.getPrivateSwapAmounts({
-      grossUsdtAmountAtomic: gross.toString()
-    })
-    const plan = await this.#planner.quote({ operationId: id, amounts })
-    const estimate = await this.#service.estimatePrivateSwap({
-      operationId: id,
-      grossUsdtAmountAtomic: plan.grossUsdtAmountAtomic,
-      minimumWethBeforeShieldAtomic: plan.minimumWethBeforeShieldAtomic,
-      crossContractCalls: plan.crossContractCalls,
-      gasPrice: plan.gasPrice
-    })
+    if (BigInt(status.balances.spendable) < totalSpend) {
+      throw new Error('Anonymous spendable 0zk USDT is too low')
+    }
+    const { plan, estimate } = await this.#quotePrivateUsdtSwapWithinTotal(
+      id,
+      totalSpend
+    )
     const preview = operationPreview(id, plan, estimate, walletContextProfile)
     const now = new Date().toISOString()
     await this.#withJournal(async (journal, entropy) => {
@@ -330,6 +401,65 @@ export class AnonymousPrivateOperationCoordinator {
       })
     })
     return preview
+  }
+
+  async #quotePrivateUsdtSwapWithinTotal(
+    operationId: string,
+    totalSpend: bigint,
+    output: {
+      readonly outputMode?: 'private' | 'public-native'
+      readonly recipientAddress?: string
+    } = {}
+  ): Promise<{
+    readonly plan: RailgunPrivateSwapRoutePlan
+    readonly estimate: RailgunPrivateSwapEstimate
+  }> {
+    let broadcasterFeeReserve = 0n
+    let reviewedBroadcaster: RailgunBroadcasterQuote | undefined
+    for (
+      let attempt = 0;
+      attempt < PRIVATE_SWAP_TOTAL_REVIEW_ATTEMPTS;
+      attempt += 1
+    ) {
+      const grossUsdt = totalSpend - broadcasterFeeReserve
+      const amounts = await this.#service.getPrivateSwapAmounts({
+        grossUsdtAmountAtomic: grossUsdt.toString()
+      })
+      const plan = await this.#planner.quote({
+        operationId,
+        amounts,
+        outputMode: output.outputMode,
+        recipientAddress: output.recipientAddress
+      })
+      const estimate = await this.#service.estimatePrivateSwap({
+        operationId,
+        outputMode: plan.outputMode,
+        recipientAddress: plan.recipientAddress,
+        grossUsdtAmountAtomic: plan.grossUsdtAmountAtomic,
+        minimumWethBeforeShieldAtomic: plan.minimumWethBeforeShieldAtomic,
+        crossContractCalls: plan.crossContractCalls,
+        gasPrice: plan.gasPrice,
+        ...(reviewedBroadcaster ? { reviewedBroadcaster } : {})
+      })
+      const reviewedGross = BigInt(
+        estimate.grossInputAmountAtomic ?? estimate.grossUsdtAmountAtomic
+      )
+      if (reviewedGross !== grossUsdt) {
+        throw new Error('Private swap estimate changed the reviewed input')
+      }
+      const broadcasterFee = BigInt(estimate.broadcasterFeeUsdtAtomic)
+      if (broadcasterFee <= 0n || broadcasterFee >= totalSpend) {
+        throw new Error(
+          'Private swap total is too low to cover the broadcaster fee'
+        )
+      }
+      reviewedBroadcaster = estimate.broadcaster
+      if (broadcasterFee <= broadcasterFeeReserve) return { plan, estimate }
+      broadcasterFeeReserve = broadcasterFee
+    }
+    throw new Error(
+      'Private swap broadcaster fee did not stabilize inside the entered total'
+    )
   }
 
   async #previewPrivateWethSwap(request: {
@@ -444,18 +574,169 @@ export class AnonymousPrivateOperationCoordinator {
     return preview
   }
 
-  async previewUnshield(request: {
+  async #previewUsdtToNativeEth(request: {
+    readonly amount: string
+    readonly destinationProfile: OperationalWalletProfileKind
+  }): Promise<AnonymousPrivateOperationPreview> {
+    const totalSpend = parseDecimalUnits(request.amount, 6)
+    if (totalSpend <= 0n) {
+      throw new Error('0zk USDT shield-out amount must be positive')
+    }
+    const [privateWallet, destinationWallet, status] = await Promise.all([
+      this.#anonymousEngine.getStatus(),
+      this.#publicEngines[request.destinationProfile].getStatus(),
+      this.#service.getStatus()
+    ])
+    if (!privateWallet.unlocked || !privateWallet.profile) {
+      throw new Error('Unlock the shared 0zk account before reviewing a shield out')
+    }
+    if (!destinationWallet.unlocked || !destinationWallet.profile) {
+      throw new Error(
+        `Unlock ${request.destinationProfile} before reviewing a shield out`
+      )
+    }
+    if (BigInt(status.balances.spendable) < totalSpend) {
+      throw new Error('Anonymous spendable 0zk USDT is too low')
+    }
+    const id = randomUUID()
+    const { plan, estimate } = await this.#quotePrivateUsdtSwapWithinTotal(
+      id,
+      totalSpend,
+      {
+        outputMode: 'public-native',
+        recipientAddress: destinationWallet.profile.evmAddress
+      }
+    )
+    const preview = operationPreview(
+      id,
+      plan,
+      estimate,
+      request.destinationProfile
+    )
+    const now = new Date().toISOString()
+    await this.#withJournal(async (journal, entropy) => {
+      await journal.create(entropy, {
+        version: 1,
+        operation: {
+          version: 1,
+          id,
+          kind: preview.kind,
+          stage: 'reviewed',
+          preview,
+          createdAt: now,
+          updatedAt: now
+        },
+        baselineUsdtSpendableAtomic: status.balances.spendable,
+        baselineWethSpendableAtomic: status.wethBalances?.spendable ?? '0',
+        baselineUsdtTotalAtomic: privateBalanceTotal(status.balances).toString(),
+        baselineWethTotalAtomic: privateBalanceTotal(
+          status.wethBalances
+        ).toString(),
+        privateSwap: { plan, estimate }
+      })
+    })
+    return preview
+  }
+
+  async #estimateDirectUnshieldWithinTotal(request: {
+    readonly operationId: string
     readonly kind: RailgunUnshieldKind
-    readonly netOutput: string
+    readonly totalSpendAtomic: bigint
+    readonly recipientAddress: string
+    readonly gasPrice: string
+  }): Promise<RailgunUnshieldEstimate> {
+    const inputFeeAsset = request.kind === 'weth-to-native-eth'
+      ? 'weth'
+      : 'usdt'
+    let broadcasterFeeReserve = 0n
+    let reviewedBroadcaster: RailgunBroadcasterQuote | undefined
+    for (
+      let attempt = 0;
+      attempt < PRIVATE_SWAP_TOTAL_REVIEW_ATTEMPTS;
+      attempt += 1
+    ) {
+      const grossPrivateDebit =
+        request.totalSpendAtomic - broadcasterFeeReserve
+      const amounts = await this.#service.getUnshieldAmounts({
+        grossPrivateDebitAtomic: grossPrivateDebit.toString()
+      })
+      const cost = await this.#service.estimateUnshieldCost({
+        operationId: request.operationId,
+        kind: request.kind,
+        grossPrivateDebitAtomic: amounts.grossPrivateDebitAtomic,
+        recipientAddress: request.recipientAddress,
+        gasPrice: request.gasPrice,
+        ...(reviewedBroadcaster ? { reviewedBroadcaster } : {})
+      })
+      if (
+        cost.grossPrivateDebitAtomic !== amounts.grossPrivateDebitAtomic ||
+        cost.protocolFeeAtomic !== amounts.protocolFeeAtomic ||
+        cost.netPublicOutputAtomic !== amounts.netPublicOutputAtomic
+      ) {
+        throw new Error('Unshield cost changed the official total-spend amounts')
+      }
+      const feeAsset = broadcasterFeeAsset(cost.broadcaster)
+      const finalize = () => this.#service.estimateUnshield({
+        operationId: request.operationId,
+        kind: request.kind,
+        targetNetOutputAtomic: amounts.netPublicOutputAtomic,
+        recipientAddress: request.recipientAddress,
+        gasPrice: request.gasPrice,
+        reviewedCost: cost
+      })
+      const broadcasterFee = BigInt(cost.broadcasterFeeUsdtAtomic)
+      if (broadcasterFee <= 0n) {
+        throw new Error('Shield-out broadcaster fee is invalid')
+      }
+      if (
+        feeAsset === inputFeeAsset &&
+        broadcasterFee >= request.totalSpendAtomic
+      ) {
+        throw new Error('Shield-out total is too low to cover the broadcaster fee')
+      }
+      reviewedBroadcaster = cost.broadcaster
+      // A fee paid in the other private asset is separate from the entered
+      // input-asset total. The official SDK accepts an independent fee token,
+      // so keep the complete entered amount available for the unshield.
+      if (feeAsset !== inputFeeAsset) return finalize()
+      if (broadcasterFee <= broadcasterFeeReserve) return finalize()
+      broadcasterFeeReserve = broadcasterFee
+    }
+    throw new Error(
+      'Shield-out broadcaster fee did not stabilize inside the entered total'
+    )
+  }
+
+  async previewUnshield(request: {
+    readonly kind: AnonymousShieldOutKind
+    readonly netOutput?: string
+    readonly amount?: string
     readonly destinationProfile?: OperationalWalletProfileKind
   }): Promise<AnonymousPrivateOperationPreview> {
-    if (!['usdt', 'weth-to-native-eth'].includes(request.kind)) {
+    if (!['usdt', 'weth-to-native-eth', 'usdt-to-native-eth'].includes(request.kind)) {
       throw new Error('Unshield kind is invalid')
     }
-    const decimals = request.kind === 'usdt' ? 6 : 18
-    const target = parseDecimalUnits(request.netOutput, decimals)
-    if (target <= 0n) throw new Error('Unshield net output must be positive')
     const destinationProfile = request.destinationProfile ?? 'anonymous'
+    if (request.kind === 'usdt-to-native-eth') {
+      return this.#previewUsdtToNativeEth({
+        amount: request.amount ?? '',
+        destinationProfile
+      })
+    }
+    const kind: RailgunUnshieldKind = request.kind
+    const decimals = kind === 'usdt' ? 6 : 18
+    const totalSpendMode = request.amount !== undefined
+    const requestedAmount = parseDecimalUnits(
+      totalSpendMode ? request.amount ?? '' : request.netOutput ?? '',
+      decimals
+    )
+    if (requestedAmount <= 0n) {
+      throw new Error(
+        totalSpendMode
+          ? 'Shield-out total spend must be positive'
+          : 'Unshield net output must be positive'
+      )
+    }
     const [privateWallet, destinationWallet] = await Promise.all([
       this.#anonymousEngine.getStatus(),
       this.#publicEngines[destinationProfile].getStatus()
@@ -471,13 +752,62 @@ export class AnonymousPrivateOperationCoordinator {
       this.#service.getStatus(),
       this.#planner.currentGasPrice()
     ])
-    const estimate = await this.#service.estimateUnshield({
-      operationId: id,
-      kind: request.kind,
-      targetNetOutputAtomic: target.toString(),
-      recipientAddress: destinationWallet.profile.evmAddress,
-      gasPrice
-    })
+    const available = kind === 'usdt'
+      ? BigInt(status.balances.spendable)
+      : BigInt(status.wethBalances?.spendable ?? '0')
+    if (totalSpendMode && available < requestedAmount) {
+      throw new Error(
+        kind === 'usdt'
+          ? 'Anonymous spendable 0zk USDT is too low'
+          : 'Anonymous spendable 0zk ETH is too low'
+      )
+    }
+    const estimate = totalSpendMode
+      ? await this.#estimateDirectUnshieldWithinTotal({
+          operationId: id,
+          kind,
+          totalSpendAtomic: requestedAmount,
+          recipientAddress: destinationWallet.profile.evmAddress,
+          gasPrice
+        })
+      : await this.#service.estimateUnshield({
+          operationId: id,
+          kind,
+          targetNetOutputAtomic: requestedAmount.toString(),
+          recipientAddress: destinationWallet.profile.evmAddress,
+          gasPrice
+        })
+    const feeAsset = broadcasterFeeAsset(estimate.broadcaster)
+    const inputFeeAsset = kind === 'usdt' ? 'usdt' : 'weth'
+    const broadcasterFee = BigInt(estimate.broadcasterFeeUsdtAtomic)
+    const grossPrivateDebit = BigInt(estimate.grossPrivateDebitAtomic)
+    const inputRequired = grossPrivateDebit +
+      (feeAsset === inputFeeAsset ? broadcasterFee : 0n)
+    if (available < inputRequired) {
+      throw new Error(
+        kind === 'usdt'
+          ? 'Anonymous spendable 0zk USDT is too low'
+          : 'Anonymous spendable 0zk ETH is too low'
+      )
+    }
+    if (
+      feeAsset === 'usdt' &&
+      inputFeeAsset !== 'usdt' &&
+      BigInt(status.balances.spendable) < broadcasterFee
+    ) {
+      throw new Error(
+        'No approved WETH RAILGUN broadcaster is available and Anonymous spendable 0zk USDT cannot pay the fallback broadcaster fee'
+      )
+    }
+    if (
+      feeAsset === 'weth' &&
+      inputFeeAsset !== 'weth' &&
+      BigInt(status.wethBalances?.spendable ?? '0') < broadcasterFee
+    ) {
+      throw new Error(
+        'No approved USDT RAILGUN broadcaster is available and Anonymous spendable 0zk ETH cannot pay the fallback broadcaster fee'
+      )
+    }
     const ownTransactionHashes = await this.#withJournal(
       async (journal, entropy) =>
         (await journal.list(entropy))
@@ -485,7 +815,7 @@ export class AnonymousPrivateOperationCoordinator {
           .filter((hash): hash is string => Boolean(hash))
     )
     const withdrawalActivity = await this.#service.scanWithdrawalActivity({
-      asset: request.kind === 'usdt' ? '0zk-usdt' : '0zk-weth',
+      asset: kind === 'usdt' ? '0zk-usdt' : '0zk-weth',
       selectedNoteEligibilityBlocks: estimate.selectedNotes.map(
         (note) => note.eligibilityBlock
       ),
@@ -495,7 +825,8 @@ export class AnonymousPrivateOperationCoordinator {
       id,
       estimate,
       destinationProfile,
-      withdrawalActivity
+      withdrawalActivity,
+      totalSpendMode ? requestedAmount.toString() : undefined
     )
     const now = new Date().toISOString()
     await this.#withJournal(async (journal, entropy) => {
@@ -585,7 +916,9 @@ export class AnonymousPrivateOperationCoordinator {
           ['authorized', 'proof-generating', 'proof-ready', 'broadcasting', 'confirming'].includes(
             record.operation.stage
           ) ||
-          (record.operation.stage === 'failed' && record.operation.recoverable)
+          (record.operation.stage === 'failed' &&
+            record.operation.recoverable &&
+            !privateFailureRequiresFreshReview(record.operation.error))
         ) {
           this.#launch(record.operation.id)
         }
@@ -646,16 +979,24 @@ export class AnonymousPrivateOperationCoordinator {
       return
     }
     const estimate = record.unshield!.estimate
+    const feeAsset = broadcasterFeeAsset(estimate.broadcaster)
     if (estimate.kind === 'usdt') {
-      if (usdt < BigInt(estimate.grossPrivateDebitAtomic) + fee) {
+      const needed = BigInt(estimate.grossPrivateDebitAtomic) +
+        (feeAsset === 'usdt' ? fee : 0n)
+      if (usdt < needed) {
         throw new Error('Anonymous spendable 0zk USDT is too low')
+      }
+      if (feeAsset === 'weth' && weth < fee) {
+        throw new Error('Anonymous spendable 0zk ETH cannot pay the broadcaster')
       }
       return
     }
-    if (weth < BigInt(estimate.grossPrivateDebitAtomic)) {
+    const needed = BigInt(estimate.grossPrivateDebitAtomic) +
+      (feeAsset === 'weth' ? fee : 0n)
+    if (weth < needed) {
       throw new Error('Anonymous spendable 0zk WETH is too low')
     }
-    if (usdt < fee) {
+    if (feeAsset === 'usdt' && usdt < fee) {
       throw new Error('Anonymous spendable 0zk USDT cannot pay the broadcaster')
     }
   }
@@ -677,6 +1018,7 @@ export class AnonymousPrivateOperationCoordinator {
     try {
       let record = await this.#loadRecord(operationId)
       if (record.operation.stage === 'failed') {
+        if (privateFailureRequiresFreshReview(record.operation.error)) return
         const resumeStage = record.operation.publicTransactionHash
           ? 'confirming'
           : record.prepared
@@ -695,6 +1037,10 @@ export class AnonymousPrivateOperationCoordinator {
                   operationId,
                   direction:
                     record.privateSwap.plan.direction ?? 'usdt-to-weth',
+                  outputMode:
+                    record.privateSwap.plan.outputMode ?? 'private',
+                  recipientAddress:
+                    record.privateSwap.plan.recipientAddress,
                   grossInputAmountAtomic:
                     record.privateSwap.plan.grossInputAtomic ??
                     record.privateSwap.plan.grossUsdtAmountAtomic,
@@ -773,7 +1119,8 @@ export class AnonymousPrivateOperationCoordinator {
         if (
           record.operation.kind === 'private-usdt-to-weth' ||
           record.operation.kind === 'private-weth-to-usdt' ||
-          record.operation.kind === 'weth-to-native-eth'
+          record.operation.kind === 'weth-to-native-eth' ||
+          record.operation.kind === 'usdt-to-native-eth'
         ) {
           const checked = await this.#service.validateRelayAdaptReceipt({
             operationId,
@@ -810,7 +1157,9 @@ export class AnonymousPrivateOperationCoordinator {
     const startedAt = Date.now()
     while (Date.now() - startedAt < RECEIPT_TIMEOUT_MS) {
       if (signal.aborted) throw new Error('Private operation stopped')
-      const result = await this.#providerAccess.run(async (provider) => {
+      let result: TransactionReceipt | undefined
+      try {
+        result = await this.#providerAccess.run(async (provider) => {
           const receipt = await provider.getTransactionReceipt(transactionHash)
           if (!receipt) return undefined
           if (receipt.status !== 1) {
@@ -821,6 +1170,9 @@ export class AnonymousPrivateOperationCoordinator {
             ? receipt
             : undefined
         })
+      } catch (error) {
+        if (!isRetryablePrivateObservationError(error)) throw error
+      }
       if (result) return result
       await wait(RECEIPT_POLL_MS, signal)
     }
@@ -848,15 +1200,19 @@ export class AnonymousPrivateOperationCoordinator {
     if (record.unshield) {
       const settled = await this.#verifyPublicUnshieldOutput(
         record.unshield.estimate,
-        receipt
+        receipt,
+        signal
       )
-      const wethDebit = record.unshield.estimate.kind === 'weth-to-native-eth'
-        ? BigInt(record.unshield.estimate.grossPrivateDebitAtomic)
-        : 0n
-      const usdtDebit = broadcasterFee +
-        (record.unshield.estimate.kind === 'usdt'
-          ? BigInt(record.unshield.estimate.grossPrivateDebitAtomic)
-          : 0n)
+      const feeAsset = broadcasterFeeAsset(record.unshield.estimate.broadcaster)
+      const grossDebit = BigInt(record.unshield.estimate.grossPrivateDebitAtomic)
+      const wethDebit =
+        (record.unshield.estimate.kind === 'weth-to-native-eth'
+          ? grossDebit
+          : 0n) +
+        (feeAsset === 'weth' ? broadcasterFee : 0n)
+      const usdtDebit =
+        (record.unshield.estimate.kind === 'usdt' ? grossDebit : 0n) +
+        (feeAsset === 'usdt' ? broadcasterFee : 0n)
       return this.#waitForExactPrivateSettlement({
         signal,
         baselineUsdt,
@@ -896,10 +1252,38 @@ export class AnonymousPrivateOperationCoordinator {
     }
 
     const swap = record.privateSwap!.estimate
+    const swapPlan = record.privateSwap!.plan
     const direction = swap.direction ?? 'usdt-to-weth'
     const gross = BigInt(
       swap.grossInputAmountAtomic ?? swap.grossUsdtAmountAtomic
     )
+    if ((swap.outputMode ?? 'private') === 'public-native') {
+      const recipientAddress = swapPlan.recipientAddress
+      if (!recipientAddress) {
+        throw new Error('Reviewed public native exit recipient is missing')
+      }
+      const minimumPublicOutput = BigInt(
+        swap.minimumOutputBeforeShieldAtomic ??
+          swap.minimumWethBeforeShieldAtomic
+      )
+      const settled = await this.#verifyNativeEthOutput(
+        recipientAddress,
+        receipt,
+        minimumPublicOutput,
+        false,
+        signal
+      )
+      return this.#waitForExactPrivateSettlement({
+        signal,
+        baselineUsdt,
+        baselineWeth,
+        expectedUsdtDebit: broadcasterFee + gross,
+        expectedWethDebit: 0n,
+        settledOutputAtomic: settled.toString(),
+        requireWethSpendableIncrease: 0n,
+        baselineWethSpendable: BigInt(record.baselineWethSpendableAtomic)
+      })
+    }
     const minimumOutput = BigInt(
       swap.minimumPrivateOutputAtomic ?? swap.minimumPrivateWethAtomic
     )
@@ -968,7 +1352,16 @@ export class AnonymousPrivateOperationCoordinator {
       input.baselineWeth - input.expectedWethDebit
     const startedAt = Date.now()
     while (Date.now() - startedAt < BALANCE_SETTLE_TIMEOUT_MS) {
-      const status = await this.#service.refreshBalances()
+      let status: Awaited<
+        ReturnType<AnonymousRailgunService['refreshBalances']>
+      >
+      try {
+        status = await this.#service.refreshBalances()
+      } catch (error) {
+        if (!isRetryablePrivateObservationError(error)) throw error
+        await wait(RECEIPT_POLL_MS, input.signal)
+        continue
+      }
       const usdtTotal = privateBalanceTotal(status.balances)
       const wethTotal = privateBalanceTotal(status.wethBalances)
       if (
@@ -1005,9 +1398,18 @@ export class AnonymousPrivateOperationCoordinator {
               (input.privateOutput?.baselineSpendableAtomic ??
                 input.baselineWethSpendable) + minimumOutput)
       if (exactDebits && privateOutputSpendable) {
-        const settledPrivateHistoryTxids = input.privateTransferHistory
-          ? await this.#privateTransferHistoryMatch(input.privateTransferHistory)
-          : undefined
+        let settledPrivateHistoryTxids: readonly string[] | undefined
+        try {
+          settledPrivateHistoryTxids = input.privateTransferHistory
+            ? await this.#privateTransferHistoryMatch(
+                input.privateTransferHistory
+              )
+            : undefined
+        } catch (error) {
+          if (!isRetryablePrivateObservationError(error)) throw error
+          await wait(RECEIPT_POLL_MS, input.signal)
+          continue
+        }
         if (input.privateTransferHistory && !settledPrivateHistoryTxids) {
           await wait(RECEIPT_POLL_MS, input.signal)
           continue
@@ -1095,7 +1497,8 @@ export class AnonymousPrivateOperationCoordinator {
 
   async #verifyPublicUnshieldOutput(
     estimate: RailgunUnshieldEstimate,
-    receipt: TransactionReceipt
+    receipt: TransactionReceipt,
+    signal: AbortSignal
   ): Promise<bigint> {
     const expected = BigInt(estimate.netPublicOutputAtomic)
     if (estimate.kind === 'usdt') {
@@ -1126,20 +1529,62 @@ export class AnonymousPrivateOperationCoordinator {
       return received
     }
 
-    if (receipt.blockNumber <= 0) {
-      throw new Error('Native ETH unshield receipt block is invalid')
+    return this.#verifyNativeEthOutput(
+      estimate.recipientAddress,
+      receipt,
+      expected,
+      true,
+      signal
+    )
+  }
+
+  async #verifyNativeEthOutput(
+    recipientAddress: string,
+    receipt: TransactionReceipt,
+    reviewedOutput: bigint,
+    exact: boolean,
+    signal: AbortSignal
+  ): Promise<bigint> {
+    if (receipt.blockNumber <= 0 || reviewedOutput <= 0n) {
+      throw new Error('Native ETH shield-out receipt or amount is invalid')
     }
-    const [before, after] = await this.#providerAccess.run(
-      async (provider) => Promise.all([
-        provider.getBalance(estimate.recipientAddress, receipt.blockNumber - 1),
-        provider.getBalance(estimate.recipientAddress, receipt.blockNumber)
-      ])
+    const [before, after] = await this.#retryPrivateObservation(
+      () =>
+        this.#providerAccess.run(async (provider) =>
+          Promise.all([
+            provider.getBalance(recipientAddress, receipt.blockNumber - 1),
+            provider.getBalance(recipientAddress, receipt.blockNumber)
+          ])
+        ),
+      signal
     )
     const received = after >= before ? after - before : 0n
-    if (received !== expected) {
-      throw new Error('Confirmed native ETH unshield output differs from review')
+    if (
+      (exact && received !== reviewedOutput) ||
+      (!exact && received < reviewedOutput)
+    ) {
+      throw new Error('Confirmed native ETH shield-out output differs from review')
     }
     return received
+  }
+
+  async #retryPrivateObservation<T>(
+    operation: () => Promise<T>,
+    signal: AbortSignal
+  ): Promise<T> {
+    const startedAt = Date.now()
+    let lastError: unknown = new Error('Private settlement observation failed')
+    while (Date.now() - startedAt < PRIVATE_OBSERVATION_RETRY_TIMEOUT_MS) {
+      if (signal.aborted) throw new Error('Private operation stopped')
+      try {
+        return await operation()
+      } catch (error) {
+        if (!isRetryablePrivateObservationError(error)) throw error
+        lastError = error
+      }
+      await wait(RECEIPT_POLL_MS, signal)
+    }
+    throw lastError
   }
 
   async #loadRecord(operationId: string): Promise<AnonymousPrivateOperationRecord> {
@@ -1192,6 +1637,7 @@ export class AnonymousPrivateOperationCoordinator {
       error: cleanError(error),
       recoverable:
         Boolean(current.prepared || current.operation.publicTransactionHash) &&
+        !privateFailureRequiresFreshReview(error) &&
         !/expired|differs from review|debit exceeds reviewed|reverted|embedded call failed/iu.test(
           cleanError(error)
         )

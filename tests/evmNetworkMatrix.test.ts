@@ -172,6 +172,14 @@ describe('typed EVM network matrix', () => {
     expect(EVM_NETWORKS.bsc.rpcUrls).toContain(
       'https://bsc-rpc.publicnode.com'
     )
+    expect(EVM_NETWORKS.ethereum.rpcUrls).toEqual([
+      'https://ethereum-rpc.publicnode.com',
+      'https://public.1rpc.io/eth',
+      'https://eth-mainnet.g.alchemy.com/public'
+    ])
+    expect(EVM_NETWORKS.ethereum.rpcUrls).not.toContain(
+      'https://cloudflare-eth.com'
+    )
   })
 
   it('records reviewed keyless history coverage without inventing BSC support', () => {

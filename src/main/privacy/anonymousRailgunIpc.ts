@@ -1,6 +1,7 @@
 import { ipcMain } from 'electron'
 
 import { ARX_IPC } from '../../shared/ipc'
+import type { AnonymousShieldOutKind } from '../../shared/privacy'
 import { assertMainFrameIpcSender } from '../ipcSecurity'
 import type { WalletProfileManager } from '../wallet/profileManager'
 import type { AnonymousRailgunService } from './anonymousRailgunService'
@@ -133,15 +134,24 @@ export function registerAnonymousRailgunIpc(
     const netOutput = request && typeof request === 'object'
       ? Reflect.get(request, 'netOutput')
       : undefined
+    const amount = request && typeof request === 'object'
+      ? Reflect.get(request, 'amount')
+      : undefined
+    const usdtToNativeEth = kind === 'usdt-to-native-eth'
+    const hasNetOutput = typeof netOutput === 'string'
+    const hasAmount = typeof amount === 'string'
     if (
-      !['usdt', 'weth-to-native-eth'].includes(String(kind)) ||
-      typeof netOutput !== 'string'
+      !['usdt', 'weth-to-native-eth', 'usdt-to-native-eth'].includes(String(kind)) ||
+      hasNetOutput === hasAmount ||
+      (usdtToNativeEth && !hasAmount)
     ) {
       throw new Error('Unshield preview request is invalid')
     }
     return privateOperations.previewUnshield({
-      kind: kind as 'usdt' | 'weth-to-native-eth',
-      netOutput,
+      kind: kind as AnonymousShieldOutKind,
+      ...(hasAmount
+        ? { amount: amount as string }
+        : { netOutput: netOutput as string }),
       destinationProfile
     })
   })

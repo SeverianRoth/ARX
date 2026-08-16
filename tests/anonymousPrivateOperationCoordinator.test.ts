@@ -7,6 +7,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import {
   AnonymousPrivateOperationCoordinator,
+  isRetryablePrivateObservationError,
+  privateFailureRequiresFreshReview,
   type AnonymousPrivateProviderAccess
 } from '../src/main/privacy/anonymousPrivateOperationCoordinator'
 import { AnonymousPrivateOperationJournal } from '../src/main/privacy/anonymousPrivateOperationJournal'
@@ -19,6 +21,7 @@ import {
   type RailgunPreparedPrivateTransaction,
   type RailgunPrivateSwapEstimate,
   type RailgunPrivateTransferEstimate,
+  type RailgunUnshieldCostEstimate,
   type RailgunUnshieldEstimate,
   type RailgunUnshieldKind
 } from '../src/main/privacy/railgunProtocol'
@@ -140,7 +143,9 @@ function estimate(
     overallBatchMinGasPrice: '1000000000',
     broadcaster: {
       railgunAddress: `0zk${'q'.repeat(100)}`,
-      tokenAddress: RAILGUN_ETHEREUM_USDT_ADDRESS,
+      tokenAddress: native
+        ? RAILGUN_ETHEREUM_WETH_ADDRESS
+        : RAILGUN_ETHEREUM_USDT_ADDRESS,
       feePerUnitGas: '1000000000000',
       expiration: Date.now() + 120_000,
       feesId: 'fixture-fee',
@@ -214,8 +219,11 @@ function harness(options: {
   ) => Promise<{ readonly transactionHash: string; readonly submittedAt: string }>
   readonly receipt: (hash: string) => TransactionReceipt
   readonly nativeDelta?: bigint
+  readonly initialUsdtAtomic?: string
+  readonly initialWethAtomic?: string
   readonly settledUsdtAtomic?: string
   readonly settledWethAtomic?: string
+  readonly nativeFeeAsset?: 'weth' | 'usdt'
 }) {
   const entropy = Buffer.alloc(32, 41)
   const anonymousEngine = {
@@ -244,14 +252,24 @@ function harness(options: {
     readonly asset?: '0zk-usdt' | '0zk-weth'
   }) => withdrawalActivity(request?.asset))
   const settledUsdtAtomic = options.settledUsdtAtomic ??
-    (options.kind === 'usdt' ? '8987493' : '9990000')
+    (options.kind === 'usdt'
+      ? '8987493'
+      : options.nativeFeeAsset === 'usdt'
+        ? '9990000'
+        : '10000000')
   const settledWethAtomic = options.settledWethAtomic ??
     (options.kind === 'weth-to-native-eth'
-      ? '3997493734335839'
+      ? options.nativeFeeAsset === 'usdt'
+        ? '3997493734335839'
+        : '3997493734325839'
       : '5000000000000000')
   const currentStatus = () => ({
-    balances: balances(settled ? settledUsdtAtomic : undefined),
-    wethBalances: wethBalances(settled ? settledWethAtomic : undefined)
+    balances: balances(
+      settled ? settledUsdtAtomic : options.initialUsdtAtomic
+    ),
+    wethBalances: wethBalances(
+      settled ? settledWethAtomic : options.initialWethAtomic
+    )
   })
   const service = {
     getStatus: vi.fn(async () => currentStatus()),
@@ -259,7 +277,19 @@ function harness(options: {
     estimateUnshield: vi.fn(async (request: {
       readonly operationId: string
       readonly kind: RailgunUnshieldKind
-    }) => estimate(request.operationId, request.kind)),
+    }) => {
+      const value = estimate(request.operationId, request.kind)
+      return request.kind === 'weth-to-native-eth' &&
+          options.nativeFeeAsset === 'usdt'
+        ? {
+            ...value,
+            broadcaster: {
+              ...value.broadcaster,
+              tokenAddress: RAILGUN_ETHEREUM_USDT_ADDRESS
+            }
+          }
+        : value
+    }),
     scanWithdrawalActivity,
     prepareUnshield,
     broadcastPrivateTransaction,
@@ -302,6 +332,48 @@ function harness(options: {
 }
 
 describe('Anonymous private-operation coordinator', () => {
+  it('retries only transient post-broadcast observation failures', () => {
+    expect(
+      isRetryablePrivateObservationError(
+        Object.assign(new Error('provider failed'), { code: 'NETWORK_ERROR' })
+      )
+    ).toBe(true)
+    expect(
+      isRetryablePrivateObservationError(
+        new Error('Anonymous RAILGUN refresh-balances timed out')
+      )
+    ).toBe(true)
+    expect(
+      isRetryablePrivateObservationError(
+        new Error('Confirmed private debit exceeds reviewed amount')
+      )
+    ).toBe(false)
+    expect(
+      isRetryablePrivateObservationError(
+        new Error('Private transaction reverted')
+      )
+    ).toBe(false)
+    expect(
+      privateFailureRequiresFreshReview(
+        new Error(
+          'Gas cost is too high for this broadcaster. Select Fee Ratio 1:1.'
+        )
+      )
+    ).toBe(true)
+    expect(
+      privateFailureRequiresFreshReview(
+        new Error('Gas cost is too high, please refresh and try again')
+      )
+    ).toBe(true)
+    expect(
+      privateFailureRequiresFreshReview(
+        new Error(
+          'RAILGUN broadcaster rejected the private transaction: any retained provider diagnostic'
+        )
+      )
+    ).toBe(true)
+  })
+
   it('settles a private send only after exact official history reconciliation', async () => {
     const directory = await mkdtemp(join(tmpdir(), 'arx-private-coordinator-'))
     directories.push(directory)
@@ -447,7 +519,7 @@ describe('Anonymous private-operation coordinator', () => {
     }
   })
 
-  it('reconciles the private swap input, spendable output, and shielded remainder', async () => {
+  it('deducts the broadcaster fee from a near-max swap and reconciles the exact total', async () => {
     const directory = await mkdtemp(join(tmpdir(), 'arx-private-coordinator-'))
     directories.push(directory)
     const entropy = Buffer.alloc(32, 41)
@@ -461,11 +533,21 @@ describe('Anonymous private-operation coordinator', () => {
       getPrivacyProfileId: () => PROFILE_ID,
       registerSessionDisposer: vi.fn(() => vi.fn())
     } as unknown as WalletEngine
-    const estimateFor = (operationId: string): RailgunPrivateSwapEstimate => ({
+    const swapAmounts = (grossUsdtAmountAtomic: string) => {
+      const gross = BigInt(grossUsdtAmountAtomic)
+      const unshieldFee = gross / 400n
+      return {
+        grossUsdtAmountAtomic,
+        dexInputUsdtAtomic: (gross - unshieldFee).toString(),
+        unshieldFeeUsdtAtomic: unshieldFee.toString()
+      }
+    }
+    const estimateFor = (
+      operationId: string,
+      grossUsdtAmountAtomic: string
+    ): RailgunPrivateSwapEstimate => ({
       operationId,
-      grossUsdtAmountAtomic: '2500000',
-      dexInputUsdtAtomic: '2493750',
-      unshieldFeeUsdtAtomic: '6250',
+      ...swapAmounts(grossUsdtAmountAtomic),
       minimumWethBeforeShieldAtomic: '1300000000000000',
       minimumPrivateWethAtomic: '1296750000000000',
       shieldFeeWethAtomic: '3250000000000',
@@ -473,15 +555,16 @@ describe('Anonymous private-operation coordinator', () => {
       gasPrice: '1000000000',
       broadcasterFeeUsdtAtomic: '10000',
       overallBatchMinGasPrice: '1000000000',
-      broadcaster: estimate('fixture', 'weth-to-native-eth').broadcaster
+      broadcaster: estimate('fixture', 'usdt').broadcaster
     })
-    const planFor = (operationId: string): RailgunPrivateSwapRoutePlan => ({
+    const planFor = (
+      operationId: string,
+      grossUsdtAmountAtomic: string
+    ): RailgunPrivateSwapRoutePlan => ({
       version: 1,
       operationId,
       provider: 'uniswap',
-      grossUsdtAmountAtomic: '2500000',
-      dexInputUsdtAtomic: '2493750',
-      unshieldFeeUsdtAtomic: '6250',
+      ...swapAmounts(grossUsdtAmountAtomic),
       quotedWethAtomic: '1310000000000000',
       minimumWethBeforeShieldAtomic: '1300000000000000',
       slippageBasisPoints: 100,
@@ -504,6 +587,7 @@ describe('Anonymous private-operation coordinator', () => {
     })
     const preparePrivateSwap = vi.fn(async (request: {
       readonly operationId: string
+      readonly estimate: RailgunPrivateSwapEstimate
     }): Promise<RailgunPreparedPrivateTransaction> => ({
       version: 1,
       operationId: request.operationId,
@@ -519,13 +603,13 @@ describe('Anonymous private-operation coordinator', () => {
       preTransactionPois: { fixture: true },
       expectedShieldNpk: `0x${'44'.repeat(32)}`,
       overallBatchMinGasPrice: '1000000000',
-      broadcaster: estimateFor(request.operationId).broadcaster,
+      broadcaster: request.estimate.broadcaster,
       generatedAt: new Date().toISOString()
     }))
     const prepareUnshield = vi.fn()
     const validateRelayAdaptReceipt = vi.fn(async () => ({ succeeded: true }))
     const currentStatus = () => ({
-      balances: balances(settled ? '7490000' : undefined),
+      balances: balances(settled ? '0' : '2500000'),
       wethBalances: wethBalances(
         settled ? '6300000000000000' : undefined
       )
@@ -533,14 +617,13 @@ describe('Anonymous private-operation coordinator', () => {
     const service = {
       getStatus: vi.fn(async () => currentStatus()),
       refreshBalances: vi.fn(async () => currentStatus()),
-      getPrivateSwapAmounts: vi.fn(async () => ({
-        grossUsdtAmountAtomic: '2500000',
-        dexInputUsdtAtomic: '2493750',
-        unshieldFeeUsdtAtomic: '6250'
-      })),
+      getPrivateSwapAmounts: vi.fn(async (request: {
+        readonly grossUsdtAmountAtomic: string
+      }) => swapAmounts(request.grossUsdtAmountAtomic)),
       estimatePrivateSwap: vi.fn(async (request: {
         readonly operationId: string
-      }) => estimateFor(request.operationId)),
+        readonly grossUsdtAmountAtomic: string
+      }) => estimateFor(request.operationId, request.grossUsdtAmountAtomic)),
       preparePrivateSwap,
       prepareUnshield,
       broadcastPrivateTransaction: vi.fn(async () => {
@@ -563,12 +646,19 @@ describe('Anonymous private-operation coordinator', () => {
       railgunDirectory: directory,
       planner: {
         currentGasPrice: vi.fn(async () => '1000000000'),
-        quote: vi.fn(async (request) => planFor(request.operationId))
+        quote: vi.fn(async (request) => planFor(
+          request.operationId,
+          request.amounts.grossUsdtAmountAtomic
+        ))
       },
       providerAccess: { run: (operation) => operation(provider) }
     })
     try {
       const preview = await coordinator.previewPrivateSwap({ amountUsdt: '2.5' })
+      expect(preview).toMatchObject({
+        inputAmountAtomic: '2500000',
+        broadcasterFeeUsdtAtomic: '10000'
+      })
       await coordinator.authorize(preview.id)
       await coordinator.waitForRun(preview.id)
       await expect(coordinator.listOperations()).resolves.toEqual([
@@ -577,14 +667,641 @@ describe('Anonymous private-operation coordinator', () => {
           kind: 'private-usdt-to-weth',
           stage: 'confirmed',
           settledOutputAtomic: '1300000000000000',
-          settledPrivateUsdtDebitAtomic: '2510000',
-          settledPrivateUsdtRemainderAtomic: '7490000',
+          settledPrivateUsdtDebitAtomic: '2500000',
+          settledPrivateUsdtRemainderAtomic: '0',
           settledPrivateWethRemainderAtomic: '6300000000000000'
         })
       ])
       expect(preparePrivateSwap).toHaveBeenCalledTimes(1)
+      expect(service.getPrivateSwapAmounts).toHaveBeenNthCalledWith(1, {
+        grossUsdtAmountAtomic: '2500000'
+      })
+      expect(service.getPrivateSwapAmounts).toHaveBeenNthCalledWith(2, {
+        grossUsdtAmountAtomic: '2490000'
+      })
+      expect(service.estimatePrivateSwap).toHaveBeenNthCalledWith(
+        2,
+        expect.objectContaining({
+          reviewedBroadcaster: expect.objectContaining({
+            feesId: 'fixture-fee'
+          })
+        })
+      )
       expect(prepareUnshield).not.toHaveBeenCalled()
       expect(validateRelayAdaptReceipt).toHaveBeenCalledTimes(1)
+    } finally {
+      await coordinator.dispose()
+      entropy.fill(0)
+    }
+  })
+
+  it('pins the broadcaster and keeps a high-water fee reserve inside a near-max USDT shield-out total', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'arx-private-coordinator-'))
+    directories.push(directory)
+    const entropy = Buffer.alloc(32, 42)
+    const agentRecipient = '0x00000000000000000000000000000000000000B2'
+    const amountsFor = (grossPrivateDebitAtomic: string) => {
+      const gross = BigInt(grossPrivateDebitAtomic)
+      const protocolFee = gross / 400n
+      return {
+        grossPrivateDebitAtomic,
+        protocolFeeAtomic: protocolFee.toString(),
+        netPublicOutputAtomic: (gross - protocolFee).toString()
+      }
+    }
+    const anonymousEngine = {
+      getStatus: vi.fn(async () => ({
+        unlocked: true,
+        profile: { id: PROFILE_ID, evmAddress: RECIPIENT }
+      })),
+      getPrivacySessionEntropy: () => Buffer.from(entropy),
+      getPrivacyProfileId: () => PROFILE_ID,
+      registerSessionDisposer: vi.fn(() => vi.fn())
+    } as unknown as WalletEngine
+    const agentEngine = {
+      getStatus: vi.fn(async () => ({
+        unlocked: true,
+        profile: { id: 'agent-near-max-test', evmAddress: agentRecipient }
+      }))
+    } as unknown as WalletEngine
+    const getUnshieldAmounts = vi.fn(async (request: {
+      readonly grossPrivateDebitAtomic: string
+    }) => amountsFor(request.grossPrivateDebitAtomic))
+    let unpinnedCostCalls = 0
+    const estimateUnshieldCost = vi.fn(async (request: {
+      readonly operationId: string
+      readonly kind: RailgunUnshieldKind
+      readonly grossPrivateDebitAtomic: string
+      readonly recipientAddress: string
+      readonly reviewedBroadcaster?: RailgunUnshieldCostEstimate['broadcaster']
+    }): Promise<RailgunUnshieldCostEstimate> => {
+      const amounts = amountsFor(request.grossPrivateDebitAtomic)
+      const base = estimate(request.operationId, request.kind)
+      const broadcasterFee = request.reviewedBroadcaster
+        ? '10000'
+        : (++unpinnedCostCalls % 2 === 1 ? '12000' : '10000')
+      return {
+        operationId: request.operationId,
+        kind: request.kind,
+        tokenAddress: base.tokenAddress,
+        recipientAddress: request.recipientAddress,
+        ...amounts,
+        gasEstimate: base.gasEstimate,
+        gasPrice: base.gasPrice,
+        broadcasterFeeUsdtAtomic: broadcasterFee,
+        overallBatchMinGasPrice: base.overallBatchMinGasPrice,
+        broadcaster: request.reviewedBroadcaster ?? base.broadcaster
+      }
+    })
+    const estimateUnshield = vi.fn(async (request: {
+      readonly operationId: string
+      readonly kind: RailgunUnshieldKind
+      readonly targetNetOutputAtomic: string
+      readonly recipientAddress: string
+      readonly reviewedCost?: RailgunUnshieldCostEstimate
+    }): Promise<RailgunUnshieldEstimate> => {
+      const cost = request.reviewedCost
+      if (!cost || cost.netPublicOutputAtomic !== request.targetNetOutputAtomic) {
+        throw new Error('Unreviewed fixture cost')
+      }
+      if (
+        BigInt(cost.grossPrivateDebitAtomic) +
+          BigInt(cost.broadcasterFeeUsdtAtomic) > 2_500_000n
+      ) {
+        throw new Error('Fixture simulates exact-Max note-selection rejection')
+      }
+      return {
+        ...cost,
+        targetNetOutputAtomic: request.targetNetOutputAtomic,
+        selectedNotes: estimate(request.operationId, request.kind).selectedNotes
+      }
+    })
+    const service = {
+      getStatus: vi.fn(async () => ({
+        balances: balances('2500000'),
+        wethBalances: wethBalances()
+      })),
+      getUnshieldAmounts,
+      estimateUnshieldCost,
+      estimateUnshield,
+      scanWithdrawalActivity: vi.fn(async () => withdrawalActivity())
+    } as unknown as AnonymousRailgunService
+    const coordinator = new AnonymousPrivateOperationCoordinator({
+      anonymousEngine,
+      publicEngines: {
+        main: anonymousEngine,
+        agent: agentEngine,
+        anonymous: anonymousEngine
+      },
+      service,
+      proxyService: {} as ProxyService,
+      railgunDirectory: directory,
+      planner: {
+        currentGasPrice: vi.fn(async () => '1000000000'),
+        quote: vi.fn()
+      },
+      providerAccess: { run: vi.fn() } as unknown as AnonymousPrivateProviderAccess
+    })
+    try {
+      const preview = await coordinator.previewUnshield({
+        kind: 'usdt',
+        amount: '2.5',
+        destinationProfile: 'agent'
+      })
+      expect(preview).toMatchObject({
+        kind: 'usdt',
+        inputAmountAtomic: '2500000',
+        outputAmountAtomic: '2481780',
+        minimumOutputAtomic: '2481780',
+        protocolFeeAtomic: '6220',
+        broadcasterFeeUsdtAtomic: '10000',
+        recipientAddress: agentRecipient,
+        walletContextProfile: 'agent'
+      })
+      expect(getUnshieldAmounts).toHaveBeenNthCalledWith(1, {
+        grossPrivateDebitAtomic: '2500000'
+      })
+      expect(getUnshieldAmounts).toHaveBeenNthCalledWith(2, {
+        grossPrivateDebitAtomic: '2488000'
+      })
+      expect(estimateUnshieldCost).toHaveBeenNthCalledWith(1,
+        expect.objectContaining({ grossPrivateDebitAtomic: '2500000' })
+      )
+      expect(estimateUnshieldCost).toHaveBeenNthCalledWith(2,
+        expect.objectContaining({
+          grossPrivateDebitAtomic: '2488000',
+          reviewedBroadcaster: expect.objectContaining({
+            feesId: 'fixture-fee'
+          })
+        })
+      )
+      expect(estimateUnshield).toHaveBeenCalledTimes(1)
+      expect(estimateUnshield).toHaveBeenCalledWith(
+        expect.objectContaining({
+          targetNetOutputAtomic: '2481780',
+          recipientAddress: agentRecipient,
+          reviewedCost: expect.objectContaining({
+            grossPrivateDebitAtomic: '2488000',
+            broadcasterFeeUsdtAtomic: '10000'
+          })
+        })
+      )
+    } finally {
+      await coordinator.dispose()
+      entropy.fill(0)
+    }
+  })
+
+  it('deducts a WETH broadcaster fee inside a near-max 0zk ETH shield-out total', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'arx-private-coordinator-'))
+    directories.push(directory)
+    const entropy = Buffer.alloc(32, 44)
+    const totalWeth = 2_500_000_000_000_000n
+    const agentRecipient = '0x00000000000000000000000000000000000000B2'
+    const amountsFor = (grossPrivateDebitAtomic: string) => {
+      const gross = BigInt(grossPrivateDebitAtomic)
+      const protocolFee = gross / 400n
+      return {
+        grossPrivateDebitAtomic,
+        protocolFeeAtomic: protocolFee.toString(),
+        netPublicOutputAtomic: (gross - protocolFee).toString()
+      }
+    }
+    const anonymousEngine = {
+      getStatus: vi.fn(async () => ({
+        unlocked: true,
+        profile: { id: PROFILE_ID, evmAddress: RECIPIENT }
+      })),
+      getPrivacySessionEntropy: () => Buffer.from(entropy),
+      getPrivacyProfileId: () => PROFILE_ID,
+      registerSessionDisposer: vi.fn(() => vi.fn())
+    } as unknown as WalletEngine
+    const agentEngine = {
+      getStatus: vi.fn(async () => ({
+        unlocked: true,
+        profile: { id: 'agent-weth-near-max-test', evmAddress: agentRecipient }
+      }))
+    } as unknown as WalletEngine
+    const getUnshieldAmounts = vi.fn(async (request: {
+      readonly grossPrivateDebitAtomic: string
+    }) => amountsFor(request.grossPrivateDebitAtomic))
+    const estimateUnshieldCost = vi.fn(async (request: {
+      readonly operationId: string
+      readonly kind: RailgunUnshieldKind
+      readonly grossPrivateDebitAtomic: string
+      readonly recipientAddress: string
+    }): Promise<RailgunUnshieldCostEstimate> => {
+      const amounts = amountsFor(request.grossPrivateDebitAtomic)
+      const base = estimate(request.operationId, request.kind)
+      return {
+        operationId: request.operationId,
+        kind: request.kind,
+        tokenAddress: base.tokenAddress,
+        recipientAddress: request.recipientAddress,
+        ...amounts,
+        gasEstimate: base.gasEstimate,
+        gasPrice: base.gasPrice,
+        broadcasterFeeUsdtAtomic: base.broadcasterFeeUsdtAtomic,
+        overallBatchMinGasPrice: base.overallBatchMinGasPrice,
+        broadcaster: base.broadcaster
+      }
+    })
+    const estimateUnshield = vi.fn(async (request: {
+      readonly operationId: string
+      readonly kind: RailgunUnshieldKind
+      readonly targetNetOutputAtomic: string
+      readonly recipientAddress: string
+      readonly reviewedCost?: RailgunUnshieldCostEstimate
+    }): Promise<RailgunUnshieldEstimate> => {
+      const cost = request.reviewedCost
+      if (!cost || cost.netPublicOutputAtomic !== request.targetNetOutputAtomic) {
+        throw new Error('Unreviewed fixture cost')
+      }
+      if (
+        BigInt(cost.grossPrivateDebitAtomic) +
+          BigInt(cost.broadcasterFeeUsdtAtomic) > totalWeth
+      ) {
+        throw new Error('Fixture simulates exact-Max WETH note-selection rejection')
+      }
+      return {
+        ...cost,
+        targetNetOutputAtomic: request.targetNetOutputAtomic,
+        selectedNotes: estimate(request.operationId, request.kind).selectedNotes
+      }
+    })
+    const service = {
+      getStatus: vi.fn(async () => ({
+        balances: balances('0'),
+        wethBalances: wethBalances(totalWeth.toString())
+      })),
+      getUnshieldAmounts,
+      estimateUnshieldCost,
+      estimateUnshield,
+      scanWithdrawalActivity: vi.fn(async () => withdrawalActivity('0zk-weth'))
+    } as unknown as AnonymousRailgunService
+    const coordinator = new AnonymousPrivateOperationCoordinator({
+      anonymousEngine,
+      publicEngines: {
+        main: anonymousEngine,
+        agent: agentEngine,
+        anonymous: anonymousEngine
+      },
+      service,
+      proxyService: {} as ProxyService,
+      railgunDirectory: directory,
+      planner: {
+        currentGasPrice: vi.fn(async () => '1000000000'),
+        quote: vi.fn()
+      },
+      providerAccess: { run: vi.fn() } as unknown as AnonymousPrivateProviderAccess
+    })
+    try {
+      const preview = await coordinator.previewUnshield({
+        kind: 'weth-to-native-eth',
+        amount: '0.0025',
+        destinationProfile: 'agent'
+      })
+      expect(preview).toMatchObject({
+        kind: 'weth-to-native-eth',
+        inputAmountAtomic: totalWeth.toString(),
+        outputAmountAtomic: '2493749999990025',
+        minimumOutputAtomic: '2493749999990025',
+        protocolFeeAtomic: '6249999999975',
+        broadcasterFeeAsset: 'weth',
+        broadcasterFeeUsdtAtomic: '10000',
+        recipientAddress: agentRecipient,
+        walletContextProfile: 'agent'
+      })
+      expect(getUnshieldAmounts).toHaveBeenNthCalledWith(1, {
+        grossPrivateDebitAtomic: totalWeth.toString()
+      })
+      expect(getUnshieldAmounts).toHaveBeenNthCalledWith(2, {
+        grossPrivateDebitAtomic: '2499999999990000'
+      })
+      expect(estimateUnshield).toHaveBeenCalledTimes(1)
+      expect(estimateUnshield).toHaveBeenCalledWith(
+        expect.objectContaining({
+          targetNetOutputAtomic: '2493749999990025',
+          reviewedCost: expect.objectContaining({
+            grossPrivateDebitAtomic: '2499999999990000',
+            broadcasterFeeUsdtAtomic: '10000',
+            broadcaster: expect.objectContaining({
+              tokenAddress: RAILGUN_ETHEREUM_WETH_ADDRESS
+            })
+          })
+        })
+      )
+    } finally {
+      await coordinator.dispose()
+      entropy.fill(0)
+    }
+  })
+
+  it('keeps the complete WETH total when a USDT broadcaster is the approved fallback', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'arx-private-coordinator-'))
+    directories.push(directory)
+    const entropy = Buffer.alloc(32, 45)
+    const totalWeth = 2_500_000_000_000_000n
+    const fallbackFee = 125_000n
+    const agentRecipient = '0x00000000000000000000000000000000000000B2'
+    let usdtSpendable = 1_000_000n
+    const amountsFor = (grossPrivateDebitAtomic: string) => {
+      const gross = BigInt(grossPrivateDebitAtomic)
+      const protocolFee = gross / 400n
+      return {
+        grossPrivateDebitAtomic,
+        protocolFeeAtomic: protocolFee.toString(),
+        netPublicOutputAtomic: (gross - protocolFee).toString()
+      }
+    }
+    const anonymousEngine = {
+      getStatus: vi.fn(async () => ({
+        unlocked: true,
+        profile: { id: PROFILE_ID, evmAddress: RECIPIENT }
+      })),
+      getPrivacySessionEntropy: () => Buffer.from(entropy),
+      getPrivacyProfileId: () => PROFILE_ID,
+      registerSessionDisposer: vi.fn(() => vi.fn())
+    } as unknown as WalletEngine
+    const agentEngine = {
+      getStatus: vi.fn(async () => ({
+        unlocked: true,
+        profile: { id: 'agent-usdt-fallback-test', evmAddress: agentRecipient }
+      }))
+    } as unknown as WalletEngine
+    const getUnshieldAmounts = vi.fn(async (request: {
+      readonly grossPrivateDebitAtomic: string
+    }) => amountsFor(request.grossPrivateDebitAtomic))
+    const estimateUnshieldCost = vi.fn(async (request: {
+      readonly operationId: string
+      readonly kind: RailgunUnshieldKind
+      readonly grossPrivateDebitAtomic: string
+      readonly recipientAddress: string
+    }): Promise<RailgunUnshieldCostEstimate> => {
+      const base = estimate(request.operationId, request.kind)
+      return {
+        operationId: request.operationId,
+        kind: request.kind,
+        tokenAddress: base.tokenAddress,
+        recipientAddress: request.recipientAddress,
+        ...amountsFor(request.grossPrivateDebitAtomic),
+        gasEstimate: base.gasEstimate,
+        gasPrice: base.gasPrice,
+        broadcasterFeeUsdtAtomic: fallbackFee.toString(),
+        overallBatchMinGasPrice: base.overallBatchMinGasPrice,
+        broadcaster: {
+          ...base.broadcaster,
+          tokenAddress: RAILGUN_ETHEREUM_USDT_ADDRESS
+        }
+      }
+    })
+    const estimateUnshield = vi.fn(async (request: {
+      readonly operationId: string
+      readonly kind: RailgunUnshieldKind
+      readonly targetNetOutputAtomic: string
+      readonly reviewedCost?: RailgunUnshieldCostEstimate
+    }): Promise<RailgunUnshieldEstimate> => {
+      if (
+        !request.reviewedCost ||
+        request.reviewedCost.netPublicOutputAtomic !==
+          request.targetNetOutputAtomic
+      ) {
+        throw new Error('Unreviewed fixture cost')
+      }
+      return {
+        ...request.reviewedCost,
+        targetNetOutputAtomic: request.targetNetOutputAtomic,
+        selectedNotes: estimate(
+          request.operationId,
+          request.kind
+        ).selectedNotes
+      }
+    })
+    const service = {
+      getStatus: vi.fn(async () => ({
+        balances: balances(usdtSpendable.toString()),
+        wethBalances: wethBalances(totalWeth.toString())
+      })),
+      getUnshieldAmounts,
+      estimateUnshieldCost,
+      estimateUnshield,
+      scanWithdrawalActivity: vi.fn(async () => withdrawalActivity('0zk-weth'))
+    } as unknown as AnonymousRailgunService
+    const coordinator = new AnonymousPrivateOperationCoordinator({
+      anonymousEngine,
+      publicEngines: {
+        main: anonymousEngine,
+        agent: agentEngine,
+        anonymous: anonymousEngine
+      },
+      service,
+      proxyService: {} as ProxyService,
+      railgunDirectory: directory,
+      planner: {
+        currentGasPrice: vi.fn(async () => '1000000000'),
+        quote: vi.fn()
+      },
+      providerAccess: { run: vi.fn() } as unknown as AnonymousPrivateProviderAccess
+    })
+    try {
+      const preview = await coordinator.previewUnshield({
+        kind: 'weth-to-native-eth',
+        amount: '0.0025',
+        destinationProfile: 'agent'
+      })
+      expect(preview).toMatchObject({
+        inputAmountAtomic: totalWeth.toString(),
+        outputAmountAtomic: '2493750000000000',
+        minimumOutputAtomic: '2493750000000000',
+        broadcasterFeeAsset: 'usdt',
+        broadcasterFeeUsdtAtomic: fallbackFee.toString(),
+        recipientAddress: agentRecipient
+      })
+      expect(getUnshieldAmounts).toHaveBeenCalledTimes(1)
+      expect(getUnshieldAmounts).toHaveBeenCalledWith({
+        grossPrivateDebitAtomic: totalWeth.toString()
+      })
+      expect(estimateUnshield).toHaveBeenCalledWith(
+        expect.objectContaining({
+          reviewedCost: expect.objectContaining({
+            grossPrivateDebitAtomic: totalWeth.toString(),
+            broadcaster: expect.objectContaining({
+              tokenAddress: RAILGUN_ETHEREUM_USDT_ADDRESS
+            })
+          })
+        })
+      )
+
+      usdtSpendable = fallbackFee - 1n
+      await expect(
+        coordinator.previewUnshield({
+          kind: 'weth-to-native-eth',
+          amount: '0.0025',
+          destinationProfile: 'agent'
+        })
+      ).rejects.toThrow(/cannot pay the fallback broadcaster fee/i)
+    } finally {
+      await coordinator.dispose()
+      entropy.fill(0)
+    }
+  })
+
+  it('deducts all near-max fees before quoting USDT to native ETH for the fixed public wallet', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'arx-private-coordinator-'))
+    directories.push(directory)
+    const entropy = Buffer.alloc(32, 43)
+    const agentRecipient = '0x00000000000000000000000000000000000000B2'
+    const anonymousEngine = {
+      getStatus: vi.fn(async () => ({
+        unlocked: true,
+        profile: { id: PROFILE_ID, evmAddress: RECIPIENT }
+      })),
+      getPrivacySessionEntropy: () => Buffer.from(entropy),
+      getPrivacyProfileId: () => PROFILE_ID,
+      registerSessionDisposer: vi.fn(() => vi.fn())
+    } as unknown as WalletEngine
+    const agentEngine = {
+      getStatus: vi.fn(async () => ({
+        unlocked: true,
+        profile: { id: 'agent-public-native-test', evmAddress: agentRecipient }
+      }))
+    } as unknown as WalletEngine
+    const swapAmounts = (grossUsdtAmountAtomic: string) => {
+      const gross = BigInt(grossUsdtAmountAtomic)
+      const unshieldFee = gross / 400n
+      return {
+        grossUsdtAmountAtomic,
+        dexInputUsdtAtomic: (gross - unshieldFee).toString(),
+        unshieldFeeUsdtAtomic: unshieldFee.toString()
+      }
+    }
+    const getPrivateSwapAmounts = vi.fn(async (request: {
+      readonly grossUsdtAmountAtomic: string
+    }) => swapAmounts(request.grossUsdtAmountAtomic))
+    const quote = vi.fn(async (request: {
+      readonly operationId: string
+      readonly amounts: ReturnType<typeof swapAmounts>
+      readonly outputMode?: 'private' | 'public-native'
+      readonly recipientAddress?: string
+    }): Promise<RailgunPrivateSwapRoutePlan> => ({
+      version: 1,
+      operationId: request.operationId,
+      provider: 'uniswap',
+      outputMode: request.outputMode,
+      recipientAddress: request.recipientAddress,
+      ...request.amounts,
+      quotedWethAtomic: '2100000000000000',
+      minimumWethBeforeShieldAtomic: '2000000000000000',
+      slippageBasisPoints: 100,
+      quoteBlock: 22_000_000,
+      deadline: Math.floor(Date.now() / 1000) + 180,
+      expiresAt: new Date(Date.now() + 180_000).toISOString(),
+      gasPrice: '1000000000',
+      route: {
+        kind: 'uniswap-v3',
+        assets: [],
+        pools: [],
+        fees: [],
+        path: '0x'
+      },
+      publicRoute: [{
+        poolAddress: '0x0000000000000000000000000000000000000010',
+        tokenInSymbol: 'USDT',
+        tokenOutSymbol: 'WETH',
+        feeBasisPoints: 5
+      }],
+      crossContractCalls: []
+    }))
+    const estimatePrivateSwap = vi.fn(async (request: {
+      readonly operationId: string
+      readonly outputMode?: 'private' | 'public-native'
+      readonly recipientAddress?: string
+      readonly grossUsdtAmountAtomic: string
+      readonly minimumWethBeforeShieldAtomic: string
+    }): Promise<RailgunPrivateSwapEstimate> => ({
+      operationId: request.operationId,
+      outputMode: request.outputMode,
+      recipientAddress: request.recipientAddress,
+      outputAsset: 'eth',
+      ...swapAmounts(request.grossUsdtAmountAtomic),
+      minimumWethBeforeShieldAtomic: request.minimumWethBeforeShieldAtomic,
+      minimumPrivateWethAtomic: request.minimumWethBeforeShieldAtomic,
+      shieldFeeWethAtomic: '0',
+      gasEstimate: '900000',
+      gasPrice: '1000000000',
+      broadcasterFeeUsdtAtomic: '10000',
+      overallBatchMinGasPrice: '1000000000',
+      broadcaster: estimate('fixture', 'usdt').broadcaster
+    }))
+    const service = {
+      getStatus: vi.fn(async () => ({
+        balances: balances('5000000'),
+        wethBalances: wethBalances()
+      })),
+      getPrivateSwapAmounts,
+      estimatePrivateSwap
+    } as unknown as AnonymousRailgunService
+    const coordinator = new AnonymousPrivateOperationCoordinator({
+      anonymousEngine,
+      publicEngines: {
+        main: anonymousEngine,
+        agent: agentEngine,
+        anonymous: anonymousEngine
+      },
+      service,
+      proxyService: {} as ProxyService,
+      railgunDirectory: directory,
+      planner: {
+        currentGasPrice: vi.fn(async () => '1000000000'),
+        quote
+      },
+      providerAccess: { run: vi.fn() } as unknown as AnonymousPrivateProviderAccess
+    })
+    try {
+      const preview = await coordinator.previewUnshield({
+        kind: 'usdt-to-native-eth',
+        amount: '5',
+        destinationProfile: 'agent'
+      })
+      expect(preview).toMatchObject({
+        kind: 'usdt-to-native-eth',
+        inputAsset: '0zk-usdt',
+        outputAsset: 'eth',
+        inputAmountAtomic: '5000000',
+        minimumOutputAtomic: '2000000000000000',
+        protocolFeeAtomic: '12475',
+        broadcasterFeeUsdtAtomic: '10000',
+        recipientAddress: agentRecipient,
+        walletContextProfile: 'agent'
+      })
+      expect(preview.protocolFees).toEqual([{
+        asset: 'usdt',
+        amountAtomic: '12475',
+        label: 'RAILGUN unshield deduction'
+      }])
+      expect(getPrivateSwapAmounts).toHaveBeenNthCalledWith(1, {
+        grossUsdtAmountAtomic: '5000000'
+      })
+      expect(getPrivateSwapAmounts).toHaveBeenNthCalledWith(2, {
+        grossUsdtAmountAtomic: '4990000'
+      })
+      expect(quote).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          outputMode: 'public-native',
+          recipientAddress: agentRecipient,
+          amounts: expect.objectContaining({
+            grossUsdtAmountAtomic: '4990000',
+            dexInputUsdtAtomic: '4977525'
+          })
+        })
+      )
+      expect(estimatePrivateSwap).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          outputMode: 'public-native',
+          recipientAddress: agentRecipient,
+          grossUsdtAmountAtomic: '4990000'
+        })
+      )
     } finally {
       await coordinator.dispose()
       entropy.fill(0)
@@ -662,6 +1379,8 @@ describe('Anonymous private-operation coordinator', () => {
     const setup = harness({
       directory,
       kind: 'weth-to-native-eth',
+      initialUsdtAtomic: '0',
+      settledUsdtAtomic: '0',
       broadcast: async () => ({
         transactionHash: HASH_ONE,
         submittedAt: new Date().toISOString()
@@ -682,6 +1401,47 @@ describe('Anonymous private-operation coordinator', () => {
             id: preview.id,
             stage: 'confirmed',
             settledOutputAtomic: '1000000000000000',
+            settledPrivateUsdtDebitAtomic: '0',
+            settledPrivateWethDebitAtomic: '1002506265674161',
+            settledPrivateUsdtRemainderAtomic: '0',
+            settledPrivateWethRemainderAtomic: '3997493734325839'
+          })
+        ])
+      )
+      expect(setup.validateRelayAdaptReceipt).toHaveBeenCalledTimes(1)
+    } finally {
+      await setup.coordinator.dispose()
+      setup.entropy.fill(0)
+    }
+  })
+
+  it('reconciles a native ETH shield out whose broadcaster fee is paid in USDT', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'arx-private-coordinator-'))
+    directories.push(directory)
+    const setup = harness({
+      directory,
+      kind: 'weth-to-native-eth',
+      nativeFeeAsset: 'usdt',
+      broadcast: async () => ({
+        transactionHash: HASH_ONE,
+        submittedAt: new Date().toISOString()
+      }),
+      receipt: nativeReceipt,
+      nativeDelta: 1_000_000_000_000_000n
+    })
+    try {
+      const preview = await setup.coordinator.previewUnshield({
+        kind: 'weth-to-native-eth',
+        netOutput: '0.001'
+      })
+      expect(preview.broadcasterFeeAsset).toBe('usdt')
+      await setup.coordinator.authorize(preview.id)
+      await setup.coordinator.waitForRun(preview.id)
+      expect(await setup.coordinator.listOperations()).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            id: preview.id,
+            stage: 'confirmed',
             settledPrivateUsdtDebitAtomic: '10000',
             settledPrivateWethDebitAtomic: '1002506265664161',
             settledPrivateUsdtRemainderAtomic: '9990000',
@@ -689,7 +1449,6 @@ describe('Anonymous private-operation coordinator', () => {
           })
         ])
       )
-      expect(setup.validateRelayAdaptReceipt).toHaveBeenCalledTimes(1)
     } finally {
       await setup.coordinator.dispose()
       setup.entropy.fill(0)
@@ -830,6 +1589,54 @@ describe('Anonymous private-operation coordinator', () => {
     }
   })
 
+  it('requires a fresh review instead of replaying an underfunded broadcaster proof', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'arx-private-coordinator-'))
+    directories.push(directory)
+    let broadcastAttempts = 0
+    const options = {
+      directory,
+      kind: 'weth-to-native-eth' as const,
+      broadcast: async () => {
+        broadcastAttempts += 1
+        throw new Error(
+          'RAILGUN broadcaster rejected the private transaction: the fee changed after proof generation'
+        )
+      },
+      receipt: (hash: string) => nativeReceipt(hash)
+    }
+    const first = harness(options)
+    const preview = await first.coordinator.previewUnshield({
+      kind: 'weth-to-native-eth',
+      netOutput: '0.001'
+    })
+    await first.coordinator.authorize(preview.id)
+    await first.coordinator.waitForRun(preview.id)
+    expect(broadcastAttempts).toBe(1)
+    expect(await first.coordinator.listOperations()).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          id: preview.id,
+          stage: 'failed',
+          recoverable: false
+        })
+      ])
+    )
+    await first.coordinator.dispose()
+
+    const second = harness(options)
+    try {
+      await second.coordinator.initialize()
+      await second.coordinator.waitForRun(preview.id)
+      expect(broadcastAttempts).toBe(1)
+      expect(second.prepareUnshield).not.toHaveBeenCalled()
+      expect(second.broadcastPrivateTransaction).not.toHaveBeenCalled()
+    } finally {
+      await second.coordinator.dispose()
+      first.entropy.fill(0)
+      second.entropy.fill(0)
+    }
+  })
+
   it('binds Out to the wallet that opened 0zk and previews a separate 0zk ETH send', async () => {
     const directory = await mkdtemp(join(tmpdir(), 'arx-private-context-'))
     directories.push(directory)
@@ -950,7 +1757,7 @@ describe('Anonymous private-operation coordinator', () => {
       gasPrice: '1000000000',
       broadcasterFeeUsdtAtomic: '10000',
       overallBatchMinGasPrice: '1000000000',
-      broadcaster: estimate('fixture', 'weth-to-native-eth').broadcaster
+      broadcaster: estimate('fixture', 'usdt').broadcaster
     }))
     const service = {
       getStatus: vi.fn(async () => ({

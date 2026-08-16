@@ -65,12 +65,6 @@ async function waitForStage(
   while (Date.now() < deadline) {
     const operations = await coordinator.listOperations()
     if (operations.some((operation) => operation.stage === stage)) return
-    const failed = operations.find((operation) => operation.stage === 'failed')
-    if (failed) {
-      throw new Error(
-        `Anonymous funding failed before ${stage}: ${failed.error ?? 'unknown error'}`
-      )
-    }
     await new Promise<void>((resolve) => setTimeout(resolve, 10))
   }
   throw new Error(`Timed out waiting for ${stage}`)

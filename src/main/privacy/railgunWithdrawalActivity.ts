@@ -16,7 +16,9 @@ import type { NetworkTransport } from '../network/transport'
 import { withEvmProvider } from '../wallet/evmRpc'
 import type { EvmRpcNetwork } from '../wallet/evmRpc'
 import {
+  RAILGUN_ETHEREUM_CHAIN_ID,
   RAILGUN_ETHEREUM_PROXY_ADDRESS,
+  RAILGUN_ETHEREUM_RPC_URLS,
   RAILGUN_ETHEREUM_USDT_ADDRESS,
   RAILGUN_ETHEREUM_WETH_ADDRESS
 } from './railgunProtocol'
@@ -33,7 +35,7 @@ const MINIMUM_USDT_SIMILARITY_BAND_ATOMIC = 10_000n
 const MINIMUM_ETH_SIMILARITY_BAND_ATOMIC = 100_000_000_000_000n
 const SIMILARITY_PARTS_PER_100_000 = 300n
 const ACTIVITY_CONFIRMATION_DEPTH = 12
-const LOG_BLOCK_CHUNK = 5_000
+export const RAILGUN_WITHDRAWAL_LOG_BLOCK_CHUNK = 5_000
 const USDT_DENOMINATIONS = Object.freeze([100, 500, 1000] as const)
 const ETH_DENOMINATIONS = Object.freeze(['0.1', '0.5', '1'] as const)
 
@@ -50,6 +52,56 @@ export type ConfirmedUsdtUnshieldObservation = ConfirmedUnshieldObservation
 
 export interface SelectedRailgunNoteEligibility {
   readonly eligibilityBlock: number
+}
+
+export interface RailgunWithdrawalLogRange {
+  readonly fromBlock: number
+  readonly toBlock: number
+}
+
+/**
+ * Withdrawal guidance is a separate parent-process log scan, not part of the
+ * official Engine worker. Keep it on the same live-conformance-tested RPC set
+ * instead of inheriting general wallet endpoints with smaller log limits.
+ */
+export function railgunWithdrawalRpcNetwork(
+  network: EvmRpcNetwork
+): EvmRpcNetwork {
+  if (network.chainId !== RAILGUN_ETHEREUM_CHAIN_ID) {
+    throw new Error('RAILGUN withdrawal activity requires Ethereum mainnet')
+  }
+  return Object.freeze({
+    chainId: network.chainId,
+    name: network.name,
+    rpcUrls: RAILGUN_ETHEREUM_RPC_URLS
+  })
+}
+
+export function* railgunWithdrawalLogRanges(
+  fromBlock: number,
+  toBlock: number
+): Generator<RailgunWithdrawalLogRange> {
+  if (
+    !Number.isSafeInteger(fromBlock) ||
+    !Number.isSafeInteger(toBlock) ||
+    fromBlock < 0 ||
+    toBlock < 0
+  ) {
+    throw new Error('RAILGUN withdrawal activity block range is invalid')
+  }
+  for (
+    let start = fromBlock;
+    start <= toBlock;
+    start += RAILGUN_WITHDRAWAL_LOG_BLOCK_CHUNK
+  ) {
+    yield {
+      fromBlock: start,
+      toBlock: Math.min(
+        toBlock,
+        start + RAILGUN_WITHDRAWAL_LOG_BLOCK_CHUNK - 1
+      )
+    }
+  }
 }
 
 function statusForCount(count: number): {
@@ -287,7 +339,7 @@ export class RailgunWithdrawalActivityScanner {
     readonly contractInterface: Interface
   }) {
     this.#transport = options.transport
-    this.#network = options.network
+    this.#network = railgunWithdrawalRpcNetwork(options.network)
     this.#interface = options.contractInterface
     const event = this.#interface.getEvent('Unshield')
     if (!event) throw new Error('Official RAILGUN Unshield event is unavailable')
@@ -337,15 +389,10 @@ export class RailgunWithdrawalActivityScanner {
         latestBlock - ACTIVITY_CONFIRMATION_DEPTH
       )
       const observations: ConfirmedUnshieldObservation[] = []
-      for (
-        let fromBlock = eligibilityBlock + 1;
-        fromBlock <= scannedToBlock;
-        fromBlock += LOG_BLOCK_CHUNK
-      ) {
-        const toBlock = Math.min(
-          scannedToBlock,
-          fromBlock + LOG_BLOCK_CHUNK - 1
-        )
+      for (const { fromBlock, toBlock } of railgunWithdrawalLogRanges(
+        eligibilityBlock + 1,
+        scannedToBlock
+      )) {
         const logs = await provider.getLogs({
           address: RAILGUN_ETHEREUM_PROXY_ADDRESS,
           topics: [this.#topic],

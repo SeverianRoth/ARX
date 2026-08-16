@@ -3,7 +3,7 @@ import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { parentPort } from 'node:worker_threads'
 
-import { Interface, type InterfaceAbi } from 'ethers'
+import { getAddress, Interface, type InterfaceAbi } from 'ethers'
 
 import {
   ARX_RAILGUN_SHIELD_FEE_BASIS_POINTS,
@@ -50,6 +50,10 @@ import {
   type RailgunRelayAdaptReceiptRequest,
   type RailgunRelayAdaptReceiptResult,
   type RailgunSerializedTransaction,
+  type RailgunUnshieldAmounts,
+  type RailgunUnshieldAmountsRequest,
+  type RailgunUnshieldCostEstimate,
+  type RailgunUnshieldCostEstimateRequest,
   type RailgunUnshieldEstimate,
   type RailgunUnshieldEstimateRequest,
   type RailgunUnshieldKind,
@@ -72,8 +76,13 @@ import {
 } from './railgunStorage'
 import {
   configureRailgunWakuProxy,
-  safeRailgunWakuDiagnostic
+  type RailgunWakuBroadcasterCandidate,
+  selectRailgunBroadcasterForFeeToken,
+  safeRailgunWakuDiagnostic,
+  waitForRailgunBroadcasterSelection,
+  waitForRailgunBroadcasterStatus
 } from './railgunWakuProxy'
+import { RailgunBroadcasterLifecycle } from './railgunBroadcasterLifecycle'
 import {
   checkpointSpendableNoteEligibility,
   normalizedRailgunNullifier,
@@ -83,6 +92,8 @@ import {
   installRailgunHTTPInterceptors,
   RailgunWorkerNetworkBridge
 } from './railgunWorkerNetwork'
+import { RailgunScanRecovery } from './railgunScanRecovery'
+import { safeRailgunError as safeError } from './railgunError'
 
 if (!parentPort) throw new Error('RAILGUN worker requires a parent port')
 
@@ -560,27 +571,15 @@ interface WakuBroadcasterClientLike {
     }
   ): Promise<void>
   stop(): Promise<void>
+  tryReconnect(): Promise<void>
   isStarted(): boolean
   getMeshPeerCount(): number
   getPubSubPeerCount(): number
-  findBestBroadcaster(
+  findBroadcastersForToken(
     chain: { readonly type: number; readonly id: number },
     tokenAddress: string,
     useRelayAdapt: boolean
-  ):
-    | {
-        readonly railgunAddress: string
-        readonly tokenAddress: string
-        readonly tokenFee: {
-          readonly feePerUnitGas: string
-          readonly expiration: number
-          readonly feesID: string
-          readonly availableWallets: number
-          readonly relayAdapt: string
-          readonly reliability: number
-        }
-      }
-    | undefined
+  ): readonly RailgunWakuBroadcasterCandidate[] | undefined
 }
 
 interface BroadcasterTransactionLike {
@@ -621,9 +620,11 @@ interface WorkerContext {
   readonly waku: WakuBroadcasterClientLike
   readonly BroadcasterTransaction: BroadcasterTransactionConstructor
   readonly wakuAgent: { destroy(): void }
+  readonly broadcasterLifecycle: RailgunBroadcasterLifecycle
   providerLoaded: boolean
   engineStarted: boolean
   wakuStarted: boolean
+  wakuStartAttempts: number
 }
 
 const networkBridge = new RailgunWorkerNetworkBridge(parentPort)
@@ -632,20 +633,48 @@ let status = emptyAnonymousRailgunStatus()
 let commandQueue = Promise.resolve()
 let balanceReadQueued = false
 
-function safeError(error: unknown): string {
-  const value = error instanceof Error ? error.message : String(error)
+function scanIsComplete(): boolean {
   return (
-    value
-      .replaceAll(/(?:https?|wss?):\/\/\S+/giu, '[endpoint]')
-      .replaceAll(/[A-Za-z]:\\[^\r\n]+/gu, '[path]')
-      .replaceAll(/(?:\/[A-Za-z0-9._-]+){3,}/gu, '[path]')
-      .replaceAll(/\b(?:[a-z]{3,}\s+){11,23}[a-z]{3,}\b/giu, '[recovery material]')
-      .replaceAll(/0zk[0-9a-z]{40,}/giu, '[private address]')
-      .replaceAll(/\s+/gu, ' ')
-      .trim()
-      .slice(0, 240) || 'Anonymous RAILGUN operation failed'
+    status.scan.utxoStatus === 'Complete' &&
+    status.scan.txidStatus === 'Complete'
   )
 }
+
+const scanRecovery = new RailgunScanRecovery(async () => {
+  const scheduledContext = context
+  if (!scheduledContext || !status.networkReady) return 'stopped'
+  const retry = commandQueue.then(async () => {
+    if (context !== scheduledContext || !status.networkReady) return 'stopped'
+    updateStatus({
+      phase: 'scanning',
+      scan: {
+        ...status.scan,
+        utxoStatus:
+          status.scan.utxoStatus === 'Incomplete'
+            ? 'Updated'
+            : status.scan.utxoStatus,
+        txidStatus:
+          status.scan.txidStatus === 'Incomplete'
+            ? 'Updated'
+            : status.scan.txidStatus
+      }
+    })
+    try {
+      await refreshBalances()
+    } catch {
+      return context === scheduledContext ? 'incomplete' : 'stopped'
+    }
+    if (context !== scheduledContext) return 'stopped'
+    return scanIsComplete()
+      ? 'complete'
+      : 'incomplete'
+  })
+  commandQueue = retry.then(
+    () => undefined,
+    () => undefined
+  )
+  return retry
+})
 
 function eventObject(value: unknown): Record<string, unknown> {
   return value && typeof value === 'object' && !Array.isArray(value)
@@ -689,10 +718,8 @@ function isEthereumEvent(event: Record<string, unknown>): boolean {
 }
 
 function updateReadyPhase(): void {
-  const scanComplete =
-    status.scan.utxoStatus === 'Complete' &&
-    status.scan.txidStatus === 'Complete'
-  if (status.initialized && status.networkReady && scanComplete) {
+  if (status.initialized && status.networkReady && scanIsComplete()) {
+    scanRecovery.noteComplete()
     updateStatus({ phase: 'ready' })
   }
 }
@@ -708,6 +735,9 @@ function registerCallbacks(sdk: RailgunWalletSDK): void {
         utxoProgress: Number(event.progress ?? 0)
       }
     })
+    if (String(event.scanStatus ?? '') === 'Incomplete') {
+      scanRecovery.noteIncomplete()
+    }
     updateReadyPhase()
   })
   sdk.setOnTXIDMerkletreeScanCallback((value) => {
@@ -720,6 +750,9 @@ function registerCallbacks(sdk: RailgunWalletSDK): void {
         txidProgress: Number(event.progress ?? 0)
       }
     })
+    if (String(event.scanStatus ?? '') === 'Incomplete') {
+      scanRecovery.noteIncomplete()
+    }
     updateReadyPhase()
   })
   sdk.setOnWalletPOIProofProgressCallback((value) => {
@@ -763,7 +796,7 @@ function registerCallbacks(sdk: RailgunWalletSDK): void {
   })
 }
 
-function startBroadcaster(active: WorkerContext): void {
+async function startBroadcasterAttempt(active: WorkerContext): Promise<void> {
   let broadcasterDiagnostic: string | undefined
   const captureBroadcasterDiagnostic = (value: unknown): void => {
     const diagnostic = safeRailgunWakuDiagnostic(value)
@@ -781,8 +814,14 @@ function startBroadcaster(active: WorkerContext): void {
       status: 'Connecting'
     }
   })
-  void active.waku
-    .start(
+  if (active.wakuStartAttempts > 0 && !active.waku.isStarted()) {
+    // A rejected official start can leave a partial Waku node behind even
+    // though `isStarted()` is false. Clear it before the supervised retry.
+    await active.waku.stop().catch(() => undefined)
+  }
+  active.wakuStartAttempts += 1
+  try {
+    await active.waku.start(
       active.chain,
       {
         trustedFeeSigner: [...RAILGUN_TRUSTED_FEE_SIGNERS],
@@ -797,47 +836,47 @@ function startBroadcaster(active: WorkerContext): void {
       },
       (_chain, nextStatus) => {
         if (context !== active) return
+        active.wakuStarted = active.waku.isStarted()
         updateStatus({
           broadcaster: {
-            started: active.waku.isStarted(),
+            started: active.wakuStarted,
             status: nextStatus,
             meshPeers: active.waku.getMeshPeerCount(),
             pubSubPeers: active.waku.getPubSubPeerCount()
           }
         })
+        active.broadcasterLifecycle.noteStatus(nextStatus)
       },
       {
         log: captureBroadcasterDiagnostic,
         error: captureBroadcasterDiagnostic
       }
     )
-    .then(async () => {
-      if (context !== active) {
-        if (active.waku.isStarted()) await active.waku.stop().catch(() => undefined)
-        return
-      }
-      active.wakuStarted = true
-      updateStatus({
-        broadcaster: {
-          ...status.broadcaster,
-          started: active.waku.isStarted(),
-          meshPeers: active.waku.getMeshPeerCount(),
-          pubSubPeers: active.waku.getPubSubPeerCount()
-        }
-      })
-    })
-    .catch(() => {
-      if (context !== active) return
-      active.wakuStarted = active.waku.isStarted()
-      updateStatus({
-        broadcaster: {
-          started: active.waku.isStarted(),
-          status: broadcasterDiagnostic ? 'Unavailable' : 'Disconnected',
-          meshPeers: active.waku.getMeshPeerCount(),
-          pubSubPeers: active.waku.getPubSubPeerCount()
-        }
-      })
-    })
+  } catch (error) {
+    throw new Error(
+      broadcasterDiagnostic ?? safeRailgunWakuDiagnostic(error)
+    )
+  }
+  if (context !== active) {
+    await active.waku.stop().catch(() => undefined)
+    return
+  }
+  active.wakuStarted = active.waku.isStarted()
+  if (!active.wakuStarted) {
+    throw new Error('RAILGUN broadcaster did not start')
+  }
+  updateStatus({
+    broadcaster: {
+      ...status.broadcaster,
+      started: active.wakuStarted,
+      meshPeers: active.waku.getMeshPeerCount(),
+      pubSubPeers: active.waku.getPubSubPeerCount()
+    }
+  })
+}
+
+function startBroadcaster(active: WorkerContext): void {
+  active.broadcasterLifecycle.activate()
 }
 
 async function loadWakuClient(
@@ -867,6 +906,7 @@ async function initialize(request: RailgunWorkerInitializeRequest): Promise<void
     throw new Error('Anonymous RAILGUN is already initialized')
   }
   status = emptyAnonymousRailgunStatus('starting')
+  scanRecovery.reset()
   updateStatus({ phase: 'starting' })
   const railgunDirectory = assertAnonymousRailgunDirectory(
     request.railgunDirectory,
@@ -1019,6 +1059,49 @@ async function initialize(request: RailgunWorkerInitializeRequest): Promise<void
       type: shared.ChainType.EVM,
       id: RAILGUN_ETHEREUM_CHAIN_ID
     }
+    const broadcasterLifecycle = new RailgunBroadcasterLifecycle({
+      isActive: () => Boolean(localContext && context === localContext),
+      isStarted: () => waku.isStarted(),
+      start: async () => {
+        const active = localContext
+        if (!active) {
+          throw new Error('RAILGUN broadcaster context is unavailable')
+        }
+        await startBroadcasterAttempt(active)
+      },
+      reconnect: async () => {
+        const active = localContext
+        if (!active || context !== active) return
+        await waku.tryReconnect()
+        if (context !== active) return
+        active.wakuStarted = waku.isStarted()
+        updateStatus({
+          broadcaster: {
+            ...status.broadcaster,
+            started: active.wakuStarted,
+            meshPeers: waku.getMeshPeerCount(),
+            pubSubPeers: waku.getPubSubPeerCount()
+          }
+        })
+      },
+      stop: async () => {
+        await waku.stop()
+        if (localContext) localContext.wakuStarted = false
+      },
+      onFailure: () => {
+        const active = localContext
+        if (!active || context !== active) return
+        active.wakuStarted = waku.isStarted()
+        updateStatus({
+          broadcaster: {
+            started: active.wakuStarted,
+            status: active.wakuStarted ? 'Disconnected' : 'Unavailable',
+            meshPeers: waku.getMeshPeerCount(),
+            pubSubPeers: waku.getPubSubPeerCount()
+          }
+        })
+      }
+    })
     localContext = {
       runtimeRequire: runtime.require,
       sdk,
@@ -1038,9 +1121,11 @@ async function initialize(request: RailgunWorkerInitializeRequest): Promise<void
       waku,
       BroadcasterTransaction: wakuModule.BroadcasterTransaction,
       wakuAgent: wakuConfiguration.agent,
+      broadcasterLifecycle,
       providerLoaded: false,
       engineStarted: true,
-      wakuStarted: false
+      wakuStarted: false,
+      wakuStartAttempts: 0
     }
     context = localContext
     registerCallbacks(sdk)
@@ -1085,9 +1170,9 @@ async function initialize(request: RailgunWorkerInitializeRequest): Promise<void
     updateStatus({
       networkReady: true
     })
+    startBroadcaster(localContext)
     await refreshBalances()
     updateReadyPhase()
-    startBroadcaster(localContext)
   } catch (error) {
     entropy.fill(0)
     if (context || localContext) await stop().catch(() => undefined)
@@ -1145,6 +1230,9 @@ async function selectedNotesForUnshield(
     readonly grossAmount: bigint
     readonly recipientAddress: string
     readonly broadcasterFee: bigint
+    readonly broadcasterFeeTokenAddress:
+      | typeof RAILGUN_ETHEREUM_USDT_ADDRESS
+      | typeof RAILGUN_ETHEREUM_WETH_ADDRESS
     readonly overallBatchMinGasPrice: bigint
   }
 ): Promise<RailgunUnshieldEstimate['selectedNotes']> {
@@ -1168,7 +1256,7 @@ async function selectedNotesForUnshield(
     }],
     [],
     {
-      tokenAddress: RAILGUN_ETHEREUM_USDT_ADDRESS,
+      tokenAddress: input.broadcasterFeeTokenAddress,
       amount: input.broadcasterFee
     },
     false,
@@ -1462,29 +1550,140 @@ function normalizedCrossContractCalls(
   })
 }
 
-function currentBroadcaster(
+function broadcasterMayBecomeReady(
+  broadcasterStatus: string | undefined
+): boolean {
+  return (
+    broadcasterStatus === undefined ||
+    broadcasterStatus === 'Connecting' ||
+    broadcasterStatus === 'Searching' ||
+    broadcasterStatus === 'Disconnected' ||
+    broadcasterStatus === 'Error' ||
+    broadcasterStatus === 'Unavailable'
+  )
+}
+
+type RailgunBroadcasterFeeTokenAddress =
+  | typeof RAILGUN_ETHEREUM_USDT_ADDRESS
+  | typeof RAILGUN_ETHEREUM_WETH_ADDRESS
+
+function supportedBroadcasterFeeTokenAddress(
+  tokenAddress: string
+): RailgunBroadcasterFeeTokenAddress {
+  const normalized = tokenAddress.toLowerCase()
+  if (normalized === RAILGUN_ETHEREUM_USDT_ADDRESS.toLowerCase()) {
+    return RAILGUN_ETHEREUM_USDT_ADDRESS
+  }
+  if (normalized === RAILGUN_ETHEREUM_WETH_ADDRESS.toLowerCase()) {
+    return RAILGUN_ETHEREUM_WETH_ADDRESS
+  }
+  throw new Error('RAILGUN broadcaster quoted an unsupported fee token')
+}
+
+function broadcasterFeeTokenSymbol(
+  tokenAddress: RailgunBroadcasterFeeTokenAddress
+): 'USDT' | 'WETH' {
+  return tokenAddress === RAILGUN_ETHEREUM_WETH_ADDRESS ? 'WETH' : 'USDT'
+}
+
+async function currentBroadcaster(
   active: WorkerContext,
-  useRelayAdapt: boolean
-): RailgunBroadcasterQuote {
+  useRelayAdapt: boolean,
+  feeTokenAddress: RailgunBroadcasterFeeTokenAddress =
+    RAILGUN_ETHEREUM_USDT_ADDRESS,
+  fallbackFeeTokenAddress?: RailgunBroadcasterFeeTokenAddress
+): Promise<RailgunBroadcasterQuote> {
+  const connectedStatus =
+    active.shared.BroadcasterConnectionStatus.Connected
+  const readStatus = (): string | undefined =>
+    context === active ? status.broadcaster.status : undefined
+  const initialStatus = readStatus()
+  if (
+    !active.waku.isStarted() ||
+    initialStatus === 'Disconnected' ||
+    initialStatus === 'Error' ||
+    initialStatus === 'Unavailable'
+  ) {
+    await active.broadcasterLifecycle.recoverNow().catch(() => undefined)
+  }
+  if (
+    readStatus() !== connectedStatus &&
+    broadcasterMayBecomeReady(readStatus())
+  ) {
+    await waitForRailgunBroadcasterStatus(readStatus, connectedStatus, {
+      continueWhile: (nextStatus) =>
+        context === active && broadcasterMayBecomeReady(nextStatus)
+    })
+  }
+  active.wakuStarted = active.waku.isStarted()
+  const finalStatus = readStatus()
   if (
     !active.wakuStarted ||
-    !active.waku.isStarted() ||
-    status.broadcaster.status !==
-      active.shared.BroadcasterConnectionStatus.Connected
+    finalStatus === 'Disconnected' ||
+    finalStatus === 'Error' ||
+    finalStatus === 'Unavailable'
   ) {
     throw new Error('RAILGUN broadcaster is not connected')
   }
-  const selected = active.waku.findBestBroadcaster(
-    active.chain,
-    RAILGUN_ETHEREUM_USDT_ADDRESS,
-    useRelayAdapt
-  )
-  if (!selected) {
-    throw new Error('No approved USDT RAILGUN broadcaster is available')
+  const findPreferredBroadcaster = () => {
+    const primary = selectRailgunBroadcasterForFeeToken(
+      active.waku.findBroadcastersForToken(
+        active.chain,
+        feeTokenAddress,
+        useRelayAdapt
+      ),
+      feeTokenAddress
+    )
+    if (primary) {
+      return { selected: primary, feeTokenAddress }
+    }
+    if (
+      fallbackFeeTokenAddress &&
+      fallbackFeeTokenAddress !== feeTokenAddress
+    ) {
+      const fallback = selectRailgunBroadcasterForFeeToken(
+        active.waku.findBroadcastersForToken(
+          active.chain,
+          fallbackFeeTokenAddress,
+          useRelayAdapt
+        ),
+        fallbackFeeTokenAddress
+      )
+      if (fallback) {
+        return {
+          selected: fallback,
+          feeTokenAddress: fallbackFeeTokenAddress
+        }
+      }
+    }
+    return undefined
   }
+  let selection = findPreferredBroadcaster()
+  if (
+    !selection &&
+    (finalStatus === connectedStatus || finalStatus === 'AllUnavailable')
+  ) {
+    selection = await waitForRailgunBroadcasterSelection(
+      findPreferredBroadcaster,
+      {
+        continueWhile: () =>
+          context === active && active.waku.isStarted()
+      }
+    )
+  }
+  if (!selection) {
+    const feeSymbols = fallbackFeeTokenAddress &&
+        fallbackFeeTokenAddress !== feeTokenAddress
+      ? `${broadcasterFeeTokenSymbol(feeTokenAddress)} or ${broadcasterFeeTokenSymbol(fallbackFeeTokenAddress)}`
+      : broadcasterFeeTokenSymbol(feeTokenAddress)
+    throw new Error(
+      `No approved ${feeSymbols} RAILGUN broadcaster is available`
+    )
+  }
+  const { selected, feeTokenAddress: selectedFeeTokenAddress } = selection
   if (
     selected.tokenAddress.toLowerCase() !==
-      RAILGUN_ETHEREUM_USDT_ADDRESS.toLowerCase() ||
+      selectedFeeTokenAddress.toLowerCase() ||
     !/^0zk[0-9a-z]+$/u.test(selected.railgunAddress) ||
     !/^[a-zA-Z0-9:_-]{1,160}$/u.test(selected.tokenFee.feesID) ||
     BigInt(selected.tokenFee.feePerUnitGas) <= 0n ||
@@ -1493,7 +1692,7 @@ function currentBroadcaster(
     selected.tokenFee.availableWallets <= 0 ||
     selected.tokenFee.reliability < 0
   ) {
-    throw new Error('RAILGUN broadcaster returned an invalid USDT fee quote')
+    throw new Error('RAILGUN broadcaster returned an invalid fee-token quote')
   }
   if (useRelayAdapt && selected.tokenFee.relayAdapt.toLowerCase() !==
     RAILGUN_ETHEREUM_RELAY_ADAPT_ADDRESS.toLowerCase()) {
@@ -1501,7 +1700,7 @@ function currentBroadcaster(
   }
   return {
     railgunAddress: selected.railgunAddress,
-    tokenAddress: RAILGUN_ETHEREUM_USDT_ADDRESS,
+    tokenAddress: selectedFeeTokenAddress,
     feePerUnitGas: selected.tokenFee.feePerUnitGas,
     expiration: selected.tokenFee.expiration,
     feesId: selected.tokenFee.feesID,
@@ -1514,11 +1713,14 @@ function currentBroadcaster(
 
 function assertFreshBroadcaster(
   quote: RailgunBroadcasterQuote,
-  useRelayAdapt: boolean
+  useRelayAdapt: boolean,
+  expectedFeeTokenAddress:
+    | typeof RAILGUN_ETHEREUM_USDT_ADDRESS
+    | typeof RAILGUN_ETHEREUM_WETH_ADDRESS
 ): void {
   if (
     quote.tokenAddress.toLowerCase() !==
-      RAILGUN_ETHEREUM_USDT_ADDRESS.toLowerCase() ||
+      expectedFeeTokenAddress.toLowerCase() ||
     quote.useRelayAdapt !== useRelayAdapt ||
     quote.expiration < Date.now() + 40_000 ||
     BigInt(quote.feePerUnitGas) <= 0n ||
@@ -1534,7 +1736,7 @@ function feeTokenDetails(
   broadcaster: RailgunBroadcasterQuote
 ): RailgunFeeTokenDetails {
   return {
-    tokenAddress: RAILGUN_ETHEREUM_USDT_ADDRESS,
+    tokenAddress: broadcaster.tokenAddress,
     feePerUnitGas: BigInt(broadcaster.feePerUnitGas)
   }
 }
@@ -1590,6 +1792,19 @@ async function estimatePrivateSwap(
   assertOperationId(request.operationId)
   const amounts = privateSwapAmounts(active, request)
   const direction = request.direction ?? amounts.direction ?? 'usdt-to-weth'
+  const outputMode = request.outputMode ?? 'private'
+  if (
+    outputMode === 'public-native' &&
+    (direction !== 'usdt-to-weth' || !request.recipientAddress)
+  ) {
+    throw new Error('Public native exit must convert 0zk USDT to ETH')
+  }
+  if (outputMode === 'private' && request.recipientAddress !== undefined) {
+    throw new Error('Private reshield route cannot contain a public recipient')
+  }
+  if (outputMode === 'public-native') {
+    assertEthAddress(active, request.recipientAddress!, 'Public native exit recipient')
+  }
   const inputToken = direction === 'weth-to-usdt'
     ? RAILGUN_ETHEREUM_WETH_ADDRESS
     : RAILGUN_ETHEREUM_USDT_ADDRESS
@@ -1606,7 +1821,22 @@ async function estimatePrivateSwap(
   const minGasLimit = request.minGasLimit
     ? positiveAtomic(request.minGasLimit, 'Private swap minimum gas limit')
     : undefined
-  const broadcaster = currentBroadcaster(active, true)
+  let broadcaster = request.reviewedBroadcaster
+  if (broadcaster) {
+    assertFreshBroadcaster(
+      broadcaster,
+      true,
+      RAILGUN_ETHEREUM_USDT_ADDRESS
+    )
+  } else {
+    broadcaster = await currentBroadcaster(active, true)
+  }
+  const shieldRecipients = outputMode === 'public-native'
+    ? []
+    : [{
+        tokenAddress: outputToken,
+        recipientAddress: active.railgunAddress
+      }]
   const estimated = await active.sdk.gasEstimateForUnprovenCrossContractCalls(
     active.shared.TXIDVersion.V2_PoseidonMerkle,
     active.shared.NetworkName.Ethereum,
@@ -1617,10 +1847,7 @@ async function estimatePrivateSwap(
       amount: BigInt(amounts.grossInputAmountAtomic ?? amounts.grossUsdtAmountAtomic)
     }],
     [],
-    [{
-      tokenAddress: outputToken,
-      recipientAddress: active.railgunAddress
-    }],
+    shieldRecipients,
     [],
     calls,
     privateGasDetails(gasPrice, 0n),
@@ -1637,25 +1864,34 @@ async function estimatePrivateSwap(
     gasDetails
   )
   const network = active.shared.NetworkName.Ethereum
-  const shieldFee = active.cookbook.getShieldFee(network, minimumWeth)
-  const minimumPrivateWeth = active.cookbook.getShieldedAmountAfterFee(
-    network,
-    minimumWeth
-  )
+  const shieldFee = outputMode === 'public-native'
+    ? 0n
+    : active.cookbook.getShieldFee(network, minimumWeth)
+  const minimumPrivateWeth = outputMode === 'public-native'
+    ? 0n
+    : active.cookbook.getShieldedAmountAfterFee(network, minimumWeth)
   if (
     broadcasterFee.tokenAddress.toLowerCase() !==
       RAILGUN_ETHEREUM_USDT_ADDRESS.toLowerCase() ||
     broadcasterFee.amount <= 0n ||
-    shieldFee <= 0n ||
-    minimumPrivateWeth + shieldFee !== minimumWeth
+    (outputMode === 'private' && shieldFee <= 0n) ||
+    (outputMode === 'private' && minimumPrivateWeth + shieldFee !== minimumWeth) ||
+    (outputMode === 'public-native' &&
+      (minimumPrivateWeth !== 0n || shieldFee !== 0n))
   ) {
     throw new Error('Official private swap fee calculation is inconsistent')
   }
   return {
     operationId: request.operationId,
     direction,
+    outputMode,
+    recipientAddress: request.recipientAddress,
     inputAsset: direction === 'weth-to-usdt' ? '0zk-weth' : '0zk-usdt',
-    outputAsset: direction === 'weth-to-usdt' ? '0zk-usdt' : '0zk-weth',
+    outputAsset: outputMode === 'public-native'
+      ? 'eth'
+      : direction === 'weth-to-usdt'
+        ? '0zk-usdt'
+        : '0zk-weth',
     inputTokenAddress: inputToken,
     outputTokenAddress: outputToken,
     grossInputAmountAtomic:
@@ -1686,9 +1922,23 @@ function assertPrivateSwapEstimate(
   const amounts = privateSwapAmounts(active, request)
   const estimate = request.estimate
   const direction = request.direction ?? amounts.direction ?? 'usdt-to-weth'
+  const outputMode = request.outputMode ?? 'private'
+  const recipientAddress = request.recipientAddress
+  if (outputMode === 'public-native') {
+    if (direction !== 'usdt-to-weth' || !recipientAddress) {
+      throw new Error('Public native exit must convert 0zk USDT to ETH')
+    }
+    assertEthAddress(active, recipientAddress, 'Public native exit recipient')
+  } else if (recipientAddress !== undefined) {
+    throw new Error('Private reshield route cannot contain a public recipient')
+  }
   if (
     estimate.operationId !== request.operationId ||
     (estimate.direction ?? 'usdt-to-weth') !== direction ||
+    (estimate.outputMode ?? 'private') !== outputMode ||
+    (estimate.recipientAddress === undefined) !== (recipientAddress === undefined) ||
+    (recipientAddress !== undefined &&
+      getAddress(estimate.recipientAddress!) !== getAddress(recipientAddress)) ||
     (estimate.grossInputAmountAtomic ?? estimate.grossUsdtAmountAtomic) !==
       (amounts.grossInputAmountAtomic ?? amounts.grossUsdtAmountAtomic) ||
     (estimate.dexInputAmountAtomic ?? estimate.dexInputUsdtAtomic) !==
@@ -1707,7 +1957,11 @@ function assertPrivateSwapEstimate(
   ) {
     throw new Error('Private swap proof request differs from its reviewed estimate')
   }
-  assertFreshBroadcaster(estimate.broadcaster, true)
+  assertFreshBroadcaster(
+    estimate.broadcaster,
+    true,
+    RAILGUN_ETHEREUM_USDT_ADDRESS
+  )
   const calculatedFee = active.sdk.calculateBroadcasterFeeERC20Amount(
     feeTokenDetails(estimate.broadcaster),
     privateGasDetails(
@@ -1895,6 +2149,7 @@ async function preparePrivateSwap(
   assertOperationId(request.operationId)
   const estimate = assertPrivateSwapEstimate(active, request)
   const direction = estimate.direction ?? 'usdt-to-weth'
+  const outputMode = estimate.outputMode ?? 'private'
   const calls = normalizedCrossContractCalls(active, request.crossContractCalls)
   const minGasLimit = request.minGasLimit
     ? positiveAtomic(request.minGasLimit, 'Private swap minimum gas limit')
@@ -1907,12 +2162,14 @@ async function preparePrivateSwap(
       estimate.grossInputAmountAtomic ?? estimate.grossUsdtAmountAtomic
     )
   }]
-  const shieldRecipients = [{
-    tokenAddress: direction === 'weth-to-usdt'
-      ? RAILGUN_ETHEREUM_USDT_ADDRESS
-      : RAILGUN_ETHEREUM_WETH_ADDRESS,
-    recipientAddress: active.railgunAddress
-  }]
+  const shieldRecipients = outputMode === 'public-native'
+    ? []
+    : [{
+        tokenAddress: direction === 'weth-to-usdt'
+          ? RAILGUN_ETHEREUM_USDT_ADDRESS
+          : RAILGUN_ETHEREUM_WETH_ADDRESS,
+        recipientAddress: active.railgunAddress
+      }]
   const broadcasterFeeRecipient = {
     tokenAddress: RAILGUN_ETHEREUM_USDT_ADDRESS,
     amount: BigInt(estimate.broadcasterFeeUsdtAtomic),
@@ -1951,15 +2208,19 @@ async function preparePrivateSwap(
       BigInt(estimate.gasEstimate)
     )
   )
-  const expectedShieldNpk = await validatePrivateSwapShieldRecipient(
-    active,
-    serializeTransaction(populated.transaction)
-  )
+  const expectedShieldNpk = outputMode === 'public-native'
+    ? undefined
+    : await validatePrivateSwapShieldRecipient(
+        active,
+        serializeTransaction(populated.transaction)
+      )
   const prepared = preparedPrivateTransaction(active, {
     operationId: request.operationId,
-    operationKind: direction === 'weth-to-usdt'
-      ? 'private-weth-to-usdt'
-      : 'private-usdt-to-weth',
+    operationKind: outputMode === 'public-native'
+      ? 'usdt-to-native-eth'
+      : direction === 'weth-to-usdt'
+        ? 'private-weth-to-usdt'
+        : 'private-usdt-to-weth',
     useRelayAdapt: true,
     populated,
     gasPrice: estimate.overallBatchMinGasPrice,
@@ -2046,7 +2307,7 @@ async function estimatePrivateTransfer(
     request.amountAtomic ?? request.amountUsdtAtomic ?? ''
   )
   const gasPrice = positiveGasPrice(request.gasPrice)
-  const broadcaster = currentBroadcaster(active, false)
+  const broadcaster = await currentBroadcaster(active, false)
   const estimated = await active.sdk.gasEstimateForUnprovenTransfer(
     active.shared.TXIDVersion.V2_PoseidonMerkle,
     active.shared.NetworkName.Ethereum,
@@ -2133,7 +2394,11 @@ function assertPrivateTransferEstimate(
   ) {
     throw new Error('Private transfer proof request differs from its review')
   }
-  assertFreshBroadcaster(estimate.broadcaster, false)
+  assertFreshBroadcaster(
+    estimate.broadcaster,
+    false,
+    RAILGUN_ETHEREUM_USDT_ADDRESS
+  )
   const fee = active.sdk.calculateBroadcasterFeeERC20Amount(
     feeTokenDetails(estimate.broadcaster),
     privateGasDetails(
@@ -2242,23 +2507,63 @@ function grossAmountForNetOutput(
   throw new Error('Official RAILGUN net-output gross-up did not converge')
 }
 
-async function estimateUnshield(
-  request: RailgunUnshieldEstimateRequest
-): Promise<RailgunUnshieldEstimate> {
+function unshieldAmountsForGross(
+  active: WorkerContext,
+  request: RailgunUnshieldAmountsRequest
+): RailgunUnshieldAmounts {
+  const gross = positiveAtomic(
+    request.grossPrivateDebitAtomic,
+    'Unshield total spend'
+  )
+  const network = active.shared.NetworkName.Ethereum
+  const fee = active.cookbook.getUnshieldFee(network, gross)
+  const net = active.cookbook.getUnshieldedAmountAfterFee(network, gross)
+  if (fee <= 0n || net <= 0n || fee + net !== gross) {
+    throw new Error('Official RAILGUN unshield fee calculation is inconsistent')
+  }
+  return {
+    grossPrivateDebitAtomic: gross.toString(),
+    protocolFeeAtomic: fee.toString(),
+    netPublicOutputAtomic: net.toString()
+  }
+}
+
+async function estimateUnshieldCost(
+  request: RailgunUnshieldCostEstimateRequest
+): Promise<RailgunUnshieldCostEstimate> {
   const active = activePrivateContext()
   assertOperationId(request.operationId)
   assertEthAddress(active, request.recipientAddress, 'Unshield recipient')
-  const target = positiveAtomic(
-    request.targetNetOutputAtomic,
-    'Unshield net output'
+  const amounts = unshieldAmountsForGross(active, {
+    grossPrivateDebitAtomic: request.grossPrivateDebitAtomic
+  })
+  const gross = positiveAtomic(
+    amounts.grossPrivateDebitAtomic,
+    'Unshield total spend'
   )
   const gasPrice = positiveGasPrice(request.gasPrice)
-  const amounts = grossAmountForNetOutput(active, target)
   const useRelayAdapt = request.kind === 'weth-to-native-eth'
   const tokenAddress = useRelayAdapt
     ? RAILGUN_ETHEREUM_WETH_ADDRESS
     : RAILGUN_ETHEREUM_USDT_ADDRESS
-  const broadcaster = currentBroadcaster(active, useRelayAdapt)
+  const fallbackFeeTokenAddress = useRelayAdapt
+    ? RAILGUN_ETHEREUM_USDT_ADDRESS
+    : RAILGUN_ETHEREUM_WETH_ADDRESS
+  let broadcaster = request.reviewedBroadcaster
+  if (broadcaster) {
+    assertFreshBroadcaster(
+      broadcaster,
+      useRelayAdapt,
+      supportedBroadcasterFeeTokenAddress(broadcaster.tokenAddress)
+    )
+  } else {
+    broadcaster = await currentBroadcaster(
+      active,
+      useRelayAdapt,
+      tokenAddress,
+      fallbackFeeTokenAddress
+    )
+  }
   const originalGasDetails = privateGasDetails(gasPrice, 0n)
   const estimated = useRelayAdapt
     ? await active.sdk.gasEstimateForUnprovenUnshieldBaseToken(
@@ -2267,7 +2572,7 @@ async function estimateUnshield(
         request.recipientAddress,
         active.walletId,
         active.keys.databaseEncryptionKey,
-        { tokenAddress, amount: amounts.gross },
+        { tokenAddress, amount: gross },
         originalGasDetails,
         feeTokenDetails(broadcaster),
         false
@@ -2279,7 +2584,7 @@ async function estimateUnshield(
         active.keys.databaseEncryptionKey,
         [{
           tokenAddress,
-          amount: amounts.gross,
+          amount: gross,
           recipientAddress: request.recipientAddress
         }],
         [],
@@ -2297,28 +2602,115 @@ async function estimateUnshield(
   if (broadcasterFee.amount <= 0n) {
     throw new Error('RAILGUN returned an invalid unshield broadcaster fee')
   }
-  const selectedNotes = await selectedNotesForUnshield(active, {
-    kind: request.kind,
-    tokenAddress,
-    grossAmount: amounts.gross,
-    recipientAddress: request.recipientAddress,
-    broadcasterFee: broadcasterFee.amount,
-    overallBatchMinGasPrice: gasPrice
-  })
+  if (
+    broadcasterFee.tokenAddress.toLowerCase() !==
+      broadcaster.tokenAddress.toLowerCase()
+  ) {
+    throw new Error('RAILGUN returned an unexpected unshield fee token')
+  }
   return {
     operationId: request.operationId,
     kind: request.kind,
     tokenAddress,
     recipientAddress: request.recipientAddress,
-    targetNetOutputAtomic: target.toString(),
-    grossPrivateDebitAtomic: amounts.gross.toString(),
-    protocolFeeAtomic: amounts.fee.toString(),
-    netPublicOutputAtomic: amounts.net.toString(),
+    ...amounts,
     gasEstimate: estimated.gasEstimate.toString(),
     gasPrice: gasPrice.toString(),
     broadcasterFeeUsdtAtomic: broadcasterFee.amount.toString(),
     overallBatchMinGasPrice: gasPrice.toString(),
-    broadcaster,
+    broadcaster
+  }
+}
+
+function assertReviewedUnshieldCost(
+  active: WorkerContext,
+  request: RailgunUnshieldEstimateRequest,
+  amounts: { readonly gross: bigint; readonly net: bigint; readonly fee: bigint },
+  tokenAddress: string,
+  useRelayAdapt: boolean,
+  gasPrice: bigint
+): RailgunUnshieldCostEstimate {
+  const cost = request.reviewedCost
+  if (!cost) throw new Error('Reviewed unshield cost is missing')
+  if (
+    cost.operationId !== request.operationId ||
+    cost.kind !== request.kind ||
+    cost.tokenAddress.toLowerCase() !== tokenAddress.toLowerCase() ||
+    cost.recipientAddress.toLowerCase() !== request.recipientAddress.toLowerCase() ||
+    cost.grossPrivateDebitAtomic !== amounts.gross.toString() ||
+    cost.protocolFeeAtomic !== amounts.fee.toString() ||
+    cost.netPublicOutputAtomic !== amounts.net.toString() ||
+    cost.gasPrice !== gasPrice.toString() ||
+    cost.overallBatchMinGasPrice !== cost.gasPrice
+  ) {
+    throw new Error('Reviewed unshield cost differs from the requested output')
+  }
+  assertFreshBroadcaster(
+    cost.broadcaster,
+    useRelayAdapt,
+    supportedBroadcasterFeeTokenAddress(cost.broadcaster.tokenAddress)
+  )
+  const calculatedFee = active.sdk.calculateBroadcasterFeeERC20Amount(
+    feeTokenDetails(cost.broadcaster),
+    privateGasDetails(
+      gasPrice,
+      positiveAtomic(cost.gasEstimate, 'Unshield gas estimate')
+    )
+  )
+  if (
+    calculatedFee.tokenAddress.toLowerCase() !==
+      cost.broadcaster.tokenAddress.toLowerCase() ||
+    calculatedFee.amount.toString() !== cost.broadcasterFeeUsdtAtomic
+  ) {
+    throw new Error('Reviewed unshield broadcaster fee changed')
+  }
+  return cost
+}
+
+async function estimateUnshield(
+  request: RailgunUnshieldEstimateRequest
+): Promise<RailgunUnshieldEstimate> {
+  const active = activePrivateContext()
+  assertOperationId(request.operationId)
+  assertEthAddress(active, request.recipientAddress, 'Unshield recipient')
+  const target = positiveAtomic(
+    request.targetNetOutputAtomic,
+    'Unshield net output'
+  )
+  const gasPrice = positiveGasPrice(request.gasPrice)
+  const amounts = grossAmountForNetOutput(active, target)
+  const useRelayAdapt = request.kind === 'weth-to-native-eth'
+  const tokenAddress = useRelayAdapt
+    ? RAILGUN_ETHEREUM_WETH_ADDRESS
+    : RAILGUN_ETHEREUM_USDT_ADDRESS
+  const cost = request.reviewedCost
+    ? assertReviewedUnshieldCost(
+        active,
+        request,
+        amounts,
+        tokenAddress,
+        useRelayAdapt,
+        gasPrice
+      )
+    : await estimateUnshieldCost({
+        operationId: request.operationId,
+        kind: request.kind,
+        grossPrivateDebitAtomic: amounts.gross.toString(),
+        recipientAddress: request.recipientAddress,
+        gasPrice: gasPrice.toString()
+      })
+  const selectedNotes = await selectedNotesForUnshield(active, {
+    kind: request.kind,
+    tokenAddress,
+    grossAmount: amounts.gross,
+    recipientAddress: request.recipientAddress,
+    broadcasterFee: BigInt(cost.broadcasterFeeUsdtAtomic),
+    broadcasterFeeTokenAddress: cost.broadcaster.tokenAddress,
+    overallBatchMinGasPrice: gasPrice
+  })
+  return {
+    ...cost,
+    targetNetOutputAtomic: target.toString(),
     selectedNotes
   }
 }
@@ -2356,7 +2748,11 @@ function assertUnshieldEstimate(
   ) {
     throw new Error('Unshield proof request differs from its reviewed estimate')
   }
-  assertFreshBroadcaster(estimate.broadcaster, useRelayAdapt)
+  assertFreshBroadcaster(
+    estimate.broadcaster,
+    useRelayAdapt,
+    supportedBroadcasterFeeTokenAddress(estimate.broadcaster.tokenAddress)
+  )
   const fee = active.sdk.calculateBroadcasterFeeERC20Amount(
     feeTokenDetails(estimate.broadcaster),
     privateGasDetails(
@@ -2388,6 +2784,7 @@ async function prepareUnshield(
     grossAmount: BigInt(estimate.grossPrivateDebitAtomic),
     recipientAddress: estimate.recipientAddress,
     broadcasterFee: BigInt(estimate.broadcasterFeeUsdtAtomic),
+    broadcasterFeeTokenAddress: estimate.broadcaster.tokenAddress,
     overallBatchMinGasPrice: BigInt(estimate.overallBatchMinGasPrice)
   })
   if (
@@ -2402,7 +2799,7 @@ async function prepareUnshield(
     throw new Error('RAILGUN selected notes changed after withdrawal review')
   }
   const broadcasterFeeRecipient = {
-    tokenAddress: RAILGUN_ETHEREUM_USDT_ADDRESS,
+    tokenAddress: estimate.broadcaster.tokenAddress,
     amount: BigInt(estimate.broadcasterFeeUsdtAtomic),
     recipientAddress: estimate.broadcaster.railgunAddress
   }
@@ -2478,7 +2875,16 @@ async function broadcastPrivateTransaction(
   const active = activePrivateContext()
   const prepared = request.prepared
   assertOperationId(prepared.operationId)
-  assertFreshBroadcaster(prepared.broadcaster, prepared.useRelayAdapt)
+  const unshieldAllowsAlternateFeeToken =
+    prepared.operationKind === 'usdt' ||
+    prepared.operationKind === 'weth-to-native-eth'
+  assertFreshBroadcaster(
+    prepared.broadcaster,
+    prepared.useRelayAdapt,
+    unshieldAllowsAlternateFeeToken
+      ? supportedBroadcasterFeeTokenAddress(prepared.broadcaster.tokenAddress)
+      : RAILGUN_ETHEREUM_USDT_ADDRESS
+  )
   await validatePreparedPrivateTransaction(active, prepared)
   const broadcasterTransaction = await active.BroadcasterTransaction.create(
     active.shared.TXIDVersion.V2_PoseidonMerkle,
@@ -2545,6 +2951,7 @@ function validateRelayAdaptReceipt(
 }
 
 async function stop(): Promise<void> {
+  scanRecovery.stop()
   const active = context
   context = undefined
   networkBridge.rejectAll('Anonymous RAILGUN stopped')
@@ -2553,9 +2960,8 @@ async function stop(): Promise<void> {
     emitStatus(status)
     return
   }
-  if (active.wakuStarted || active.waku.isStarted()) {
-    await active.waku.stop().catch(() => undefined)
-  }
+  await active.broadcasterLifecycle.deactivate().catch(() => undefined)
+  active.wakuStarted = false
   if (active.providerLoaded) {
     await active.sdk
       .unloadProvider(active.shared.NetworkName.Ethereum)
@@ -2602,6 +3008,10 @@ async function executeCommand(command: RailgunWorkerCommand): Promise<unknown> {
       return preparePrivateTransfer(command.payload)
     case 'estimate-unshield':
       return estimateUnshield(command.payload)
+    case 'get-unshield-amounts':
+      return unshieldAmountsForGross(activePrivateContext(), command.payload)
+    case 'estimate-unshield-cost':
+      return estimateUnshieldCost(command.payload)
     case 'prepare-unshield':
       return prepareUnshield(command.payload)
     case 'broadcast-private-transaction':

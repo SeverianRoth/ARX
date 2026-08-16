@@ -6,10 +6,14 @@ import { afterEach, describe, expect, it } from 'vitest'
 
 import {
   buildWithdrawalActivityReport,
+  railgunWithdrawalLogRanges,
+  railgunWithdrawalRpcNetwork,
   RailgunWithdrawalActivityStore,
+  RAILGUN_WITHDRAWAL_LOG_BLOCK_CHUNK,
   withdrawalSimilarityBandAtomic,
   type ConfirmedUsdtUnshieldObservation
 } from '../src/main/privacy/railgunWithdrawalActivity'
+import { RAILGUN_ETHEREUM_RPC_URLS } from '../src/main/privacy/railgunProtocol'
 
 const directories: string[] = []
 const hash = (index: number): string =>
@@ -38,6 +42,29 @@ afterEach(async () => {
 })
 
 describe('local RAILGUN withdrawal activity guidance', () => {
+  it('uses the dedicated RAILGUN RPC set and bounded log ranges', () => {
+    const network = railgunWithdrawalRpcNetwork({
+      chainId: 1,
+      name: 'Ethereum',
+      rpcUrls: ['https://eth-mainnet.g.alchemy.com/public']
+    })
+    expect(network.rpcUrls).toBe(RAILGUN_ETHEREUM_RPC_URLS)
+    expect(RAILGUN_WITHDRAWAL_LOG_BLOCK_CHUNK).toBe(5_000)
+
+    const ranges = [...railgunWithdrawalLogRanges(1_001, 12_205)]
+    expect(ranges).toEqual([
+      { fromBlock: 1_001, toBlock: 6_000 },
+      { fromBlock: 6_001, toBlock: 11_000 },
+      { fromBlock: 11_001, toBlock: 12_205 }
+    ])
+    expect(
+      ranges.every(
+        ({ fromBlock, toBlock }) =>
+          toBlock - fromBlock + 1 <= RAILGUN_WITHDRAWAL_LOG_BLOCK_CHUNK
+      )
+    ).toBe(true)
+  })
+
   it('uses the latest selected-note eligibility and exact 0/3/5+ colors', () => {
     const observations = [
       ...Array.from({ length: 5 }, (_, index) =>

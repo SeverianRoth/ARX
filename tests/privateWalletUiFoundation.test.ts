@@ -72,17 +72,95 @@ describe('shared 0zk Wallet presentation', () => {
     expect(walletDetail).toContain('agentProfileVisible')
   })
 
-  it('keeps Route and progress, back and Escape inside each private asset view', () => {
+  it('keeps Route and progress plus Escape without a redundant Back button', () => {
     const privateView = source(
       'src/renderer/src/components/PrivateTransferPage.tsx'
     )
 
     expect(privateView).toContain('Route and progress')
-    expect(privateView).toContain('aria-label="Back to wallet"')
+    expect(privateView).not.toContain('aria-label="Back to wallet"')
+    expect(privateView).not.toContain('const BackButton = styled.button')
     expect(privateView).toContain("event.key === 'Escape'")
-    expect(privateView).toContain('ETH Out unwraps to native ETH')
+    expect(privateView).toContain('Shield out unwraps to native ETH')
     expect(privateView).toContain('opened from {profileLabel(activeProfile)}')
     expect(privateView).not.toContain('Target wallet')
+  })
+
+  it('shows only Shield in, Shield out, and Private send in that order', () => {
+    const privateView = source(
+      'src/renderer/src/components/PrivateTransferPage.tsx'
+    )
+    const actionsStart = privateView.indexOf('<Actions aria-label=')
+    const actionsEnd = privateView.indexOf('</Actions>', actionsStart)
+    const actions = privateView.slice(actionsStart, actionsEnd)
+
+    expect(actionsStart).toBeGreaterThan(-1)
+    expect(actionsEnd).toBeGreaterThan(actionsStart)
+    expect(actions).toContain('<ArrowDownToLine size={17} /> Shield in')
+    expect(actions).toContain('<ArrowUpFromLine size={17} /> Shield out')
+    expect(actions).toContain('<Send size={16} /> Private send')
+    expect(actions.indexOf('Shield in')).toBeLessThan(actions.indexOf('Shield out'))
+    expect(actions.indexOf('Shield out')).toBeLessThan(actions.indexOf('Private send'))
+    expect(actions).not.toContain("chooseAction('swap')")
+    expect(privateView).toContain(
+      'grid-template-columns: repeat(3, minmax(0, 1fr));'
+    )
+    expect(privateView).toContain('aria-label="Shield out receive asset"')
+    expect(privateView).toContain('Receive {receiveAsset.toUpperCase()}')
+    expect(privateView).toContain("kind: 'usdt-to-native-eth'")
+    expect(privateView).toContain('amount')
+    expect(privateView).toContain('Total ${symbol} to spend')
+    expect(privateView).toContain('active public wallet')
+  })
+
+  it('keeps near-max 0zk ETH shield-out fees inside the entered WETH total', () => {
+    const privateView = source(
+      'src/renderer/src/components/PrivateTransferPage.tsx'
+    )
+    const coordinator = source(
+      'src/main/privacy/anonymousPrivateOperationCoordinator.ts'
+    )
+    const worker = source('src/main/privacy/railgunWorker.ts')
+    const previewStart = coordinator.indexOf('  async previewUnshield(')
+    const previewEnd = coordinator.indexOf('  async authorize(', previewStart)
+    const previewUnshield = coordinator.slice(previewStart, previewEnd)
+
+    expect(privateView).toContain(
+      'both paid in 0zk ETH'
+    )
+    expect(privateView).toContain("privatePreview.broadcasterFeeAsset === 'weth'")
+    expect(coordinator).toContain('feeAsset !== inputFeeAsset')
+    expect(coordinator).toContain('fallback broadcaster fee')
+    expect(previewStart).toBeGreaterThan(-1)
+    expect(previewEnd).toBeGreaterThan(previewStart)
+    expect(previewUnshield).not.toContain(
+      'Anonymous spendable 0zk USDT cannot pay the broadcaster'
+    )
+    expect(worker).toContain('feeTokenAddress')
+    expect(worker).toContain('fallbackFeeTokenAddress')
+    expect(worker).toContain('supportedBroadcasterFeeTokenAddress')
+    expect(worker).toContain(
+      '? RAILGUN_ETHEREUM_WETH_ADDRESS'
+    )
+    expect(worker).toContain('broadcasterFeeTokenAddress')
+    expect(worker).toContain('request.reviewedBroadcaster')
+    expect(coordinator).toContain(
+      'broadcasterFee <= broadcasterFeeReserve'
+    )
+  })
+
+  it('retains and marks the private conversion backend for recovery', () => {
+    const privateView = source(
+      'src/renderer/src/components/PrivateTransferPage.tsx'
+    )
+    const privateSwap = source('src/main/privacy/railgunPrivateSwap.ts')
+
+    expect(privateView).toContain("type AssetAction = 'shield' | 'send' | 'swap' | 'out'")
+    expect(privateView).toContain('window.arxAnonymous.previewPrivateSwap')
+    expect(privateSwap).toContain(
+      'UI-HIDDEN PRIVATE CONVERSION BACKEND -- RETAIN FOR RECOVERY AND RE-ENABLEMENT.'
+    )
+    expect(privateSwap).toContain("add the `chooseAction('swap')` button back")
   })
 
   it('shows live public/private availability and a shield Max control', () => {
@@ -98,6 +176,9 @@ describe('shared 0zk Wallet presentation', () => {
     )
     expect(privateView).toContain('<MaxButton')
     expect(privateView).toContain('ETH_SHIELD_FEE_RESERVE')
+    expect(privateView).toContain(
+      "((action === 'swap' || action === 'out') &&"
+    )
   })
 
   it('deduplicates Activity, keeps routes shielding-only, and never masks a failed balance as zero', () => {
@@ -146,7 +227,7 @@ describe('shared 0zk Wallet presentation', () => {
     expect(privateView).toContain("'Private balance is still scanning'")
   })
 
-  it('makes balance readiness independent from Waku while retaining the send gate', () => {
+  it('warms Waku independently of balance sync and retains the send gate', () => {
     const worker = source('src/main/privacy/railgunWorker.ts')
     const networkReady = worker.indexOf('networkReady: true')
     const balanceRefresh = worker.indexOf('await refreshBalances()', networkReady)
@@ -157,12 +238,39 @@ describe('shared 0zk Wallet presentation', () => {
     const broadcasterGate = worker.indexOf(
       "throw new Error('RAILGUN broadcaster is not connected')"
     )
+    const operationWait = worker.indexOf(
+      'await waitForRailgunBroadcasterStatus(',
+      broadcasterStart
+    )
 
     expect(networkReady).toBeGreaterThan(-1)
-    expect(balanceRefresh).toBeGreaterThan(networkReady)
-    expect(broadcasterStart).toBeGreaterThan(balanceRefresh)
+    expect(broadcasterStart).toBeGreaterThan(networkReady)
+    expect(balanceRefresh).toBeGreaterThan(broadcasterStart)
+    expect(operationWait).toBeGreaterThan(broadcasterStart)
     expect(broadcasterGate).toBeGreaterThan(broadcasterStart)
-    expect(worker).not.toContain('waitForRailgunBroadcasterStatus(')
+    expect(worker.slice(broadcasterStart, balanceRefresh)).not.toContain(
+      'waitForRailgunBroadcasterStatus('
+    )
+    expect(worker).toContain('active.broadcasterLifecycle.recoverNow()')
+    expect(worker).toContain("finalStatus === 'Unavailable'")
+    expect(worker).toContain(
+      "finalStatus === connectedStatus || finalStatus === 'AllUnavailable'"
+    )
+    expect(worker).toContain('waitForRailgunBroadcasterSelection(')
+    expect(worker.match(/await currentBroadcaster\(/gu)).toHaveLength(3)
+  })
+
+  it('retries an official incomplete RAILGUN scan without renderer intervention', () => {
+    const worker = source('src/main/privacy/railgunWorker.ts')
+    const recovery = source('src/main/privacy/railgunScanRecovery.ts')
+
+    expect(worker).toContain('scanRecovery.noteIncomplete()')
+    expect(worker).toContain("status.scan.utxoStatus === 'Incomplete'")
+    expect(worker).toContain("status.scan.txidStatus === 'Incomplete'")
+    expect(worker).toContain('await refreshBalances()')
+    expect(recovery).toContain('RAILGUN_SCAN_RETRY_DELAYS_MS')
+    expect(recovery).toContain('1_000')
+    expect(recovery).toContain('60_000')
   })
 
   it('fails Windows packaging unless the exact RAILGUN capsule passes integrity', () => {

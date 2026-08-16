@@ -8,7 +8,7 @@ import {
   zeroPadValue,
   type InterfaceAbi
 } from 'ethers'
-import { beforeAll, describe, expect, it } from 'vitest'
+import { describe, expect, it } from 'vitest'
 
 import {
   buildRailgunPrivateSwapCalls,
@@ -41,9 +41,7 @@ interface Fixtures {
   readonly validator: RailgunPrivateTransactionValidator
 }
 
-let sharedFixtures: Fixtures | undefined
-
-async function loadFixtures(): Promise<Fixtures> {
+async function fixtures(): Promise<Fixtures> {
   const root = join(
     process.cwd(),
     'resources',
@@ -68,19 +66,15 @@ async function loadFixtures(): Promise<Fixtures> {
   }
 }
 
-function fixtures(): Fixtures {
-  if (!sharedFixtures) throw new Error('RAILGUN validator fixtures are not ready')
-  return sharedFixtures
-}
-
-beforeAll(async () => {
-  sharedFixtures = await loadFixtures()
-}, 30_000)
-
-function broadcaster(useRelayAdapt: boolean): RailgunBroadcasterQuote {
+function broadcaster(
+  useRelayAdapt: boolean,
+  tokenAddress:
+    | typeof RAILGUN_ETHEREUM_USDT_ADDRESS
+    | typeof RAILGUN_ETHEREUM_WETH_ADDRESS = RAILGUN_ETHEREUM_USDT_ADDRESS
+): RailgunBroadcasterQuote {
   return {
     railgunAddress: `0zk${'q'.repeat(100)}`,
-    tokenAddress: RAILGUN_ETHEREUM_USDT_ADDRESS,
+    tokenAddress,
     feePerUnitGas: '1000000000000',
     expiration: Date.now() + 120_000,
     feesId: 'fixture-fee',
@@ -193,6 +187,50 @@ function routePlan(relay: Interface): RailgunPrivateSwapRoutePlan {
   }
 }
 
+function publicNativeRoutePlan(): RailgunPrivateSwapRoutePlan {
+  const usdt = getEthereumSwapAsset('usdt-ethereum')!
+  const weth = getEthereumSwapAsset('eth-ethereum')!
+  const deadline = Math.floor(Date.now() / 1000) + 180
+  const route = {
+    kind: 'uniswap-v3' as const,
+    assets: [usdt, weth],
+    pools: ['0x0000000000000000000000000000000000000010'],
+    fees: [500],
+    path: encodeV3Path([usdt.address, weth.address], [500])
+  }
+  return {
+    version: 1,
+    operationId: 'outer-public-native-test',
+    provider: 'uniswap',
+    outputMode: 'public-native',
+    recipientAddress: RECIPIENT,
+    grossUsdtAmountAtomic: '2500000',
+    dexInputUsdtAtomic: '2493750',
+    unshieldFeeUsdtAtomic: '6250',
+    quotedWethAtomic: '1250000000000000',
+    minimumWethBeforeShieldAtomic: '1200000000000000',
+    slippageBasisPoints: 100,
+    quoteBlock: 22_000_000,
+    deadline,
+    expiresAt: new Date(Date.now() + 180_000).toISOString(),
+    gasPrice: GAS_PRICE.toString(),
+    route,
+    publicRoute: [{
+      poolAddress: route.pools[0],
+      tokenInSymbol: 'USDT',
+      tokenOutSymbol: 'WETH',
+      feeBasisPoints: 5
+    }],
+    crossContractCalls: buildRailgunPrivateSwapCalls({
+      route,
+      dexInputUsdtAtomic: 2_493_750n,
+      minimumWethBeforeShieldAtomic: 1_200_000_000_000_000n,
+      publicRecipientAddress: RECIPIENT,
+      deadline
+    })
+  }
+}
+
 function privateSwapPrepared(
   relay: Interface,
   plan: RailgunPrivateSwapRoutePlan,
@@ -204,6 +242,7 @@ function privateSwapPrepared(
     readonly grossAmount?: bigint
   } = {}
 ): RailgunPreparedPrivateTransaction {
+  const publicNative = plan.outputMode === 'public-native'
   const shieldNpk = options.shieldNpk ?? SHIELD_NPK
   const shieldData = relay.encodeFunctionData('shield', [[{
     preimage: {
@@ -220,14 +259,16 @@ function privateSwapPrepared(
       shieldKey: ZERO_32
     }
   }]])
-  const calls = [
-    ...plan.crossContractCalls,
-    {
-      to: RAILGUN_ETHEREUM_RELAY_ADAPT_ADDRESS,
-      data: shieldData,
-      value: '0'
-    }
-  ]
+  const calls = publicNative
+    ? [...plan.crossContractCalls]
+    : [
+        ...plan.crossContractCalls,
+        {
+          to: RAILGUN_ETHEREUM_RELAY_ADAPT_ADDRESS,
+          data: shieldData,
+          value: '0'
+        }
+      ]
   const minGasLimit = 650_000n
   const binding = actionHash(calls, minGasLimit)
   const transaction = proofTransaction({
@@ -246,7 +287,9 @@ function privateSwapPrepared(
   return {
     version: 1,
     operationId: plan.operationId,
-    operationKind: 'private-usdt-to-weth',
+    operationKind: publicNative
+      ? 'usdt-to-native-eth'
+      : 'private-usdt-to-weth',
     useRelayAdapt: true,
     transaction: {
       to: RAILGUN_ETHEREUM_RELAY_ADAPT_ADDRESS,
@@ -256,7 +299,9 @@ function privateSwapPrepared(
     },
     nullifiers: [options.preparedNullifier ?? NULLIFIER],
     preTransactionPois: { fixture: true },
-    expectedShieldNpk: options.expectedShieldNpk ?? SHIELD_NPK,
+    ...(publicNative
+      ? {}
+      : { expectedShieldNpk: options.expectedShieldNpk ?? SHIELD_NPK }),
     overallBatchMinGasPrice: GAS_PRICE.toString(),
     broadcaster: broadcaster(true),
     generatedAt: new Date().toISOString()
@@ -280,7 +325,12 @@ function unshieldEstimate(kind: 'usdt' | 'weth-to-native-eth'): RailgunUnshieldE
     gasPrice: GAS_PRICE.toString(),
     broadcasterFeeUsdtAtomic: '10000',
     overallBatchMinGasPrice: GAS_PRICE.toString(),
-    broadcaster: broadcaster(native),
+    broadcaster: broadcaster(
+      native,
+      native
+        ? RAILGUN_ETHEREUM_WETH_ADDRESS
+        : RAILGUN_ETHEREUM_USDT_ADDRESS
+    ),
     selectedNotes: [{ nullifier: NULLIFIER, eligibilityBlock: 21_999_000 }]
   }
 }
@@ -401,6 +451,20 @@ describe('RAILGUN private outer-transaction decoder', () => {
     ).toThrow(/nullifiers differ/)
   })
 
+  it('accepts public-native output only without a generated reshield call', async () => {
+    const { relay, validator } = await fixtures()
+    const plan = publicNativeRoutePlan()
+    const prepared = privateSwapPrepared(relay, plan)
+    expect(prepared.expectedShieldNpk).toBeUndefined()
+    expect(() => validator.validatePrivateSwap(prepared, plan)).not.toThrow()
+    expect(() =>
+      validator.validatePrivateSwap(prepared, {
+        ...plan,
+        recipientAddress: '0x00000000000000000000000000000000000000B2'
+      })
+    ).toThrow(/recipient or all-output calls changed/i)
+  })
+
   it('accepts only the exact direct USDT unshield proof and recipient', async () => {
     const { proxy, validator } = await fixtures()
     const estimate = unshieldEstimate('usdt')
@@ -492,7 +556,7 @@ describe('RAILGUN private outer-transaction decoder', () => {
       nullifiers: [NULLIFIER],
       preTransactionPois: { fixture: true },
       overallBatchMinGasPrice: GAS_PRICE.toString(),
-      broadcaster: broadcaster(true),
+      broadcaster: broadcaster(true, RAILGUN_ETHEREUM_WETH_ADDRESS),
       generatedAt: new Date().toISOString()
     }
     expect(() => validator.validateUnshield(prepared, estimate)).not.toThrow()

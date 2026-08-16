@@ -27,10 +27,31 @@ export const RAILGUN_ETHEREUM_RELAY_ADAPT_ADDRESS =
   '0xAc9f360Ae85469B27aEDdEaFC579Ef2d052aD405'
 export const RAILGUN_PRODUCTION_POI_URL = 'https://ppoi.fdi.network'
 
+/**
+ * RAILGUN's official Engine scans Ethereum logs in 500-block inclusive
+ * windows and also needs ordinary contract reads. Keep this list separate
+ * from the Wallet's general-purpose Ethereum RPCs: every admitted endpoint is
+ * live-conformance checked against both operations through ARX's SOCKS path.
+ */
+export const RAILGUN_ETHEREUM_RPC_URLS = Object.freeze([
+  'https://rpc.mevblocker.io/fullprivacy',
+  'https://0xrpc.io/eth',
+  'https://mainnet.gateway.tenderly.co'
+] as const)
+
+/**
+ * Public Ethereum RPC block-number heads can lead their indexed log heads by
+ * several blocks. The official Engine scans to the supplied head, so expose a
+ * conservative finalized margin at the isolated RAILGUN transport boundary.
+ */
+export const RAILGUN_SCAN_HEAD_LAG_BLOCKS = 12
+
 export const RAILGUN_WAKU_DIRECT_PEERS = Object.freeze([
   '/dns4/relay-a.rootedinprivacy.com/tcp/8000/wss/p2p/16Uiu2HAmFbD2ZvAFi2j9jjDo6g4HFbQAhfjDfnTTrbyRGQRmtG7x',
   '/dns4/relay-b.rootedinprivacy.com/tcp/8000/wss/p2p/16Uiu2HAmPtEAoPPok7VLrpNNC6t92ZQFqLndHvkdx6Fk3CxA4MaG',
-  '/dns4/client-edge.rootedinprivacy.com/tcp/8000/wss/p2p/16Uiu2HAmQdCGG5qREQCq96kucmpUVupmvLwrTRjMazPAaMTNP97A'
+  '/dns4/client-edge.rootedinprivacy.com/tcp/8000/wss/p2p/16Uiu2HAmQdCGG5qREQCq96kucmpUVupmvLwrTRjMazPAaMTNP97A',
+  '/dns4/waku1.privatepaymaster.com/tcp/443/wss/p2p/16Uiu2HAkypTi3rsec2pkht6vUGTQHr2fkMjsACwM5hpEqEnrcyvE',
+  '/dns4/waku2.privatepaymaster.com/tcp/443/wss/p2p/16Uiu2HAmSbCr93dtYB3hAckmXKd3B5Qo7S9YoSri3exjLhGYBWfd'
 ] as const)
 
 export const RAILGUN_TRUSTED_FEE_SIGNERS = Object.freeze([
@@ -108,7 +129,9 @@ export interface RailgunCrossContractCall {
 
 export interface RailgunBroadcasterQuote {
   readonly railgunAddress: string
-  readonly tokenAddress: typeof RAILGUN_ETHEREUM_USDT_ADDRESS
+  readonly tokenAddress:
+    | typeof RAILGUN_ETHEREUM_USDT_ADDRESS
+    | typeof RAILGUN_ETHEREUM_WETH_ADDRESS
   readonly feePerUnitGas: string
   readonly expiration: number
   readonly feesId: string
@@ -134,9 +157,13 @@ export interface RailgunPrivateSwapAmounts {
   readonly unshieldFeeUsdtAtomic: string
 }
 
+export type RailgunPrivateSwapOutputMode = 'private' | 'public-native'
+
 export interface RailgunPrivateSwapEstimateRequest {
   readonly operationId: string
   readonly direction?: 'usdt-to-weth' | 'weth-to-usdt'
+  readonly outputMode?: RailgunPrivateSwapOutputMode
+  readonly recipientAddress?: string
   readonly grossInputAmountAtomic?: string
   readonly grossUsdtAmountAtomic: string
   readonly minimumOutputBeforeShieldAtomic?: string
@@ -144,13 +171,17 @@ export interface RailgunPrivateSwapEstimateRequest {
   readonly crossContractCalls: readonly RailgunCrossContractCall[]
   readonly gasPrice: string
   readonly minGasLimit?: string
+  /** Main-process-only quote pin for fee-inclusive total-spend convergence. */
+  readonly reviewedBroadcaster?: RailgunBroadcasterQuote
 }
 
 export interface RailgunPrivateSwapEstimate {
   readonly operationId: string
   readonly direction?: 'usdt-to-weth' | 'weth-to-usdt'
+  readonly outputMode?: RailgunPrivateSwapOutputMode
+  readonly recipientAddress?: string
   readonly inputAsset?: AnonymousPrivateAsset
-  readonly outputAsset?: AnonymousPrivateAsset
+  readonly outputAsset?: AnonymousPrivateAsset | 'eth'
   readonly inputTokenAddress?:
     | typeof RAILGUN_ETHEREUM_USDT_ADDRESS
     | typeof RAILGUN_ETHEREUM_WETH_ADDRESS
@@ -215,6 +246,45 @@ export interface RailgunPreparePrivateSwapRequest
 
 export type RailgunUnshieldKind = 'usdt' | 'weth-to-native-eth'
 
+export interface RailgunUnshieldAmountsRequest {
+  readonly grossPrivateDebitAtomic: string
+}
+
+export interface RailgunUnshieldAmounts {
+  readonly grossPrivateDebitAtomic: string
+  readonly protocolFeeAtomic: string
+  readonly netPublicOutputAtomic: string
+}
+
+export interface RailgunUnshieldCostEstimateRequest {
+  readonly operationId: string
+  readonly kind: RailgunUnshieldKind
+  readonly grossPrivateDebitAtomic: string
+  readonly recipientAddress: string
+  readonly gasPrice: string
+  /** Main-process-only quote pin for fee-inclusive total-spend convergence. */
+  readonly reviewedBroadcaster?: RailgunBroadcasterQuote
+}
+
+export interface RailgunUnshieldCostEstimate
+  extends RailgunUnshieldAmounts {
+  readonly operationId: string
+  readonly kind: RailgunUnshieldKind
+  readonly tokenAddress:
+    | typeof RAILGUN_ETHEREUM_USDT_ADDRESS
+    | typeof RAILGUN_ETHEREUM_WETH_ADDRESS
+  readonly recipientAddress: string
+  readonly gasEstimate: string
+  readonly gasPrice: string
+  /**
+   * Atomic broadcaster fee in `broadcaster.tokenAddress`. The legacy property
+   * name is retained so encrypted 0.1.x operation records remain recoverable.
+   */
+  readonly broadcasterFeeUsdtAtomic: string
+  readonly overallBatchMinGasPrice: string
+  readonly broadcaster: RailgunBroadcasterQuote
+}
+
 export interface RailgunUnshieldEstimateRequest {
   readonly operationId: string
   readonly kind: RailgunUnshieldKind
@@ -222,6 +292,8 @@ export interface RailgunUnshieldEstimateRequest {
   readonly targetNetOutputAtomic: string
   readonly recipientAddress: string
   readonly gasPrice: string
+  /** Main-process-only exact cost probe used before final note selection. */
+  readonly reviewedCost?: RailgunUnshieldCostEstimate
 }
 
 export interface RailgunUnshieldEstimate {
@@ -237,6 +309,10 @@ export interface RailgunUnshieldEstimate {
   readonly netPublicOutputAtomic: string
   readonly gasEstimate: string
   readonly gasPrice: string
+  /**
+   * Atomic broadcaster fee in `broadcaster.tokenAddress`. The legacy property
+   * name is retained so encrypted 0.1.x operation records remain recoverable.
+   */
   readonly broadcasterFeeUsdtAtomic: string
   readonly overallBatchMinGasPrice: string
   readonly broadcaster: RailgunBroadcasterQuote
@@ -259,6 +335,7 @@ export interface RailgunPreparedPrivateTransaction {
   readonly operationKind:
     | 'private-usdt-to-weth'
     | 'private-weth-to-usdt'
+    | 'usdt-to-native-eth'
     | 'private-usdt-transfer'
     | 'private-weth-transfer'
     | RailgunUnshieldKind
@@ -352,6 +429,18 @@ export type RailgunWorkerCommand =
       readonly id: number
       readonly method: 'prepare-private-transfer'
       readonly payload: RailgunPreparePrivateTransferRequest
+    }
+  | {
+      readonly type: 'command'
+      readonly id: number
+      readonly method: 'get-unshield-amounts'
+      readonly payload: RailgunUnshieldAmountsRequest
+    }
+  | {
+      readonly type: 'command'
+      readonly id: number
+      readonly method: 'estimate-unshield-cost'
+      readonly payload: RailgunUnshieldCostEstimateRequest
     }
   | {
       readonly type: 'command'

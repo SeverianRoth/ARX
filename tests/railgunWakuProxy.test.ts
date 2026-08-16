@@ -6,17 +6,43 @@ import { describe, expect, it, vi } from 'vitest'
 import {
   configureRailgunWakuProxy,
   RAILGUN_WAKU_ALLOWED_DESTINATIONS,
+  RAILGUN_WETH_MINIMUM_BROADCASTER_FEE_PER_UNIT_GAS,
   RailgunSocksHttpsAgent,
   safeRailgunWakuDiagnostic,
+  selectRailgunBroadcasterForFeeToken,
+  waitForRailgunBroadcasterSelection,
   waitForRailgunBroadcasterStatus
 } from '../src/main/privacy/railgunWakuProxy'
-import { RAILGUN_WAKU_DIRECT_PEERS } from '../src/main/privacy/railgunProtocol'
+import {
+  RAILGUN_ETHEREUM_USDT_ADDRESS,
+  RAILGUN_ETHEREUM_WETH_ADDRESS,
+  RAILGUN_WAKU_DIRECT_PEERS
+} from '../src/main/privacy/railgunProtocol'
 import { validateRailgunRuntimeDirectory } from '../src/main/privacy/railgunRuntime'
 
 const PROXY = {
   protocol: 'socks5' as const,
   host: '127.0.0.1',
   port: 9050
+}
+
+function broadcasterCandidate(
+  tokenAddress: string,
+  feePerUnitGas: bigint,
+  reliability: number
+) {
+  return {
+    railgunAddress: `0zk${'a'.repeat(150)}`,
+    tokenAddress,
+    tokenFee: {
+      feePerUnitGas: feePerUnitGas.toString(),
+      expiration: Date.now() + 300_000,
+      feesID: `fees-${feePerUnitGas}`,
+      availableWallets: 1,
+      relayAdapt: '0x0000000000000000000000000000000000000001',
+      reliability
+    }
+  }
 }
 
 function createThroughAgent(
@@ -33,6 +59,73 @@ function createThroughAgent(
 }
 
 describe('RAILGUN Waku SOCKS-only transport', () => {
+  it('rejects exact 1:1 WETH broadcasters and selects the cheapest offer with gas-price headroom', () => {
+    const underfunded = broadcasterCandidate(
+      RAILGUN_ETHEREUM_WETH_ADDRESS,
+      807_554_000_000_000_000n,
+      1
+    )
+    const exactOneToOne = broadcasterCandidate(
+      RAILGUN_ETHEREUM_WETH_ADDRESS,
+      1_000_000_000_000_000_000n,
+      1
+    )
+    const insufficientHeadroom = broadcasterCandidate(
+      RAILGUN_ETHEREUM_WETH_ADDRESS,
+      1_050_000_000_000_000_000n,
+      1
+    )
+    const expensive = broadcasterCandidate(
+      RAILGUN_ETHEREUM_WETH_ADDRESS,
+      1_500_000_000_000_000_000n,
+      1
+    )
+    const minimumHeadroom = broadcasterCandidate(
+      RAILGUN_ETHEREUM_WETH_ADDRESS,
+      RAILGUN_WETH_MINIMUM_BROADCASTER_FEE_PER_UNIT_GAS,
+      0.9
+    )
+
+    expect(
+      selectRailgunBroadcasterForFeeToken(
+        [
+          underfunded,
+          exactOneToOne,
+          insufficientHeadroom,
+          expensive,
+          minimumHeadroom
+        ],
+        RAILGUN_ETHEREUM_WETH_ADDRESS
+      )
+    ).toBe(minimumHeadroom)
+    expect(
+      selectRailgunBroadcasterForFeeToken(
+        [underfunded, exactOneToOne, insufficientHeadroom],
+        RAILGUN_ETHEREUM_WETH_ADDRESS
+      )
+    ).toBeUndefined()
+  })
+
+  it('retains official non-WETH fee quotes and breaks equal-fee ties by reliability', () => {
+    const lessReliable = broadcasterCandidate(
+      RAILGUN_ETHEREUM_USDT_ADDRESS,
+      75_000_000n,
+      0.8
+    )
+    const reliable = broadcasterCandidate(
+      RAILGUN_ETHEREUM_USDT_ADDRESS,
+      75_000_000n,
+      1
+    )
+
+    expect(
+      selectRailgunBroadcasterForFeeToken(
+        [lessReliable, reliable],
+        RAILGUN_ETHEREUM_USDT_ADDRESS
+      )
+    ).toBe(reliable)
+  })
+
   it('redacts endpoints and paths from retained official-client diagnostics', () => {
     const diagnostic = safeRailgunWakuDiagnostic(
       new Error(
@@ -83,11 +176,53 @@ describe('RAILGUN Waku SOCKS-only transport', () => {
     expect(clock).toBe(4)
   })
 
-  it('pins the exact official direct WSS peer destinations', () => {
+  it('stops waiting when the broadcaster enters a terminal status', async () => {
+    let clock = 0
+    let status: string | undefined = 'Searching'
+    const observed = await waitForRailgunBroadcasterStatus(
+      () => status,
+      'Connected',
+      {
+        timeoutMs: 10,
+        pollIntervalMs: 1,
+        continueWhile: (current) => current === 'Searching',
+        now: () => clock,
+        sleep: async (milliseconds) => {
+          clock += milliseconds
+          status = 'AllUnavailable'
+        }
+      }
+    )
+    expect(observed).toBe('AllUnavailable')
+    expect(clock).toBe(1)
+  })
+
+  it('waits for the requested fee token after global Waku connection', async () => {
+    let clock = 0
+    let quote: { readonly token: string } | undefined
+    const observed = await waitForRailgunBroadcasterSelection(
+      () => quote,
+      {
+        timeoutMs: 10,
+        pollIntervalMs: 1,
+        now: () => clock,
+        sleep: async (milliseconds) => {
+          clock += milliseconds
+          if (clock === 4) quote = { token: 'WETH' }
+        }
+      }
+    )
+    expect(observed).toEqual({ token: 'WETH' })
+    expect(clock).toBe(4)
+  })
+
+  it('pins the exact proxy-routed direct WSS peer destinations', () => {
     expect(RAILGUN_WAKU_ALLOWED_DESTINATIONS).toEqual([
       { host: 'relay-a.rootedinprivacy.com', port: 8000 },
       { host: 'relay-b.rootedinprivacy.com', port: 8000 },
-      { host: 'client-edge.rootedinprivacy.com', port: 8000 }
+      { host: 'client-edge.rootedinprivacy.com', port: 8000 },
+      { host: 'waku1.privatepaymaster.com', port: 443 },
+      { host: 'waku2.privatepaymaster.com', port: 443 }
     ])
   })
 

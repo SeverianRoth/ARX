@@ -1151,8 +1151,8 @@ function transactionRequestFromSigned(transaction: Transaction): TransactionRequ
 
 /**
  * Builds a same-nonce EVM replacement from the exact durable signed bytes.
- * ARX starts at a ten-percent bump and raises either fee field to
- * the node's current normal estimate when that is higher.
+ * ARX starts at a ten-percent bump and raises either fee field to the node's
+ * current normal estimate when that is higher.
  */
 export async function prepareEvmPendingTransactionAction(
   transport: NetworkTransport,

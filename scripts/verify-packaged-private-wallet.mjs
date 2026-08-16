@@ -221,8 +221,52 @@ assert.ok(
 )
 assert.ok(rendererBundles.includes('0zk USDT'))
 assert.ok(rendererBundles.includes('0zk ETH'))
-assert.ok(rendererBundles.includes('ETH Out unwraps to native ETH'))
-assert.ok(rendererBundles.includes('Back to wallet'))
+assert.ok(rendererBundles.includes('Shield out unwraps to native ETH'))
+assert.ok(rendererBundles.includes('Shield out'))
+assert.ok(rendererBundles.includes('Private send'))
+assert.ok(rendererBundles.includes('both paid in 0zk ETH'))
+assert.ok(rendererBundles.includes('broadcasterFeeAsset'))
+const shieldOutReceiveAssetStart = rendererBundles.indexOf(
+  'Shield out receive asset'
+)
+assert.ok(shieldOutReceiveAssetStart >= 0)
+const shieldOutReceiveAssetControl = rendererBundles.slice(
+  shieldOutReceiveAssetStart,
+  shieldOutReceiveAssetStart + 1_200
+)
+assert.ok(shieldOutReceiveAssetControl.includes('["usdt", "eth"]'))
+assert.ok(shieldOutReceiveAssetControl.includes('"Receive "'))
+assert.ok(shieldOutReceiveAssetControl.includes('receiveAsset.toUpperCase()'))
+assert.ok(rendererBundles.includes('Total '))
+assert.ok(rendererBundles.includes(' to spend'))
+assert.ok(!rendererBundles.includes('Back to wallet'))
+const privateShieldInLabel = rendererBundles.indexOf('" Shield in"')
+const privateActionRowStart = rendererBundles.lastIndexOf(
+  'jsxRuntimeExports.jsxs(Actions',
+  privateShieldInLabel
+)
+const privateActionRowEnd = rendererBundles.indexOf(
+  'action && /* @__PURE__ */',
+  privateActionRowStart
+)
+assert.ok(
+  privateActionRowStart >= 0 && privateActionRowEnd > privateActionRowStart
+)
+const privateActionRow = rendererBundles.slice(
+  privateActionRowStart,
+  privateActionRowEnd
+)
+assert.ok(privateActionRow.includes('ArrowDownToLine'))
+assert.ok(privateActionRow.includes('ArrowUpFromLine'))
+assert.ok(
+  privateActionRow.indexOf('" Shield in"') <
+    privateActionRow.indexOf('" Shield out"')
+)
+assert.ok(
+  privateActionRow.indexOf('" Shield out"') <
+    privateActionRow.indexOf('" Private send"')
+)
+assert.ok(!privateActionRow.includes('chooseAction("swap")'))
 assert.ok(rendererBundles.includes('Create new Anonymous public wallet'))
 assert.ok(rendererBundles.includes('Back up Anonymous public seed'))
 assert.ok(rendererBundles.includes('Back up 0zk seed'))
@@ -244,11 +288,57 @@ assert.ok(!rendererBundles.includes('Private Transfer'))
 assert.ok(mainBundle.includes('private-weth-to-usdt'))
 assert.ok(mainBundle.includes('private-weth-transfer'))
 assert.ok(mainBundle.includes('weth-to-native-eth'))
+assert.ok(mainBundle.includes('usdt-to-native-eth'))
+assert.ok(mainBundle.includes('get-unshield-amounts'))
+assert.ok(mainBundle.includes('estimate-unshield-cost'))
+assert.ok(
+  mainBundle.includes(
+    'Shield-out broadcaster fee did not stabilize inside the entered total'
+  )
+)
+assert.ok(
+  mainBundle.includes('cannot pay the fallback broadcaster fee')
+)
 assert.ok(mainBundle.includes('walletContextProfile'))
 assert.ok(mainBundle.includes('Active wallet changed after private review'))
 assert.ok(mainBundle.includes('Shield source profile changed after review'))
 assert.ok(!mainBundle.includes('Private Transfer source profile changed after review'))
 assert.ok(railgunWorkerBundle.includes('balancesLoaded'))
+assert.ok(
+  railgunWorkerBundle.includes('RAILGUN scan retry delays are invalid')
+)
+assert.ok(
+  railgunWorkerBundle.includes('RAILGUN broadcaster retry schedule is invalid')
+)
+assert.ok(
+  railgunWorkerBundle.includes('RAILGUN broadcaster lifecycle is stopped')
+)
+assert.ok(railgunWorkerBundle.includes('reviewedBroadcaster'))
+assert.ok(mainBundle.includes('reviewedBroadcaster'))
+assert.ok(mainBundle.includes('Private settlement observation failed'))
+assert.ok(mainBundle.includes('https://public.1rpc.io/eth'))
+assert.ok(mainBundle.includes('https://eth-mainnet.g.alchemy.com/public'))
+assert.ok(!mainBundle.includes('https://cloudflare-eth.com'))
+assert.ok(railgunWorkerBundle.includes('No approved '))
+assert.ok(railgunWorkerBundle.includes('WETH'))
+assert.ok(railgunWorkerBundle.includes('fallbackFeeTokenAddress'))
+assert.ok(mainBundle.includes('waku1.privatepaymaster.com'))
+assert.ok(mainBundle.includes('waku2.privatepaymaster.com'))
+assert.ok(railgunWorkerBundle.includes('findPreferredBroadcaster'))
+assert.ok(railgunWorkerBundle.includes('findBroadcastersForToken'))
+assert.ok(railgunWorkerBundle.includes('1100000000000000000n'))
+assert.ok(
+  mainBundle.includes('broadcaster rejected the private transaction') &&
+    mainBundle.includes('gas cost is too high') &&
+    mainBundle.includes('fee ratio')
+)
+assert.ok(railgunWorkerBundle.includes('validateMnemonic'))
+assert.ok(
+  railgunWorkerBundle.includes(
+    'RAILGUN broadcaster quoted an unsupported fee token'
+  )
+)
+assert.ok(railgunWorkerBundle.includes('unexpected unshield fee token'))
 assert.ok(railgunStorageBundles.includes('balancesLoaded'))
 assert.ok(
   mainBundle.includes(

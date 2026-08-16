@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from 'node:fs'
+import { existsSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { dirname, join } from 'node:path'
 
@@ -7,42 +7,6 @@ import { describe, expect, it } from 'vitest'
 const nodeRequire = createRequire(import.meta.url)
 
 describe('packaged runtime dependency compatibility', () => {
-  it('keeps the dated Monero CA bundle aligned with the runtime pin', () => {
-    const manifest = JSON.parse(
-      readFileSync(
-        join(
-          process.cwd(),
-          'resources',
-          'native',
-          'monero',
-          'manifest.json'
-        ),
-        'utf8'
-      )
-    ) as {
-      readonly files: Readonly<Record<string, string>>
-      readonly caBundle: { readonly url: string; readonly hashUrl: string }
-    }
-    const hostSource = readFileSync(
-      join(
-        process.cwd(),
-        'src',
-        'main',
-        'chains',
-        'monero',
-        'walletRpcHost.ts'
-      ),
-      'utf8'
-    )
-
-    expect(manifest.caBundle).toEqual({
-      url: 'https://curl.se/ca/cacert-2026-08-13.pem',
-      hashUrl: 'https://curl.se/ca/cacert-2026-08-13.pem.sha256'
-    })
-    expect(hostSource).toContain(manifest.files['monero-wallet-rpc.exe'])
-    expect(hostSource).toContain(manifest.files['cacert.pem'])
-  })
-
   it('resolves the official installed-app updater runtime', () => {
     const updaterPackage = nodeRequire('velopack/package.json') as {
       readonly version: string

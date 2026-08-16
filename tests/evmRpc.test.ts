@@ -206,6 +206,37 @@ describe('EVM provider proxy and network boundary', () => {
     expect(isRetryableEvmProviderError({ code: 'CALL_EXCEPTION' })).toBe(false)
   })
 
+  it('continues past repeated -32046 endpoint failures', async () => {
+    const network = withOnlyEndpoints(EVM_NETWORKS.ethereum, 3)
+    const transport = new FakeEvmTransport(
+      Object.fromEntries(network.rpcUrls.map((url) => [url, '0x1']))
+    )
+    let attempts = 0
+
+    await expect(
+      withEvmProvider(network, transport, async (provider) => {
+        attempts += 1
+        if (attempts < 3) {
+          throw Object.assign(
+            new Error('could not coalesce error: Cannot fulfill request'),
+            {
+              code: 'UNKNOWN_ERROR',
+              error: { code: -32046, message: 'Cannot fulfill request' }
+            }
+          )
+        }
+        return provider.getBlockNumber()
+      })
+    ).resolves.toBe(0x1234)
+    expect(attempts).toBe(3)
+    expect(transport.rpcCalls).toEqual([
+      { url: network.rpcUrls[0], method: 'eth_chainId' },
+      { url: network.rpcUrls[1], method: 'eth_chainId' },
+      { url: network.rpcUrls[2], method: 'eth_chainId' },
+      { url: network.rpcUrls[2], method: 'eth_blockNumber' }
+    ])
+  })
+
   it('recognizes an RPC rate limit wrapped by ethers as a call exception', () => {
     expect(
       isRetryableEvmProviderError({

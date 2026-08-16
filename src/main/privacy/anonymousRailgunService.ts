@@ -11,6 +11,7 @@ import { EVM_NETWORKS } from '../wallet/networkConfig'
 import type { WalletEngine } from '../wallet/engine'
 import {
   emptyAnonymousRailgunStatus,
+  RAILGUN_ETHEREUM_RPC_URLS,
   RAILGUN_PRODUCTION_POI_URL,
   type AnonymousRailgunStatus,
   type RailgunBroadcastPrivateTransactionRequest,
@@ -29,6 +30,10 @@ import {
   type RailgunPrivateTransferEstimateRequest,
   type RailgunRelayAdaptReceiptRequest,
   type RailgunRelayAdaptReceiptResult,
+  type RailgunUnshieldAmounts,
+  type RailgunUnshieldAmountsRequest,
+  type RailgunUnshieldCostEstimate,
+  type RailgunUnshieldCostEstimateRequest,
   type RailgunUnshieldEstimate,
   type RailgunUnshieldEstimateRequest
 } from './railgunProtocol'
@@ -121,6 +126,12 @@ export class AnonymousRailgunService {
     const privacyProfileId = this.#anonymousEngine.getPrivacyProfileId()
     const identity = `${privacyProfileId}:${endpointIdentity(proxy.endpoint)}`
     if (this.#startPromise) return this.#startPromise
+    if (this.#client && !this.#client.isUsable) {
+      const failedClient = this.#client
+      this.#client = undefined
+      this.#clientIdentity = undefined
+      await failedClient.dispose().catch(() => undefined)
+    }
     if (
       this.#client &&
       this.#clientIdentity === identity &&
@@ -326,6 +337,18 @@ export class AnonymousRailgunService {
     return this.#withClient((client) => client.estimateUnshield(request))
   }
 
+  getUnshieldAmounts(
+    request: RailgunUnshieldAmountsRequest
+  ): Promise<RailgunUnshieldAmounts> {
+    return this.#withClient((client) => client.getUnshieldAmounts(request))
+  }
+
+  estimateUnshieldCost(
+    request: RailgunUnshieldCostEstimateRequest
+  ): Promise<RailgunUnshieldCostEstimate> {
+    return this.#withClient((client) => client.estimateUnshieldCost(request))
+  }
+
   async prepareUnshield(
     request: RailgunPrepareUnshieldRequest
   ): Promise<RailgunPreparedPrivateTransaction> {
@@ -372,15 +395,14 @@ export class AnonymousRailgunService {
 
   async stop(): Promise<void> {
     const client = this.#client
+    this.#client = undefined
     this.#clientIdentity = undefined
     if (client) {
-      try {
-        if (!client.isUsable) throw new Error('RAILGUN worker is unavailable')
-        await client.reset()
-      } catch {
-        if (this.#client === client) this.#client = undefined
-        await client.dispose()
-      }
+      // The official Waku client owns process-static polling loops which its
+      // stop method does not cancel. Terminate the isolated worker so a later
+      // unlock starts with one clean SDK/Waku singleton set instead of stacking
+      // stale pollers and reconnect races.
+      await client.dispose()
     }
     this.#retryIdentity = undefined
     this.#retryNotBefore = 0
@@ -404,7 +426,7 @@ export class AnonymousRailgunService {
     proxyEndpoint: ARXProxyEndpoint
   ): Promise<void> {
     await this.stop()
-    const rpcUrls = EVM_NETWORKS.ethereum.rpcUrls
+    const rpcUrls = RAILGUN_ETHEREUM_RPC_URLS
     const client =
       this.#client ??
       new this.#workerClientFactory({
@@ -450,6 +472,15 @@ export class AnonymousRailgunService {
     await this.ensureStarted(forceRetry)
     const client = this.#client
     if (!client) throw new Error('Anonymous RAILGUN worker is unavailable')
-    return operation(client)
+    try {
+      return await operation(client)
+    } catch (error) {
+      if (!client.isUsable && this.#client === client) {
+        this.#client = undefined
+        this.#clientIdentity = undefined
+        await client.dispose().catch(() => undefined)
+      }
+      throw error
+    }
   }
 }

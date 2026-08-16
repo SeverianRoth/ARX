@@ -24,6 +24,10 @@ import type {
   RailgunPrivateTransferEstimateRequest,
   RailgunRelayAdaptReceiptRequest,
   RailgunRelayAdaptReceiptResult,
+  RailgunUnshieldAmounts,
+  RailgunUnshieldAmountsRequest,
+  RailgunUnshieldCostEstimate,
+  RailgunUnshieldCostEstimateRequest,
   RailgunUnshieldEstimate,
   RailgunUnshieldEstimateRequest,
   RailgunWorkerCommand,
@@ -218,6 +222,18 @@ export class RailgunWorkerClient {
     request: RailgunUnshieldEstimateRequest
   ): Promise<RailgunUnshieldEstimate> {
     return this.#command('estimate-unshield', request, PROOF_TIMEOUT_MS)
+  }
+
+  getUnshieldAmounts(
+    request: RailgunUnshieldAmountsRequest
+  ): Promise<RailgunUnshieldAmounts> {
+    return this.#command('get-unshield-amounts', request, COMMAND_TIMEOUT_MS)
+  }
+
+  estimateUnshieldCost(
+    request: RailgunUnshieldCostEstimateRequest
+  ): Promise<RailgunUnshieldCostEstimate> {
+    return this.#command('estimate-unshield-cost', request, PROOF_TIMEOUT_MS)
   }
 
   prepareUnshield(

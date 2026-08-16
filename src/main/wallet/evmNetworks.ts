@@ -108,7 +108,7 @@ interface EvmNetworkConfigBase {
     | 'disabled-unverified'
   readonly tokens: Readonly<Partial<Record<WalletAssetId, EvmTokenConfig>>>
   readonly referenceUrls: readonly [string, ...string[]]
-  readonly metadataVerifiedAt: '2026-07-30' | '2026-08-03'
+  readonly metadataVerifiedAt: '2026-07-30' | '2026-08-03' | '2026-08-16'
 }
 
 export interface WalletIntegratedEvmNetworkConfig
@@ -290,10 +290,30 @@ const matrix = Object.freeze({
           webSocket: 'available-separately'
         }
       ),
-      publicRpc('https://cloudflare-eth.com', 'Cloudflare', 'third-party', {
-        historicalState: 'provider-dependent',
-        webSocket: 'unsupported'
-      })
+      publicRpc(
+        'https://public.1rpc.io/eth',
+        'Automata 1RPC',
+        'third-party',
+        {
+          batchRequests: 'supported',
+          feeHistory: 'supported',
+          maxPriorityFeePerGas: 'supported',
+          historicalState: 'provider-dependent',
+          webSocket: 'available-separately'
+        }
+      ),
+      publicRpc(
+        'https://eth-mainnet.g.alchemy.com/public',
+        'Alchemy',
+        'third-party',
+        {
+          batchRequests: 'supported',
+          feeHistory: 'supported',
+          maxPriorityFeePerGas: 'supported',
+          historicalState: 'provider-dependent',
+          webSocket: 'available-separately'
+        }
+      )
     ],
     fees: {
       preferredEnvelope: 'eip1559',
@@ -325,9 +345,11 @@ const matrix = Object.freeze({
     },
     referenceUrls: [
       'https://ethereum.org/developers/docs/networks/',
-      'https://eips.ethereum.org/EIPS/eip-1559'
+      'https://eips.ethereum.org/EIPS/eip-1559',
+      'https://docs.1rpc.io/using-the-web3-api/networks',
+      'https://www.alchemy.com/rpc/ethereum'
     ],
-    metadataVerifiedAt: '2026-07-30'
+    metadataVerifiedAt: '2026-08-16'
   }),
   bsc: defineNetwork({
     networkId: 'bsc',

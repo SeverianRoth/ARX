@@ -26,6 +26,10 @@ const NONCE_CANCEL_GAS_LIMIT = 21_000n
 const GAS_MARGIN_NUMERATOR = 125n
 const GAS_MARGIN_DENOMINATOR = 100n
 const CONFIRMATION_TIMEOUT_MS = 180_000
+const SHORT_DEADLINE_FEE_HISTORY_BLOCKS = 8
+const SHORT_DEADLINE_FEE_HISTORY_PERCENTILE = 25
+const SHORT_DEADLINE_PRIORITY_FEE_FLOOR_WEI = 5_000_000n
+const SHORT_DEADLINE_PRIORITY_FEE_CAP_WEI = 2_000_000_000n
 
 export const CROSS_CHAIN_ERC20_INTERFACE = new Interface([
   'function allowance(address owner,address spender) view returns (uint256)',
@@ -53,6 +57,65 @@ export interface SignedEvmCrossChainBatch {
   readonly approvalCleanupTransactions: CrossChainApprovalCleanupTransaction[]
   readonly sourceTransaction: UnifiedCrossChainSwapOperation['sourceTransaction']
   readonly source: Transaction
+}
+
+function feeHistoryQuantity(value: unknown): bigint | undefined {
+  if (typeof value !== 'string' || !/^0x[0-9a-f]+$/iu.test(value)) {
+    return undefined
+  }
+  try {
+    return BigInt(value)
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * Short-lived bridge source transactions cannot safely rely on an RPC's
+ * occasionally near-zero eth_maxPriorityFeePerGas answer. Use the median of
+ * recent 25th-percentile rewards, with a small bounded floor. The value is
+ * still clamped inside the transaction's existing maxFeePerGas below, so this
+ * changes builder allocation without increasing the reviewed fee ceiling.
+ */
+export function shortDeadlineEvmPriorityFeeFromHistory(
+  history: unknown
+): bigint {
+  const reward =
+    typeof history === 'object' && history !== null && !Array.isArray(history)
+      ? (history as Readonly<Record<string, unknown>>).reward
+      : undefined
+  const samples = Array.isArray(reward)
+    ? reward.flatMap((row) => {
+        if (!Array.isArray(row) || row.length !== 1) return []
+        const value = feeHistoryQuantity(row[0])
+        return value === undefined ? [] : [value]
+      })
+    : []
+  if (samples.length === 0) return SHORT_DEADLINE_PRIORITY_FEE_FLOOR_WEI
+  samples.sort((left, right) => (left < right ? -1 : left > right ? 1 : 0))
+  const median = samples[Math.floor(samples.length / 2)]
+  const floored =
+    median < SHORT_DEADLINE_PRIORITY_FEE_FLOOR_WEI
+      ? SHORT_DEADLINE_PRIORITY_FEE_FLOOR_WEI
+      : median
+  return floored > SHORT_DEADLINE_PRIORITY_FEE_CAP_WEI
+    ? SHORT_DEADLINE_PRIORITY_FEE_CAP_WEI
+    : floored
+}
+
+export async function shortDeadlineEvmPriorityFeePerGas(
+  provider: Pick<JsonRpcProvider, 'send'>
+): Promise<bigint> {
+  try {
+    const history = await provider.send('eth_feeHistory', [
+      `0x${SHORT_DEADLINE_FEE_HISTORY_BLOCKS.toString(16)}`,
+      'latest',
+      [SHORT_DEADLINE_FEE_HISTORY_PERCENTILE]
+    ])
+    return shortDeadlineEvmPriorityFeeFromHistory(history)
+  } catch {
+    return SHORT_DEADLINE_PRIORITY_FEE_FLOOR_WEI
+  }
 }
 
 function decodeUint(data: string, label: string): bigint {
@@ -247,17 +310,31 @@ export function crossChainEvmMaximumRequiredGasLimit(
 
 function feeFields(
   runtime: DirectEvmSwapRuntime,
-  feeData: Awaited<ReturnType<JsonRpcProvider['getFeeData']>>
+  feeData: Awaited<ReturnType<JsonRpcProvider['getFeeData']>>,
+  minimumPriorityFeePerGas?: bigint
 ): TransactionRequest {
   if (
     runtime.transactionEnvelope !== 'legacy' &&
     feeData.maxFeePerGas !== null &&
     feeData.maxPriorityFeePerGas !== null
   ) {
+    if (
+      minimumPriorityFeePerGas !== undefined &&
+      minimumPriorityFeePerGas <= 0n
+    ) {
+      throw new Error('Cross-chain minimum priority fee must be positive')
+    }
+    const maxPriorityFeePerGas =
+      minimumPriorityFeePerGas !== undefined &&
+      minimumPriorityFeePerGas > feeData.maxPriorityFeePerGas
+        ? minimumPriorityFeePerGas > feeData.maxFeePerGas
+          ? feeData.maxFeePerGas
+          : minimumPriorityFeePerGas
+        : feeData.maxPriorityFeePerGas
     return {
       type: 2,
       maxFeePerGas: feeData.maxFeePerGas,
-      maxPriorityFeePerGas: feeData.maxPriorityFeePerGas
+      maxPriorityFeePerGas
     }
   }
   if (feeData.gasPrice !== null) {
@@ -318,6 +395,11 @@ export async function signEvmCrossChainBatch(input: {
   readonly sourceTransaction: TransactionRequest
   readonly sourceExpiresAt?: string
   /**
+   * Optional inclusion floor for a short-lived EIP-1559 source call. It is
+   * clamped to maxFeePerGas and ignored for legacy envelopes.
+   */
+  readonly minimumPriorityFeePerGas?: bigint
+  /**
    * A quote-time estimate validated by the protocol adapter. This is required
    * for ERC-20 routes whose source call cannot be estimated until the exact
    * approval transaction ahead of it has confirmed.
@@ -345,7 +427,11 @@ export async function signEvmCrossChainBatch(input: {
   if (estimatedSourceGas <= 0n) {
     throw new Error('Cross-chain source gas limit must be positive')
   }
-  const fees = feeFields(input.runtime, currentFeeData)
+  const fees = feeFields(
+    input.runtime,
+    currentFeeData,
+    input.minimumPriorityFeePerGas
+  )
   const authorizationTransactions: CrossChainAuthorizationTransaction[] = []
   for (const [index, authorization] of input.authorizations.entries()) {
     const nonce = baseNonce + index

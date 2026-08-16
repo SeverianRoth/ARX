@@ -105,7 +105,8 @@ function validatePreview(value: unknown): AnonymousPrivateOperationPreview {
       'private-usdt-transfer',
       'private-weth-transfer',
       'usdt',
-      'weth-to-native-eth'
+      'weth-to-native-eth',
+      'usdt-to-native-eth'
     ].includes(
       preview.kind
     ) ||
@@ -113,12 +114,20 @@ function validatePreview(value: unknown): AnonymousPrivateOperationPreview {
     preview.automaticFundingStage !== false ||
     !Array.isArray(preview.protocolFees) ||
     !Array.isArray(preview.routeHops) ||
+    (preview.broadcasterFeeAsset !== undefined &&
+      !['usdt', 'weth'].includes(preview.broadcasterFeeAsset)) ||
     Number.isNaN(Date.parse(preview.expiresAt)) ||
     (preview.privateRecipientAddress !== undefined) !==
       ['private-usdt-transfer', 'private-weth-transfer'].includes(preview.kind) ||
     (['private-usdt-transfer', 'private-weth-transfer'].includes(preview.kind) &&
       (preview.recipientAddress !== undefined ||
         !/^0zk[0-9a-z]+$/u.test(preview.privateRecipientAddress ?? ''))) ||
+    (preview.recipientAddress !== undefined) !==
+      ['usdt', 'weth-to-native-eth', 'usdt-to-native-eth'].includes(
+        preview.kind
+      ) ||
+    (preview.recipientAddress !== undefined &&
+      !/^0x[a-fA-F0-9]{40}$/u.test(preview.recipientAddress)) ||
     (preview.withdrawalActivity !== undefined &&
       (!['usdt', 'weth-to-native-eth'].includes(preview.kind) ||
         preview.withdrawalActivity.version !== 1 ||
@@ -264,7 +273,11 @@ function validateRecord(value: unknown): AnonymousPrivateOperationRecord {
     throw new Error('Encrypted private-operation review is ambiguous')
   }
   if (
-    ['private-usdt-to-weth', 'private-weth-to-usdt'].includes(operation.kind) &&
+    [
+      'private-usdt-to-weth',
+      'private-weth-to-usdt',
+      'usdt-to-native-eth'
+    ].includes(operation.kind) &&
     (!record.privateSwap || record.privateTransfer || record.unshield)
   ) {
     throw new Error('Encrypted private swap review is invalid')
@@ -279,6 +292,7 @@ function validateRecord(value: unknown): AnonymousPrivateOperationRecord {
     ![
       'private-usdt-to-weth',
       'private-weth-to-usdt',
+      'usdt-to-native-eth',
       'private-usdt-transfer',
       'private-weth-transfer'
     ].includes(
@@ -290,18 +304,40 @@ function validateRecord(value: unknown): AnonymousPrivateOperationRecord {
   }
   if (record.privateSwap) {
     const direction = record.privateSwap.plan.direction ?? 'usdt-to-weth'
-    const expectedKind = direction === 'weth-to-usdt'
-      ? 'private-weth-to-usdt'
-      : 'private-usdt-to-weth'
+    const outputMode = record.privateSwap.plan.outputMode ?? 'private'
+    const publicNative = outputMode === 'public-native'
+    const expectedKind = publicNative
+      ? 'usdt-to-native-eth'
+      : direction === 'weth-to-usdt'
+        ? 'private-weth-to-usdt'
+        : 'private-usdt-to-weth'
+    const planRecipient = record.privateSwap.plan.recipientAddress
+    const estimateRecipient = record.privateSwap.estimate.recipientAddress
     if (
       record.privateSwap.plan.operationId !== operation.id ||
       record.privateSwap.estimate.operationId !== operation.id ||
       (record.privateSwap.estimate.direction ?? 'usdt-to-weth') !== direction ||
+      (record.privateSwap.estimate.outputMode ?? 'private') !== outputMode ||
       operation.kind !== expectedKind ||
       operation.preview.inputAsset !==
         (direction === 'weth-to-usdt' ? '0zk-weth' : '0zk-usdt') ||
       operation.preview.outputAsset !==
-        (direction === 'weth-to-usdt' ? '0zk-usdt' : '0zk-weth')
+        (publicNative
+          ? 'eth'
+          : direction === 'weth-to-usdt'
+            ? '0zk-usdt'
+            : '0zk-weth') ||
+      (publicNative &&
+        (direction !== 'usdt-to-weth' ||
+          !planRecipient ||
+          !estimateRecipient ||
+          operation.preview.recipientAddress?.toLowerCase() !==
+            planRecipient.toLowerCase() ||
+          estimateRecipient.toLowerCase() !== planRecipient.toLowerCase())) ||
+      (!publicNative &&
+        (planRecipient !== undefined ||
+          estimateRecipient !== undefined ||
+          operation.preview.recipientAddress !== undefined))
     ) {
       throw new Error('Encrypted private swap identity is invalid')
     }

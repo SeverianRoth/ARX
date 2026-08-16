@@ -198,6 +198,12 @@ describe('Private Transfer IPC boundaries', () => {
       })
     ).resolves.toMatchObject({ id: 'unshield' })
     await expect(
+      handler(ARX_IPC.anonymousUnshieldPreview)(EVENT, {
+        kind: 'usdt-to-native-eth',
+        amount: '5'
+      })
+    ).resolves.toMatchObject({ id: 'unshield' })
+    await expect(
       handler(ARX_IPC.anonymousPrivateOperationAuthorize)(EVENT, PREVIEW_ID)
     ).resolves.toMatchObject({ id: 'authorized' })
     await expect(
@@ -222,6 +228,11 @@ describe('Private Transfer IPC boundaries', () => {
     expect(previewUnshield).toHaveBeenCalledWith({
       kind: 'weth-to-native-eth',
       netOutput: '0.0005',
+      destinationProfile: 'agent'
+    })
+    expect(previewUnshield).toHaveBeenCalledWith({
+      kind: 'usdt-to-native-eth',
+      amount: '5',
       destinationProfile: 'agent'
     })
     expect(authorize).toHaveBeenCalledWith(PREVIEW_ID, 'agent')
@@ -287,6 +298,19 @@ describe('Private Transfer IPC boundaries', () => {
     await expect(
       handler(ARX_IPC.anonymousUnshieldPreview)(EVENT, {
         kind: 'public-send',
+        netOutput: '1'
+      })
+    ).rejects.toThrow('Unshield preview request is invalid')
+    await expect(
+      handler(ARX_IPC.anonymousUnshieldPreview)(EVENT, {
+        kind: 'usdt-to-native-eth',
+        netOutput: '1'
+      })
+    ).rejects.toThrow('Unshield preview request is invalid')
+    await expect(
+      handler(ARX_IPC.anonymousUnshieldPreview)(EVENT, {
+        kind: 'usdt',
+        amount: '1',
         netOutput: '1'
       })
     ).rejects.toThrow('Unshield preview request is invalid')

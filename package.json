@@ -1,6 +1,6 @@
 {
   "name": "arx",
-  "version": "0.1.40",
+  "version": "0.1.61",
   "private": true,
   "description": "ARX Windows-first self-custody wallet",
   "main": "./out/main/index.js",

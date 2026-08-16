@@ -1,4 +1,4 @@
-import { getAddress, Interface } from 'ethers'
+import { getAddress, Interface, ZeroAddress } from 'ethers'
 
 import type { NetworkTransport } from '../network/transport'
 import { withEvmProvider } from '../wallet/evmRpc'
@@ -22,14 +22,43 @@ import {
   RAILGUN_ETHEREUM_USDT_ADDRESS,
   RAILGUN_ETHEREUM_WETH_ADDRESS,
   type RailgunCrossContractCall,
-  type RailgunPrivateSwapAmounts
+  type RailgunPrivateSwapAmounts,
+  type RailgunPrivateSwapOutputMode
 } from './railgunProtocol'
+
+/**
+ * UI-HIDDEN PRIVATE CONVERSION BACKEND -- RETAIN FOR RECOVERY AND RE-ENABLEMENT.
+ *
+ * This is the former Anonymous `Swap` action for 0zk USDT <-> 0zk ETH. It
+ * unshields the selected private ERC-20 into RAILGUN Relay Adapt, executes an
+ * independently reviewed direct Uniswap route, and reshields the output into
+ * the same permanent 0zk account. That means it crosses both RAILGUN
+ * boundaries, pays both protocol deductions, and may create a fresh
+ * POI-standby output even though the user experiences it as one conversion.
+ *
+ * The ordinary 0zk UI intentionally stopped exposing this action. Do not
+ * delete this planner, coordinator, journal, recovery, IPC, or test coverage:
+ * existing operations still need to recover safely. To restore it later as an
+ * advanced feature, add the `chooseAction('swap')` button back to
+ * PrivateTransferPage.tsx; the retained review/authorization branches already
+ * call this exact backend.
+ *
+ * The visible 0zk USDT Shield-out flow also reuses this reviewed conversion
+ * core in `public-native` mode. That mode does not reshield: after the direct
+ * Uniswap USDT -> WETH call it uses the exact zero-amount "all output" unwrap
+ * and base-token transfer calls from the pinned official RAILGUN Cookbook
+ * 2.12.4 RelayAdaptContract, fixed to the active profile's public address.
+ */
 
 const ERC20_APPROVE_INTERFACE = new Interface([
   'function approve(address spender,uint256 amount) returns (bool)'
 ])
 const PERMIT2_APPROVE_INTERFACE = new Interface([
   'function approve(address token,address spender,uint160 amount,uint48 expiration)'
+])
+const RELAY_ADAPT_OUTPUT_INTERFACE = new Interface([
+  'function unwrapBase(uint256 amount)',
+  'function transfer(((uint8 tokenType,address tokenAddress,uint256 tokenSubID) token,address to,uint256 value)[] transfers)'
 ])
 
 const PRIVATE_SWAP_SLIPPAGE_BASIS_POINTS = 100
@@ -39,6 +68,8 @@ export interface RailgunPrivateSwapRoutePlan {
   readonly operationId: string
   readonly provider: 'uniswap'
   readonly direction?: 'usdt-to-weth' | 'weth-to-usdt'
+  readonly outputMode?: RailgunPrivateSwapOutputMode
+  readonly recipientAddress?: string
   readonly grossInputAtomic?: string
   readonly dexInputAtomic?: string
   readonly unshieldFeeInputAtomic?: string
@@ -63,6 +94,12 @@ function planDirection(
   value: { readonly direction?: 'usdt-to-weth' | 'weth-to-usdt' }
 ): 'usdt-to-weth' | 'weth-to-usdt' {
   return value.direction ?? 'usdt-to-weth'
+}
+
+function planOutputMode(
+  value: { readonly outputMode?: RailgunPrivateSwapOutputMode }
+): RailgunPrivateSwapOutputMode {
+  return value.outputMode ?? 'private'
 }
 
 function inputTokenAddress(
@@ -100,12 +137,18 @@ export function assertRailgunPrivateSwapCalls(
     | 'route'
     | 'crossContractCalls'
     | 'direction'
+    | 'outputMode'
+    | 'recipientAddress'
     | 'dexInputAtomic'
     | 'minimumOutputBeforeShieldAtomic'
   >
 ): void {
-  if (plan.crossContractCalls.length !== 4) {
-    throw new Error('Private Uniswap route must contain four exact calls')
+  const outputMode = planOutputMode(plan)
+  const expectedCallCount = outputMode === 'public-native' ? 6 : 4
+  if (plan.crossContractCalls.length !== expectedCallCount) {
+    throw new Error(
+      `Private Uniswap route must contain ${expectedCallCount} exact calls`
+    )
   }
   const [reset, approve, permit2Approve, swap] = plan.crossContractCalls
   const direction = planDirection(plan)
@@ -181,6 +224,51 @@ export function assertRailgunPrivateSwapCalls(
   ) {
     throw new Error('Private Universal Router calldata differs from review')
   }
+
+  if (outputMode === 'private') {
+    if (plan.recipientAddress !== undefined) {
+      throw new Error('Private reshield route cannot contain a public recipient')
+    }
+    return
+  }
+  if (direction !== 'usdt-to-weth' || !plan.recipientAddress) {
+    throw new Error('Public native exit must convert 0zk USDT to ETH')
+  }
+  const recipientAddress = getAddress(plan.recipientAddress)
+  const unwrap = plan.crossContractCalls[4]
+  const transfer = plan.crossContractCalls[5]
+  if (
+    getAddress(unwrap.to) !== getAddress(RAILGUN_ETHEREUM_RELAY_ADAPT_ADDRESS) ||
+    getAddress(transfer.to) !== getAddress(RAILGUN_ETHEREUM_RELAY_ADAPT_ADDRESS) ||
+    BigInt(unwrap.value) !== 0n ||
+    BigInt(transfer.value) !== 0n
+  ) {
+    throw new Error('Public native exit calls do not target Relay Adapt')
+  }
+  const decodedUnwrap = RELAY_ADAPT_OUTPUT_INTERFACE.decodeFunctionData(
+    'unwrapBase',
+    unwrap.data
+  )
+  const decodedTransfer = RELAY_ADAPT_OUTPUT_INTERFACE.decodeFunctionData(
+    'transfer',
+    transfer.data
+  )
+  const transfers = decodedTransfer[0] as readonly (readonly unknown[])[]
+  const transferValue = transfers[0]
+  const token = transferValue?.[0] as readonly unknown[] | undefined
+  if (
+    (decodedUnwrap[0] as bigint) !== 0n ||
+    transfers.length !== 1 ||
+    !transferValue ||
+    !token ||
+    BigInt(token[0] as bigint) !== 0n ||
+    getAddress(String(token[1])) !== getAddress(ZeroAddress) ||
+    BigInt(token[2] as bigint) !== 0n ||
+    getAddress(String(transferValue[1])) !== recipientAddress ||
+    BigInt(transferValue[2] as bigint) !== 0n
+  ) {
+    throw new Error('Public native exit recipient or all-output calls changed')
+  }
 }
 
 export function buildRailgunPrivateSwapCalls(options: {
@@ -188,6 +276,7 @@ export function buildRailgunPrivateSwapCalls(options: {
   readonly dexInputUsdtAtomic: bigint
   readonly minimumWethBeforeShieldAtomic: bigint
   readonly direction?: 'usdt-to-weth' | 'weth-to-usdt'
+  readonly publicRecipientAddress?: string
   readonly deadline: number
 }): readonly RailgunCrossContractCall[] {
   if (
@@ -242,10 +331,35 @@ export function buildRailgunPrivateSwapCalls(options: {
       to: transaction.to,
       data: transaction.data,
       value: transaction.value.toString()
-    })
+    }),
+    ...(options.publicRecipientAddress
+      ? [
+          Object.freeze({
+            to: RAILGUN_ETHEREUM_RELAY_ADAPT_ADDRESS,
+            data: RELAY_ADAPT_OUTPUT_INTERFACE.encodeFunctionData(
+              'unwrapBase',
+              [0n]
+            ),
+            value: '0'
+          }),
+          Object.freeze({
+            to: RAILGUN_ETHEREUM_RELAY_ADAPT_ADDRESS,
+            data: RELAY_ADAPT_OUTPUT_INTERFACE.encodeFunctionData('transfer', [
+              [[
+                [0, ZeroAddress, 0n],
+                getAddress(options.publicRecipientAddress),
+                0n
+              ]]
+            ]),
+            value: '0'
+          })
+        ]
+      : [])
   ])
   assertRailgunPrivateSwapCalls({
     direction,
+    outputMode: options.publicRecipientAddress ? 'public-native' : 'private',
+    recipientAddress: options.publicRecipientAddress,
     dexInputUsdtAtomic: options.dexInputUsdtAtomic.toString(),
     minimumWethBeforeShieldAtomic:
       options.minimumWethBeforeShieldAtomic.toString(),
@@ -282,12 +396,25 @@ export class RailgunPrivateSwapRoutePlanner {
   async quote(options: {
     readonly operationId: string
     readonly amounts: RailgunPrivateSwapAmounts
+    readonly outputMode?: RailgunPrivateSwapOutputMode
+    readonly recipientAddress?: string
     readonly slippageBasisPoints?: number
   }): Promise<RailgunPrivateSwapRoutePlan> {
     if (!/^[a-zA-Z0-9:_-]{8,160}$/u.test(options.operationId)) {
       throw new Error('Private swap operation identity is invalid')
     }
     const direction = options.amounts.direction ?? 'usdt-to-weth'
+    const outputMode = options.outputMode ?? 'private'
+    if (
+      (outputMode === 'public-native' &&
+        (direction !== 'usdt-to-weth' || !options.recipientAddress)) ||
+      (outputMode === 'private' && options.recipientAddress !== undefined)
+    ) {
+      throw new Error('Private swap output mode or recipient is invalid')
+    }
+    const recipientAddress = options.recipientAddress
+      ? getAddress(options.recipientAddress)
+      : undefined
     const gross = BigInt(
       options.amounts.grossInputAmountAtomic ??
         options.amounts.grossUsdtAmountAtomic
@@ -347,6 +474,7 @@ export class RailgunPrivateSwapRoutePlanner {
           dexInputUsdtAtomic: dexInput,
           minimumWethBeforeShieldAtomic: minimumWeth,
           direction,
+          publicRecipientAddress: recipientAddress,
           deadline
         })
         const plan: RailgunPrivateSwapRoutePlan = {
@@ -354,6 +482,8 @@ export class RailgunPrivateSwapRoutePlanner {
           operationId: options.operationId,
           provider: 'uniswap',
           direction,
+          outputMode,
+          recipientAddress,
           grossInputAtomic: gross.toString(),
           dexInputAtomic: dexInput.toString(),
           unshieldFeeInputAtomic: unshieldFee.toString(),

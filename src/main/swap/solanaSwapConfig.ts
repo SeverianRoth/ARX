@@ -18,6 +18,7 @@ export interface SolanaSwapAsset {
   readonly mint: PublicKey
   readonly native: boolean
 }
+
 const WRAPPED_SOL_MINT = new PublicKey(
   'So11111111111111111111111111111111111111112'
 )

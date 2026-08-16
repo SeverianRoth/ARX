@@ -190,6 +190,8 @@ function privateOperationLabel(kind: AnonymousPrivateOperation['kind']): string 
       return 'Private WETH transfer'
     case 'weth-to-native-eth':
       return 'Private WETH → ETH withdrawal'
+    case 'usdt-to-native-eth':
+      return 'Private USDT → ETH withdrawal'
     case 'usdt':
       return 'Private USDT withdrawal'
   }

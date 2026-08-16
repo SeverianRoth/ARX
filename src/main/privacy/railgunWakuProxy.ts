@@ -10,11 +10,77 @@ import {
 import { pathToFileURL } from 'node:url'
 
 import type { ARXProxyEndpoint } from '../../shared/proxy'
-import { RAILGUN_WAKU_DIRECT_PEERS } from './railgunProtocol'
+import {
+  RAILGUN_ETHEREUM_WETH_ADDRESS,
+  RAILGUN_WAKU_DIRECT_PEERS
+} from './railgunProtocol'
 
 const WAKU_TLS_TIMEOUT_MS = 30_000
 export const RAILGUN_BROADCASTER_READY_TIMEOUT_MS = 60_000
+export const RAILGUN_BROADCASTER_TOKEN_READY_TIMEOUT_MS = 15_000
 const RAILGUN_BROADCASTER_READY_POLL_MS = 250
+
+/**
+ * WETH and Ethereum use the same 18-decimal unit. A nominal 1:1 quote covers
+ * the reviewed buffered gas exactly, but a live broadcaster can refresh its
+ * gas price during proof generation and reject that now-underfunded payload.
+ * Require ten percent economic headroom before review while retaining the
+ * official client's candidate discovery and fee calculation. Raising this
+ * admission floor further can exclude every live WETH broadcaster and force a
+ * USDT-fee fallback even when the private WETH balance is sufficient.
+ */
+export const RAILGUN_WETH_MINIMUM_BROADCASTER_FEE_PER_UNIT_GAS =
+  1_100_000_000_000_000_000n
+
+export interface RailgunWakuBroadcasterCandidate {
+  readonly railgunAddress: string
+  readonly tokenAddress: string
+  readonly tokenFee: {
+    readonly feePerUnitGas: string
+    readonly expiration: number
+    readonly feesID: string
+    readonly availableWallets: number
+    readonly relayAdapt: string
+    readonly reliability: number
+  }
+}
+
+export function selectRailgunBroadcasterForFeeToken(
+  candidates: readonly RailgunWakuBroadcasterCandidate[] | undefined,
+  feeTokenAddress: string
+): RailgunWakuBroadcasterCandidate | undefined {
+  const expectedToken = feeTokenAddress.toLowerCase()
+  const minimumFeePerUnitGas =
+    expectedToken === RAILGUN_ETHEREUM_WETH_ADDRESS.toLowerCase()
+      ? RAILGUN_WETH_MINIMUM_BROADCASTER_FEE_PER_UNIT_GAS
+      : 1n
+  const viable = (candidates ?? []).flatMap((candidate) => {
+    let feePerUnitGas: bigint
+    try {
+      feePerUnitGas = BigInt(candidate.tokenFee.feePerUnitGas)
+    } catch {
+      return []
+    }
+    if (
+      candidate.tokenAddress.toLowerCase() !== expectedToken ||
+      feePerUnitGas < minimumFeePerUnitGas ||
+      !Number.isFinite(candidate.tokenFee.reliability) ||
+      candidate.tokenFee.reliability < 0 ||
+      !Number.isFinite(candidate.tokenFee.availableWallets) ||
+      candidate.tokenFee.availableWallets <= 0
+    ) {
+      return []
+    }
+    return [{ candidate, feePerUnitGas }]
+  })
+  viable.sort((left, right) => {
+    if (left.feePerUnitGas < right.feePerUnitGas) return -1
+    if (left.feePerUnitGas > right.feePerUnitGas) return 1
+    return right.candidate.tokenFee.reliability -
+      left.candidate.tokenFee.reliability
+  })
+  return viable[0]?.candidate
+}
 
 export function safeRailgunWakuDiagnostic(error: unknown): string {
   const value = error instanceof Error ? error.message : String(error)
@@ -37,6 +103,7 @@ export async function waitForRailgunBroadcasterStatus(
     readonly pollIntervalMs?: number
     readonly now?: () => number
     readonly sleep?: (milliseconds: number) => Promise<void>
+    readonly continueWhile?: (status: string | undefined) => boolean
   } = {}
 ): Promise<string | undefined> {
   const timeoutMs =
@@ -48,11 +115,54 @@ export async function waitForRailgunBroadcasterStatus(
     options.sleep ??
     ((milliseconds: number) =>
       new Promise<void>((resolve) => setTimeout(resolve, milliseconds)))
+  const continueWhile = options.continueWhile ?? (() => true)
   const startedAt = now()
   let current = readStatus()
-  while (current !== connectedStatus && now() - startedAt < timeoutMs) {
+  while (
+    current !== connectedStatus &&
+    continueWhile(current) &&
+    now() - startedAt < timeoutMs
+  ) {
     await sleep(pollIntervalMs)
     current = readStatus()
+  }
+  return current
+}
+
+/**
+ * Global Waku `Connected` means at least one fee announcement is usable; it
+ * does not guarantee that the requested fee token has arrived. Poll the
+ * official client's token-specific cache for one short bounded window.
+ */
+export async function waitForRailgunBroadcasterSelection<T>(
+  readSelection: () => T | undefined,
+  options: {
+    readonly timeoutMs?: number
+    readonly pollIntervalMs?: number
+    readonly now?: () => number
+    readonly sleep?: (milliseconds: number) => Promise<void>
+    readonly continueWhile?: () => boolean
+  } = {}
+): Promise<T | undefined> {
+  const timeoutMs =
+    options.timeoutMs ?? RAILGUN_BROADCASTER_TOKEN_READY_TIMEOUT_MS
+  const pollIntervalMs =
+    options.pollIntervalMs ?? RAILGUN_BROADCASTER_READY_POLL_MS
+  const now = options.now ?? Date.now
+  const sleep =
+    options.sleep ??
+    ((milliseconds: number) =>
+      new Promise<void>((resolve) => setTimeout(resolve, milliseconds)))
+  const continueWhile = options.continueWhile ?? (() => true)
+  const startedAt = now()
+  let current = readSelection()
+  while (
+    current === undefined &&
+    continueWhile() &&
+    now() - startedAt < timeoutMs
+  ) {
+    await sleep(pollIntervalMs)
+    current = readSelection()
   }
   return current
 }

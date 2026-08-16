@@ -6,6 +6,11 @@ import type {
 
 export type AnonymousPrivateAsset = '0zk-usdt' | '0zk-weth'
 
+export type AnonymousShieldOutKind =
+  | 'usdt'
+  | 'weth-to-native-eth'
+  | 'usdt-to-native-eth'
+
 export type AnonymousRailgunPhase =
   | 'stopped'
   | 'starting'
@@ -82,8 +87,11 @@ export interface ARXAnonymousPrivacyApi {
     readonly amountUsdt?: string
   }): Promise<AnonymousPrivateOperationPreview>
   previewUnshield(request: {
-    readonly kind: 'usdt' | 'weth-to-native-eth'
-    readonly netOutput: string
+    readonly kind: AnonymousShieldOutKind
+    /** Exact public output for direct unshields. */
+    readonly netOutput?: string
+    /** Total private USDT spend, including broadcaster fee, for USDT -> ETH. */
+    readonly amount?: string
   }): Promise<AnonymousPrivateOperationPreview>
   authorizePrivateOperation(
     operationId: string
@@ -127,6 +135,7 @@ export type AnonymousPrivateOperationKind =
   | 'private-weth-transfer'
   | 'usdt'
   | 'weth-to-native-eth'
+  | 'usdt-to-native-eth'
 
 export type AnonymousPrivateOperationStage =
   | 'reviewed'
@@ -153,6 +162,12 @@ export interface AnonymousPrivateOperationPreview {
     readonly amountAtomic: string
     readonly label: 'RAILGUN unshield deduction' | 'RAILGUN reshield deduction'
   }[]
+  /** Defaults to USDT for encrypted records written before 0.1.46. */
+  readonly broadcasterFeeAsset?: 'usdt' | 'weth'
+  /**
+   * Atomic broadcaster fee in `broadcasterFeeAsset`. The legacy property name
+   * is retained for backward-compatible encrypted operation recovery.
+   */
   readonly broadcasterFeeUsdtAtomic: string
   readonly gasEstimate: string
   readonly gasPrice: string

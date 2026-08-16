@@ -302,9 +302,12 @@ export class RailgunPrivateTransactionValidator {
     plan: RailgunPrivateSwapRoutePlan
   ): void {
     const direction = plan.direction ?? 'usdt-to-weth'
-    const expectedKind = direction === 'weth-to-usdt'
-      ? 'private-weth-to-usdt'
-      : 'private-usdt-to-weth'
+    const publicNative = (plan.outputMode ?? 'private') === 'public-native'
+    const expectedKind = publicNative
+      ? 'usdt-to-native-eth'
+      : direction === 'weth-to-usdt'
+        ? 'private-weth-to-usdt'
+        : 'private-usdt-to-weth'
     const inputToken = direction === 'weth-to-usdt'
       ? RAILGUN_ETHEREUM_WETH_ADDRESS
       : RAILGUN_ETHEREUM_USDT_ADDRESS
@@ -331,45 +334,56 @@ export class RailgunPrivateTransactionValidator {
       throw new Error('Private swap Relay Adapt execution policy is invalid')
     }
     const calls = decodedRelayCalls(parsed)
-    if (calls.length !== plan.crossContractCalls.length + 1) {
+    const generatedShieldCallCount = publicNative ? 0 : 1
+    if (calls.length !== plan.crossContractCalls.length + generatedShieldCallCount) {
       throw new Error('Relay Adapt private swap call count changed')
     }
     plan.crossContractCalls.forEach((call, index) => {
       assertCallEquals(calls[index], call)
     })
-    const shieldCall = calls.at(-1)!
-    if (
-      address(field(shieldCall, 'to', 0), 'Relay Adapt shield target') !==
-        getAddress(RAILGUN_ETHEREUM_RELAY_ADAPT_ADDRESS) ||
-      bigint(field(shieldCall, 'value', 2), 'Relay Adapt shield value') !== 0n
-    ) {
-      throw new Error('Relay Adapt private swap has an invalid shield call')
-    }
-    const shield = parse(
-      this.#relayAdapt,
-      String(field(shieldCall, 'data', 1)),
-      'shield'
-    )
-    const requests = array(shield.args[0], 'Relay Adapt shield requests')
-    if (requests.length !== 1) {
-      throw new Error('Private swap must shield exactly one output asset')
-    }
-    const preimage = tuple(
-      field(tuple(requests[0], 'Relay Adapt shield request'), 'preimage', 0),
-      'Relay Adapt shield preimage'
-    )
-    const token = tuple(field(preimage, 'token', 1), 'Relay Adapt shield token')
-    if (
-      address(field(token, 'tokenAddress', 1), 'Relay Adapt shield token address') !==
-        getAddress(outputToken) ||
-      bigint(field(preimage, 'value', 2), 'Relay Adapt shield amount') !== 0n ||
-      typeof prepared.expectedShieldNpk !== 'string' ||
-      String(field(preimage, 'npk', 0)).toLowerCase() !==
-        prepared.expectedShieldNpk.toLowerCase()
-    ) {
-      throw new Error(
-        'Private swap does not reshield its complete output to the recovered Anonymous note key'
+    if (publicNative) {
+      if (
+        direction !== 'usdt-to-weth' ||
+        !plan.recipientAddress ||
+        prepared.expectedShieldNpk !== undefined
+      ) {
+        throw new Error('Public native exit identity or recipient is invalid')
+      }
+    } else {
+      const shieldCall = calls.at(-1)!
+      if (
+        address(field(shieldCall, 'to', 0), 'Relay Adapt shield target') !==
+          getAddress(RAILGUN_ETHEREUM_RELAY_ADAPT_ADDRESS) ||
+        bigint(field(shieldCall, 'value', 2), 'Relay Adapt shield value') !== 0n
+      ) {
+        throw new Error('Relay Adapt private swap has an invalid shield call')
+      }
+      const shield = parse(
+        this.#relayAdapt,
+        String(field(shieldCall, 'data', 1)),
+        'shield'
       )
+      const requests = array(shield.args[0], 'Relay Adapt shield requests')
+      if (requests.length !== 1) {
+        throw new Error('Private swap must shield exactly one output asset')
+      }
+      const preimage = tuple(
+        field(tuple(requests[0], 'Relay Adapt shield request'), 'preimage', 0),
+        'Relay Adapt shield preimage'
+      )
+      const token = tuple(field(preimage, 'token', 1), 'Relay Adapt shield token')
+      if (
+        address(field(token, 'tokenAddress', 1), 'Relay Adapt shield token address') !==
+          getAddress(outputToken) ||
+        bigint(field(preimage, 'value', 2), 'Relay Adapt shield amount') !== 0n ||
+        typeof prepared.expectedShieldNpk !== 'string' ||
+        String(field(preimage, 'npk', 0)).toLowerCase() !==
+          prepared.expectedShieldNpk.toLowerCase()
+      ) {
+        throw new Error(
+          'Private swap does not reshield its complete output to the recovered Anonymous note key'
+        )
+      }
     }
     transactionUnshield(transactions, {
       tokenAddress: inputToken,
