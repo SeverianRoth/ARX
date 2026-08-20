@@ -387,7 +387,10 @@ export class ThorchainEvmRouteAdapter implements CrossChainRouteAdapter {
           provider.getFeeData(),
           provider.getBlockNumber()
         ])
-        const expectedGasPrice = expectedEvmGasPrice(feeData)
+        const expectedGasPrice = expectedEvmGasPrice(
+          feeData,
+          runtime.transactionEnvelope
+        )
         const gasPrice = maximumEvmGasPrice(feeData)
         const totalGas = gas.gas + authorization.totalGasLimit
         const adjusted = this.#configuration.adjustDestinationQuote?.({

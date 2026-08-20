@@ -6,9 +6,11 @@ import { describe, expect, it, vi } from 'vitest'
 import {
   configureRailgunWakuProxy,
   RAILGUN_WAKU_ALLOWED_DESTINATIONS,
+  RAILGUN_BROADCASTER_SEND_MINIMUM_TTL_MS,
   RAILGUN_WETH_MINIMUM_BROADCASTER_FEE_PER_UNIT_GAS,
   RailgunSocksHttpsAgent,
   safeRailgunWakuDiagnostic,
+  selectCompatibleRailgunBroadcasterRefresh,
   selectRailgunBroadcasterForFeeToken,
   waitForRailgunBroadcasterSelection,
   waitForRailgunBroadcasterStatus
@@ -124,6 +126,97 @@ describe('RAILGUN Waku SOCKS-only transport', () => {
         RAILGUN_ETHEREUM_USDT_ADDRESS
       )
     ).toBe(reliable)
+  })
+
+  it('rejects sub-1:1 USDT announcements against the official trusted fee reference', () => {
+    const authorizedFee = 100_000_000n
+    const belowOneToOne = broadcasterCandidate(
+      RAILGUN_ETHEREUM_USDT_ADDRESS,
+      90_000_000n,
+      1
+    )
+    const oneToOne = broadcasterCandidate(
+      RAILGUN_ETHEREUM_USDT_ADDRESS,
+      authorizedFee,
+      0.9
+    )
+    const aboveOneToOne = broadcasterCandidate(
+      RAILGUN_ETHEREUM_USDT_ADDRESS,
+      110_000_000n,
+      1
+    )
+
+    expect(
+      selectRailgunBroadcasterForFeeToken(
+        [belowOneToOne, aboveOneToOne, oneToOne],
+        RAILGUN_ETHEREUM_USDT_ADDRESS,
+        authorizedFee
+      )
+    ).toBe(oneToOne)
+    expect(
+      selectRailgunBroadcasterForFeeToken(
+        [belowOneToOne],
+        RAILGUN_ETHEREUM_USDT_ADDRESS,
+        authorizedFee
+      )
+    ).toBeUndefined()
+  })
+
+  it('refreshes only the same broadcaster at no higher proved fee after a slow proof', () => {
+    const now = Date.now()
+    const reviewedCandidate = broadcasterCandidate(
+      RAILGUN_ETHEREUM_USDT_ADDRESS,
+      100_000_000n,
+      0.9
+    )
+    const reviewed = {
+      railgunAddress: reviewedCandidate.railgunAddress,
+      tokenAddress: RAILGUN_ETHEREUM_USDT_ADDRESS,
+      feePerUnitGas: reviewedCandidate.tokenFee.feePerUnitGas,
+      expiration: now - 1,
+      feesId: 'reviewed-fees',
+      relayAdapt: reviewedCandidate.tokenFee.relayAdapt,
+      reliability: reviewedCandidate.tokenFee.reliability,
+      availableWallets: reviewedCandidate.tokenFee.availableWallets,
+      useRelayAdapt: false
+    }
+    const compatible = {
+      ...reviewedCandidate,
+      tokenFee: {
+        ...reviewedCandidate.tokenFee,
+        feePerUnitGas: '95000000',
+        feesID: 'fresh-compatible',
+        expiration: now + RAILGUN_BROADCASTER_SEND_MINIMUM_TTL_MS + 10_000
+      }
+    }
+    const higherFee = {
+      ...compatible,
+      tokenFee: {
+        ...compatible.tokenFee,
+        feePerUnitGas: '100000001',
+        feesID: 'fresh-higher'
+      }
+    }
+    const otherBroadcaster = {
+      ...compatible,
+      railgunAddress: `0zk${'b'.repeat(150)}`,
+      tokenFee: { ...compatible.tokenFee, feesID: 'other-broadcaster' }
+    }
+
+    expect(
+      selectCompatibleRailgunBroadcasterRefresh(
+        [higherFee, otherBroadcaster, compatible],
+        reviewed,
+        now
+      )
+    ).toBe(compatible)
+    expect(
+      selectCompatibleRailgunBroadcasterRefresh(
+        [higherFee, otherBroadcaster],
+        reviewed,
+        now
+      )
+    ).toBeUndefined()
   })
 
   it('redacts endpoints and paths from retained official-client diagnostics', () => {

@@ -13,7 +13,8 @@ export const POST_SWAP_BALANCE_REFRESH_DELAYS_MS = [
   0,
   2_500,
   8_000,
-  30_000
+  30_000,
+  120_000
 ] as const
 export const SWAP_SETTLEMENT_POLL_INTERVAL_MS = 5_000
 
@@ -58,4 +59,21 @@ export function findSwapHistoryTransaction(
 ): SwapHistoryItem | undefined {
   const normalized = txHash.toLowerCase()
   return history.find((item) => item.txHash.toLowerCase() === normalized)
+}
+
+export function snapshotSwapHistoryStatuses(
+  history: readonly SwapHistoryItem[]
+): ReadonlyMap<string, SwapHistoryItem['status']> {
+  return new Map(history.map((item) => [item.id, item.status]))
+}
+
+export function newlyTerminalSwapHistory(
+  history: readonly SwapHistoryItem[],
+  previous: ReadonlyMap<string, SwapHistoryItem['status']> | null
+): SwapHistoryItem[] {
+  if (!previous) return []
+  return history.filter(
+    (item) =>
+      item.status !== 'pending' && previous.get(item.id) !== item.status
+  )
 }

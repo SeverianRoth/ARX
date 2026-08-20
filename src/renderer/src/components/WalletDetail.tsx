@@ -22,7 +22,10 @@ import {
   formatTokenAmount,
   formatTransactionDate
 } from '../features/wallet/format'
-import type { NetworkId } from '../features/wallet/types'
+import type { NetworkId, WalletAsset } from '../features/wallet/types'
+import {
+  selectedCustomAsset as resolveSelectedCustomAsset
+} from '../features/wallet/assets'
 import { resolvePreferredNetwork } from '../features/wallet/walletMath'
 import { shouldShowImmediatePending } from '../features/wallet/transactionPolicy'
 import {
@@ -53,7 +56,10 @@ import {
   type WalletReceiveAddress,
   type WalletTransactionPreview
 } from '../../../shared/wallet'
-import type { CustomAssetDefinition } from '../../../shared/assets'
+import type {
+  CustomAssetDefinition,
+  CustomEvmNetworkId
+} from '../../../shared/assets'
 
 const Detail = styled.main`
   position: relative;
@@ -1303,6 +1309,8 @@ function HighlightedAddress({
 
 function receiveAssetForCustom(custom: CustomAssetDefinition): WalletAssetId {
   switch (custom.protocol) {
+    case 'evm-native':
+      return 'eth'
     case 'evm-erc20':
       return isEvmWalletNetworkId(custom.networkId)
         ? EVM_NATIVE_ASSET_BY_NETWORK[custom.networkId]
@@ -1323,6 +1331,36 @@ function receiveAssetForCustom(custom: CustomAssetDefinition): WalletAssetId {
     case 'xrp-issued':
       return 'xrp'
   }
+}
+
+function findCustomAssetDefinition(
+  assets: readonly WalletAsset[],
+  assetId: string
+): CustomAssetDefinition | undefined {
+  for (const asset of assets) {
+    if (asset.custom?.id === assetId) return asset.custom
+    for (const network of asset.networks) {
+      if (network.customAsset?.id === assetId) return network.customAsset
+    }
+  }
+  return undefined
+}
+
+function findCustomNativeAssetForNetwork(
+  assets: readonly WalletAsset[],
+  networkId: NetworkId
+): CustomAssetDefinition | undefined {
+  for (const asset of assets) {
+    for (const network of asset.networks) {
+      if (
+        network.id === networkId &&
+        network.customAsset?.protocol === 'evm-native'
+      ) {
+        return network.customAsset
+      }
+    }
+  }
+  return undefined
 }
 
 export function WalletDetail({
@@ -1355,6 +1393,7 @@ export function WalletDetail({
     asset.networks[0]
   const apiAssetId = asset.id as WalletAssetId
   const apiNetworkId = network.id as WalletNetworkId
+  const customAsset = resolveSelectedCustomAsset(asset, network.id)
   const [networkMenuOpen, setNetworkMenuOpen] = useState(false)
   const [overflowOpen, setOverflowOpen] = useState(false)
   const [refreshing, setRefreshing] = useState(false)
@@ -1403,14 +1442,20 @@ export function WalletDetail({
     isEvmWalletNetworkId(apiNetworkId) &&
     EVM_NATIVE_ASSET_BY_NETWORK[apiNetworkId] === apiAssetId
   const sendMaxAvailable =
-    asset.custom?.protocol === 'evm-erc20' ||
+    customAsset?.protocol === 'evm-native' ||
+    customAsset?.protocol === 'evm-erc20' ||
     (isEvmWalletNetworkId(apiNetworkId) &&
       (!isNativeEvmAsset ||
         (apiNetworkId !== 'base' && apiNetworkId !== 'optimism')))
 
   const menuItems = useMemo(() => {
     const items = ['Export transactions']
-    if (asset.custom) return [...items, 'Delete coin']
+    if (customAsset) {
+      return [
+        ...items,
+        customAsset.protocol === 'evm-native' ? 'Delete chain' : 'Delete coin'
+      ]
+    }
     const privateKeyExportUnavailable =
       isTronWalletNetworkId(apiNetworkId) ||
       isWalletCoreProductNetworkId(apiNetworkId) ||
@@ -1422,7 +1467,7 @@ export function WalletDetail({
     if (asset.id === 'btc') items.push('Export xPub')
     if (!importedSweepUnavailable) items.push('Move funds')
     return items
-  }, [apiNetworkId, asset.custom, asset.id])
+  }, [apiNetworkId, asset.id, customAsset])
 
   const triggerToast = (message: string): void => {
     if (toastTimer.current !== null) {
@@ -1534,12 +1579,13 @@ export function WalletDetail({
       })
       return
     }
-    const previewAsset = assets.find(
-      (candidate) => candidate.id === current.assetId
+    const previewCustomAsset = findCustomAssetDefinition(
+      assets,
+      current.assetId
     )
     queueDeferredRefresh(
-      previewAsset?.custom
-        ? { kind: 'custom', assetId: previewAsset.custom.id }
+      previewCustomAsset
+        ? { kind: 'custom', assetId: previewCustomAsset.id }
         : {
             kind: 'built-in',
             assetId: current.assetId as WalletAssetId,
@@ -1552,6 +1598,20 @@ export function WalletDetail({
         assetId: EVM_NATIVE_ASSET_BY_NETWORK[current.networkId],
         networkId: current.networkId
       })
+    } else if (current.networkId.startsWith('custom-evm-')) {
+      const nativeCustomAsset = findCustomNativeAssetForNetwork(
+        assets,
+        current.networkId
+      )
+      if (
+        nativeCustomAsset &&
+        nativeCustomAsset.id !== previewCustomAsset?.id
+      ) {
+        queueDeferredRefresh({
+          kind: 'custom',
+          assetId: nativeCustomAsset.id
+        })
+      }
     }
   }
 
@@ -1598,23 +1658,23 @@ export function WalletDetail({
     setActionError(null)
     try {
       const nativeResult =
-        asset.custom?.networkId.startsWith('custom-evm-')
+        customAsset?.networkId.startsWith('custom-evm-')
           ? {
-              assetId: asset.custom.id,
-              networkId: asset.custom.networkId,
+              assetId: customAsset.id,
+              networkId: customAsset.networkId,
               address: runtimeStatus?.profile?.evmAddress ?? ''
             }
           : await window.arxWallet.getReceiveAddress({
-              assetId: asset.custom
-                ? receiveAssetForCustom(asset.custom)
+              assetId: customAsset
+                ? receiveAssetForCustom(customAsset)
                 : apiAssetId,
               networkId: apiNetworkId
             })
-      const result: WalletReceiveAddress = asset.custom
+      const result: WalletReceiveAddress = customAsset
         ? {
             ...nativeResult,
-            assetId: asset.custom.id,
-            networkId: asset.custom.networkId
+            assetId: customAsset.id,
+            networkId: customAsset.networkId
           }
         : nativeResult
       if (!result.address) throw new Error('Wallet receive address is unavailable')
@@ -1651,10 +1711,10 @@ export function WalletDetail({
     try {
       const linked = await window.arxWallet.getLinkedProfileReceiveAddress({
         profile,
-        assetId: asset.custom
-          ? receiveAssetForCustom(asset.custom)
+        assetId: customAsset
+          ? receiveAssetForCustom(customAsset)
           : apiAssetId,
-        networkId: asset.custom?.networkId ?? apiNetworkId
+        networkId: customAsset?.networkId ?? apiNetworkId
       })
       setRecipient(linked.address)
       setAddressBookOpen(false)
@@ -1880,9 +1940,9 @@ export function WalletDetail({
     setRefreshing(true)
     dispatch(setPortfolioRefreshing(true))
     try {
-      if (asset.custom) {
+      if (customAsset) {
         const networkSnapshot = await window.arxWallet.refreshCustomAsset({
-          assetId: asset.custom.id
+          assetId: customAsset.id
         })
         if (networkSnapshot.error) throw new Error(networkSnapshot.error)
         dispatch(
@@ -1929,9 +1989,19 @@ export function WalletDetail({
     } else if (label === 'Move funds') {
       setWalletAction('sweep')
       setActionError(null)
-    } else if (label === 'Delete coin' && asset.custom) {
+    } else if (label === 'Delete chain' && customAsset?.protocol === 'evm-native') {
       void window.arxWallet
-        .removeCustomAsset({ assetId: asset.custom.id })
+        .removeCustomEvmNetwork({
+          networkId: customAsset.networkId as CustomEvmNetworkId
+        })
+        .then((catalog) => {
+          dispatch(applyAssetCatalog(catalog))
+          triggerToast(`${network.name} removed`)
+        })
+        .catch((error: unknown) => triggerToast(getErrorMessage(error)))
+    } else if (label === 'Delete coin' && customAsset) {
+      void window.arxWallet
+        .removeCustomAsset({ assetId: customAsset.id })
         .then((catalog) => {
           dispatch(applyAssetCatalog(catalog))
           triggerToast(`${asset.symbol} removed`)
@@ -1946,7 +2016,7 @@ export function WalletDetail({
     setActionError(null)
     try {
       const validation = await window.arxWallet.validateRecipient({
-        assetId: asset.id,
+        assetId: customAsset?.id ?? asset.id,
         networkId: network.id,
         address: recipient
       })
@@ -1955,9 +2025,9 @@ export function WalletDetail({
       }
       const validatedRecipient =
         validation.normalizedAddress ?? recipient.trim()
-      const result = asset.custom
+      const result = customAsset
         ? await window.arxWallet.previewCustomAssetSend({
-            assetId: asset.custom.id,
+            assetId: customAsset.id,
             to: validatedRecipient,
             amount,
             ...(sendMax ? { sendMax: true } : {})
@@ -2018,14 +2088,19 @@ export function WalletDetail({
           })
         )
       }
-      const previewAsset = assets.find(
-        (candidate) => candidate.id === current.assetId
+      const previewCustomAsset = findCustomAssetDefinition(
+        assets,
+        current.assetId
       )
       if (
         walletActionRef.current === 'send' &&
         (isEvmWalletNetworkId(current.networkId) ||
-          previewAsset?.custom?.protocol === 'evm-erc20')
+          previewCustomAsset?.protocol === 'evm-native' ||
+          previewCustomAsset?.protocol === 'evm-erc20')
       ) {
+        const customNativeAsset = current.networkId.startsWith('custom-evm-')
+          ? findCustomNativeAssetForNetwork(assets, current.networkId)
+          : undefined
         dispatch(
           applyLocalEvmBroadcastSpend({
             assetId: current.assetId,
@@ -2040,7 +2115,9 @@ export function WalletDetail({
                   nativeAssetId:
                     EVM_NATIVE_ASSET_BY_NETWORK[current.networkId]
                 }
-              : {})
+              : customNativeAsset
+                ? { nativeAssetId: customNativeAsset.id }
+                : {})
           })
         )
       }
@@ -2227,7 +2304,7 @@ export function WalletDetail({
             <OverflowMenu role="menu">
               {menuItems.map((item, index) => (
                 <div key={item}>
-                  {(item === 'Move funds' || item === 'Delete coin') && index > 0 && <MenuDivider />}
+                  {(item === 'Move funds' || item === 'Delete coin' || item === 'Delete chain') && index > 0 && <MenuDivider />}
                   <OverflowOption
                     type="button"
                     role="menuitem"
@@ -2350,17 +2427,17 @@ export function WalletDetail({
                 type="button"
                 data-wallet-action="swap"
                 aria-disabled={
-                  Boolean(asset.custom) || asset.id === 'zec-unshielded'
+                  Boolean(customAsset) || asset.id === 'zec-unshielded'
                 }
                 title={
-                  asset.custom
+                  customAsset
                     ? 'Custom asset swaps are not connected yet'
                     : asset.id === 'zec-unshielded'
                       ? 'Shield this ZEC before swapping it through MayaChain'
                       : undefined
                 }
                 onClick={() => {
-                  if (asset.custom) {
+                  if (customAsset) {
                     triggerToast('Custom asset swaps are not connected yet')
                     return
                   }
@@ -2413,7 +2490,7 @@ export function WalletDetail({
           <TransactionList key={detailKey}>
             {network.transactions.length === 0 && (
               <EmptyActivity>
-                {asset.custom
+                {customAsset
                   ? 'Custom-token history is not indexed.'
                   : 'No on-chain activity returned for this account.'}
               </EmptyActivity>

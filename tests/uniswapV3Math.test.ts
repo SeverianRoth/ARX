@@ -36,7 +36,7 @@ describe('Uniswap V3 exact-input math', () => {
     ).toBe('2000.0')
   })
 
-  it('lets the selected route provide automatic slippage', () => {
+  it('lets the selected route provide OneKey-style automatic slippage', () => {
     expect(
       suggestAutoSlippageBasisPoints({
         fromSymbol: 'USDT',

@@ -10,12 +10,14 @@ import {
 import { PublicKey } from '@solana/web3.js'
 
 import type {
+  AddCustomEvmNetworkRequest,
   AddCustomAssetRequest,
   CustomAssetBuiltinNetworkId,
   CustomAssetDefinition,
   CustomAssetId,
   CustomEvmNetworkDefinition,
-  CustomEvmNetworkId
+  CustomEvmNetworkId,
+  WalletAssetCatalog
 } from '../../shared/assets'
 import type { EvmWalletNetworkId } from '../../shared/wallet'
 import { createChainTransport } from '../chains/foundation/transport'
@@ -57,6 +59,11 @@ export const GRAM_ETHEREUM_WRAPPED_CONTRACT =
   '0x582d872A1B094FC48F5DE31D3B73F2D9bE47def1'
 const TRUST_WALLET_ASSET_BASE_URL =
   `https://raw.githubusercontent.com/trustwallet/assets/${TRUST_WALLET_ASSETS_REVISION}/blockchains`
+const TRUST_WALLET_CUSTOM_EVM_NATIVE_NAMESPACES: Readonly<
+  Record<string, string>
+> = Object.freeze({
+  '100': 'xdai'
+})
 const TRUST_WALLET_LOGO_TIMEOUT_MS = 4_500
 const TRUST_WALLET_LOGO_MAX_BYTES = 256 * 1024
 const PNG_SIGNATURE = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])
@@ -176,6 +183,14 @@ function safeSymbol(value: string): string {
   return safeDisplayText(value, 'Token symbol', 24)
 }
 
+function safeNativeSymbol(value: string): string {
+  const symbol = safeDisplayText(value, 'Native symbol', 12)
+  if (!/^[A-Za-z0-9]{1,12}$/u.test(symbol)) {
+    throw new Error('Native symbol must contain only letters and numbers')
+  }
+  return symbol
+}
+
 function publicHttpsUrl(value: string, label: string): string {
   let url: URL
   try {
@@ -196,14 +211,51 @@ function publicHttpsUrl(value: string, label: string): string {
   return url.origin
 }
 
-function definition(options: Omit<CustomAssetDefinition, 'id' | 'accent' | 'createdAt'>): CustomAssetDefinition {
+function definition(
+  options: Omit<CustomAssetDefinition, 'id' | 'accent' | 'createdAt'> & {
+    createdAt?: string
+  }
+): CustomAssetDefinition {
   const id = assetId(options.protocol, options.networkId, options.adapterAssetId)
   return Object.freeze({
     ...options,
     id,
     accent: accentFor(id),
-    createdAt: new Date().toISOString()
+    createdAt: options.createdAt ?? new Date().toISOString()
   })
+}
+
+export function createCustomEvmNativeAsset(
+  network: CustomEvmNetworkDefinition
+): CustomAssetDefinition {
+  return definition({
+    protocol: 'evm-native',
+    networkId: network.id,
+    networkName: network.name,
+    environment: 'custom',
+    adapterAssetId: `evm:native:${network.chainId}`,
+    name: network.nativeSymbol,
+    symbol: network.nativeSymbol,
+    decimals: 18,
+    createdAt: network.createdAt,
+    metadata: { chainId: String(network.chainId) }
+  })
+}
+
+export function ensureCustomEvmNativeAssets(
+  catalog: WalletAssetCatalog
+): WalletAssetCatalog {
+  const present = new Set(
+    catalog.customAssets.flatMap((asset) =>
+      asset.protocol === 'evm-native' ? [asset.networkId] : []
+    )
+  )
+  const missing = catalog.customEvmNetworks
+    .filter((network) => !present.has(network.id))
+    .map(createCustomEvmNativeAsset)
+  return missing.length === 0
+    ? catalog
+    : { ...catalog, customAssets: [...catalog.customAssets, ...missing] }
 }
 
 function builtInNetwork(networkId: CustomAssetBuiltinNetworkId) {
@@ -213,6 +265,22 @@ function builtInNetwork(networkId: CustomAssetBuiltinNetworkId) {
 export function trustWalletAssetLogoUrl(
   asset: CustomAssetDefinition
 ): string | undefined {
+  if (asset.protocol === 'evm-native') {
+    const chainId = asset.metadata.chainId
+    const blockchain = chainId
+      ? TRUST_WALLET_CUSTOM_EVM_NATIVE_NAMESPACES[chainId]
+      : undefined
+    if (
+      asset.environment !== 'custom' ||
+      !chainId ||
+      !blockchain ||
+      asset.adapterAssetId !== `evm:native:${chainId}`
+    ) {
+      return undefined
+    }
+    return `${TRUST_WALLET_ASSET_BASE_URL}/${blockchain}/info/logo.png`
+  }
+
   if (asset.environment !== 'mainnet') return undefined
 
   let blockchain: string | undefined
@@ -413,7 +481,7 @@ async function inspectCustomEvm(
 }> {
   const requested = input.network.definition
   const name = safeDisplayText(requested.name, 'Network name', 80)
-  const nativeSymbol = safeSymbol(requested.nativeSymbol)
+  const nativeSymbol = safeNativeSymbol(requested.nativeSymbol)
   if (!Number.isSafeInteger(requested.chainId) || requested.chainId <= 0) {
     throw new Error('Chain ID must be a positive integer')
   }
@@ -468,6 +536,48 @@ async function inspectCustomEvm(
   }
 }
 
+async function inspectStandaloneCustomEvmNetwork(
+  transport: NetworkTransport,
+  requested: AddCustomEvmNetworkRequest
+): Promise<CustomEvmNetworkDefinition> {
+  const name = safeDisplayText(requested.name, 'Network name', 80)
+  const nativeSymbol = safeNativeSymbol(requested.nativeSymbol)
+  if (!Number.isSafeInteger(requested.chainId) || requested.chainId <= 0) {
+    throw new Error('Chain ID must be a positive integer')
+  }
+  const protectedNetwork = getEvmNetworkConfigByChainId(requested.chainId)
+  if (protectedNetwork) {
+    throw new Error(
+      `Chain ID ${requested.chainId} belongs to ${protectedNetwork.name}; use ARX's reviewed built-in network integration`
+    )
+  }
+  const rpcUrl = publicHttpsUrl(requested.rpcUrl, 'RPC URL')
+  const explorerUrl = publicHttpsUrl(requested.explorerUrl, 'Explorer URL')
+  const provider = createCustomProvider(rpcUrl, requested.chainId, transport)
+  try {
+    const reportedChainId = await provider.send('eth_chainId', [])
+    if (BigInt(reportedChainId) !== BigInt(requested.chainId)) {
+      throw new Error('RPC endpoint reports a different chain ID')
+    }
+    const latestBlock = await provider.getBlock('latest')
+    if (!latestBlock) {
+      throw new Error('RPC endpoint did not return the latest block')
+    }
+    return Object.freeze({
+      id: customEvmNetworkId(requested.chainId),
+      name,
+      rpcUrl,
+      chainId: requested.chainId,
+      nativeSymbol,
+      explorerUrl,
+      supportsEip1559: latestBlock.baseFeePerGas != null,
+      createdAt: new Date().toISOString()
+    })
+  } finally {
+    provider.destroy()
+  }
+}
+
 export interface InspectedCustomAsset {
   asset: CustomAssetDefinition
   customEvmNetwork?: CustomEvmNetworkDefinition
@@ -478,6 +588,25 @@ export class CustomAssetInspector {
 
   constructor(transport: NetworkTransport) {
     this.#transport = transport
+  }
+
+  async inspectEvmNetwork(
+    request: AddCustomEvmNetworkRequest
+  ): Promise<{
+    network: CustomEvmNetworkDefinition
+    nativeAsset: CustomAssetDefinition
+  }> {
+    const network = await inspectStandaloneCustomEvmNetwork(
+      this.#transport,
+      request
+    )
+    const nativeAsset = await this.enrichLogo(
+      createCustomEvmNativeAsset(network)
+    )
+    return {
+      network,
+      nativeAsset
+    }
   }
 
   async inspect(request: AddCustomAssetRequest): Promise<InspectedCustomAsset> {

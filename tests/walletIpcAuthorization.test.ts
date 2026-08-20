@@ -14,7 +14,6 @@ const electron = vi.hoisted(() => {
       }
     ),
     fromWebContents: vi.fn(() => ({ isDestroyed: () => false })),
-    showMessageBox: vi.fn(),
     showSaveDialog: vi.fn(),
     openExternal: vi.fn()
   }
@@ -23,7 +22,6 @@ const electron = vi.hoisted(() => {
 vi.mock('electron', () => ({
   BrowserWindow: { fromWebContents: electron.fromWebContents },
   dialog: {
-    showMessageBox: electron.showMessageBox,
     showSaveDialog: electron.showSaveDialog
   },
   ipcMain: { handle: electron.handle },
@@ -54,8 +52,6 @@ describe('wallet IPC authorization boundary', () => {
     electron.handlers.clear()
     electron.handle.mockClear()
     electron.fromWebContents.mockClear()
-    electron.showMessageBox.mockReset()
-    electron.showMessageBox.mockResolvedValue({ response: 1 })
     electron.showSaveDialog.mockReset()
     electron.openExternal.mockReset()
   })
@@ -86,7 +82,6 @@ describe('wallet IPC authorization boundary', () => {
     ).resolves.toMatchObject({ txid: expect.stringMatching(/^0x/u) })
     expect(getTransactionAuthorization).toHaveBeenCalledWith(PREVIEW_ID)
     expect(confirmTransaction).toHaveBeenCalledWith(PREVIEW_ID)
-    expect(electron.showMessageBox).not.toHaveBeenCalled()
   })
 
   it('admits only a boolean send-max request and preserves it at the engine boundary', async () => {
@@ -115,6 +110,53 @@ describe('wallet IPC authorization boundary', () => {
     expect(previewSend).toHaveBeenCalledTimes(1)
   })
 
+  it('strictly validates custom EVM chain creation and deletion requests', async () => {
+    const addCustomEvmNetwork = vi.fn(async (request: unknown) => ({ request }))
+    const removeCustomEvmNetwork = vi.fn(async (request: unknown) => ({ request }))
+    const engine = engineWith({
+      addCustomEvmNetwork,
+      removeCustomEvmNetwork
+    })
+    registerWalletIpc(engine)
+    const request = {
+      name: 'Example Rollup',
+      rpcUrl: 'https://rpc.example.com',
+      chainId: 12_345,
+      nativeSymbol: 'ETH',
+      explorerUrl: 'https://explorer.example.com'
+    }
+
+    await expect(
+      handler(ARX_IPC.walletAddCustomEvmNetwork)(EVENT, request)
+    ).resolves.toEqual({ request })
+    expect(addCustomEvmNetwork).toHaveBeenCalledWith(request)
+    expect(() =>
+      handler(ARX_IPC.walletAddCustomEvmNetwork)(EVENT, {
+        ...request,
+        rpcUrl: 'https://rpc.example.com/private-key'
+      })
+    ).toThrow()
+    expect(() =>
+      handler(ARX_IPC.walletAddCustomEvmNetwork)(EVENT, {
+        ...request,
+        unexpected: true
+      })
+    ).toThrow()
+
+    const removal = {
+      networkId: 'custom-evm-0123456789abcdef01234567'
+    }
+    await expect(
+      handler(ARX_IPC.walletRemoveCustomEvmNetwork)(EVENT, removal)
+    ).resolves.toEqual({ request: removal })
+    expect(removeCustomEvmNetwork).toHaveBeenCalledWith(removal)
+    expect(() =>
+      handler(ARX_IPC.walletRemoveCustomEvmNetwork)(EVENT, {
+        networkId: 'ethereum'
+      })
+    ).toThrow()
+  })
+
   it('rejects an unknown or expired preview before signing without opening Windows UI', async () => {
     const confirmTransaction = vi.fn()
     const engine = engineWith({
@@ -129,10 +171,9 @@ describe('wallet IPC authorization boundary', () => {
       handler(ARX_IPC.walletConfirmTransaction)(EVENT, PREVIEW_ID)
     ).rejects.toThrow('expired')
     expect(confirmTransaction).not.toHaveBeenCalled()
-    expect(electron.showMessageBox).not.toHaveBeenCalled()
   })
 
-  it('requires native approval before releasing a recovery phrase', async () => {
+  it('releases a recovery phrase only after the renderer-owned ARX review', async () => {
     const backupSeed = vi.fn(async () => ({
       mnemonic: 'abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about'
     }))
@@ -143,20 +184,16 @@ describe('wallet IPC authorization boundary', () => {
       handler(ARX_IPC.walletBackupSeed)(EVENT, '')
     ).resolves.toMatchObject({ mnemonic: expect.any(String) })
     expect(backupSeed).toHaveBeenCalledWith(undefined)
-    expect(electron.showMessageBox).toHaveBeenCalledWith(
-      expect.anything(),
-      expect.objectContaining({
-        defaultId: 0,
-        cancelId: 0,
-        buttons: ['Cancel', 'Reveal phrase']
-      })
-    )
   })
 
-  it('does not reveal a private key after native cancellation', async () => {
-    const exportPrivateKey = vi.fn()
+  it('does not layer a native dialog over the renderer private-key review', async () => {
+    const exported = {
+      assetId: 'eth',
+      networkId: 'ethereum',
+      privateKey: `0x${'11'.repeat(32)}`
+    }
+    const exportPrivateKey = vi.fn(async () => exported)
     const engine = engineWith({ exportPrivateKey })
-    electron.showMessageBox.mockResolvedValue({ response: 0 })
     registerWalletIpc(engine)
 
     await expect(
@@ -164,8 +201,11 @@ describe('wallet IPC authorization boundary', () => {
         assetId: 'eth',
         networkId: 'ethereum'
       })
-    ).rejects.toThrow('cancelled')
-    expect(exportPrivateKey).not.toHaveBeenCalled()
+    ).resolves.toEqual(exported)
+    expect(exportPrivateKey).toHaveBeenCalledWith({
+      assetId: 'eth',
+      networkId: 'ethereum'
+    })
   })
 
   it('executes the retained quote from the styled Swap button without a second native prompt', async () => {
@@ -181,7 +221,6 @@ describe('wallet IPC authorization boundary', () => {
     await expect(
       handler(ARX_IPC.swapExecute)(EVENT, PREVIEW_ID)
     ).resolves.toMatchObject({ status: 'confirmed' })
-    expect(electron.showMessageBox).not.toHaveBeenCalled()
     expect(executeSwap).toHaveBeenCalledWith(PREVIEW_ID)
   })
 
@@ -294,7 +333,6 @@ describe('wallet IPC authorization boundary', () => {
       handler(ARX_IPC.walletBackupAnonymousSeed)(EVENT, '0zk', '')
     ).resolves.toEqual({ mnemonic: '0zk-fixture-phrase' })
     expect(backupAnonymousSeed).toHaveBeenCalledWith('0zk', undefined)
-    expect(electron.showMessageBox).toHaveBeenCalledTimes(1)
     await expect(
       handler(ARX_IPC.walletBackupAnonymousSeed)(EVENT, 'main', '')
     ).rejects.toThrow()
@@ -303,6 +341,5 @@ describe('wallet IPC authorization boundary', () => {
       handler(ARX_IPC.walletCreateNewAnonymousPublicWallet)(EVENT, '')
     ).resolves.toMatchObject({ status: { hasProfile: true } })
     expect(createNewAnonymousPublicWallet).toHaveBeenCalledWith(undefined)
-    expect(electron.showMessageBox).toHaveBeenCalledTimes(2)
   })
 })

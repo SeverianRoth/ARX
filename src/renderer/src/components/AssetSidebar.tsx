@@ -430,7 +430,8 @@ export function AssetSidebar({
     search,
     sort,
     onlyWithBalance,
-    hiddenAssetIds
+    hiddenAssetIds,
+    customEvmNetworks
   } = useAppSelector((state) => state.wallet)
   const [menuOpen, setMenuOpen] = useState(false)
   const [managingAssets, setManagingAssets] = useState(false)
@@ -935,6 +936,8 @@ export function AssetSidebar({
       </AssetList>
       {addCoinOpen && (
         <AddCoinModal
+          assets={assets}
+          customEvmNetworks={customEvmNetworks}
           onClose={() => setAddCoinOpen(false)}
           onCatalog={(catalog) => dispatch(applyAssetCatalog(catalog))}
         />

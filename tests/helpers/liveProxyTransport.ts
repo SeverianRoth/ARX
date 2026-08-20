@@ -11,7 +11,15 @@ import { SocksClient } from 'socks'
 
 import type { NetworkTransport } from '../../src/main/network/transport'
 
-function proxyEndpoint(): { host: string; port: number } {
+export function normalizeLiveProxyRequestHeaders(
+  headers: HeadersInit | undefined
+): HeadersInit | undefined {
+  return headers instanceof Headers
+    ? Object.fromEntries(headers.entries())
+    : headers
+}
+
+export function liveProxyEndpoint(): { host: string; port: number } {
   const value = process.env.ARX_LIVE_SOCKS_PROXY ?? ''
   const match = /^(\d{1,3}(?:\.\d{1,3}){3}):(\d{1,5})$/u.exec(value)
   if (!match) throw new Error('ARX_LIVE_SOCKS_PROXY must be IPv4:port')
@@ -23,7 +31,7 @@ function proxyEndpoint(): { host: string; port: number } {
 }
 
 async function connectTls(host: string, port: number): Promise<TLSSocket> {
-  const proxy = proxyEndpoint()
+  const proxy = liveProxyEndpoint()
   const established = await SocksClient.createConnection({
     command: 'connect',
     proxy: { ...proxy, type: 5 },
@@ -42,18 +50,22 @@ async function connectTls(host: string, port: number): Promise<TLSSocket> {
   })
 }
 
-async function proxyFetch(input: string, init: RequestInit = {}): Promise<Response> {
+async function proxyFetch(
+  input: string,
+  init: RequestInit = {}
+): Promise<Response> {
   const url = new URL(input)
   if (url.protocol !== 'https:') {
     throw new Error('Live conformance transport permits HTTPS only')
   }
   const socket = await connectTls(url.hostname, Number(url.port || 443))
+  const requestHeaders = normalizeLiveProxyRequestHeaders(init.headers)
   return await new Promise<Response>((resolve, reject) => {
     const request = httpsRequest(
       url,
       {
         method: init.method ?? 'GET',
-        headers: init.headers as Record<string, string> | undefined,
+        headers: requestHeaders as Record<string, string> | undefined,
         agent: false,
         createConnection: () => socket
       },

@@ -104,7 +104,17 @@ async function submitPublicRawTransaction(
 ): Promise<string> {
   const signed = Transaction.from(rawTransaction)
   if (!signed.hash) throw new Error('Signed EVM swap has no transaction hash')
-  const response = await provider.broadcastTransaction(rawTransaction)
+  let response: Awaited<ReturnType<JsonRpcProvider['broadcastTransaction']>>
+  try {
+    response = await provider.broadcastTransaction(rawTransaction)
+  } catch (error) {
+    // Public RPCs are not consistent about duplicate submission responses. A
+    // transaction may already be accepted while a retried eth_sendRawTransaction
+    // reports "already known" or "already exists". Treat that response as an
+    // acknowledgement only when the exact locally signed hash is visible.
+    if (await isPublicTransactionKnown(provider, signed)) return signed.hash
+    throw error
+  }
   if (response.hash.toLowerCase() !== signed.hash.toLowerCase()) {
     throw new Error('EVM RPC returned the wrong swap transaction hash')
   }
@@ -119,8 +129,11 @@ async function isPublicTransactionKnown(
   const receipt = await provider
     .getTransactionReceipt(signed.hash)
     .catch(() => null)
-  if (receipt) return true
-  return Boolean(await provider.getTransaction(signed.hash).catch(() => null))
+  if (receipt?.hash.toLowerCase() === signed.hash.toLowerCase()) return true
+  const transaction = await provider
+    .getTransaction(signed.hash)
+    .catch(() => null)
+  return transaction?.hash.toLowerCase() === signed.hash.toLowerCase()
 }
 
 function createPublicRuntime(

@@ -15,6 +15,8 @@ const MAX_STANDARD_RESPONSE_BYTES = 96 * 1024 * 1024
 const MAX_ARTIFACT_RESPONSE_BYTES = 512 * 1024 * 1024
 const MAX_NETWORK_TIMEOUT_MS = 90_000
 const MAX_RPC_FAILURE_ENVELOPE_BYTES = 64 * 1024
+export const RAILGUN_GRAPHQL_RETRY_DELAYS_MS = Object.freeze([250, 750] as const)
+const TRANSIENT_GRAPHQL_STATUS = new Set([408, 429, 500, 502, 503, 504])
 const FORWARDED_REQUEST_HEADERS = new Set([
   'accept',
   'content-type',
@@ -116,6 +118,28 @@ function cleanNetworkError(error: unknown): string {
     .replaceAll(/\s+/gu, ' ')
     .trim()
     .slice(0, 240) || 'RAILGUN proxied request failed'
+}
+
+async function fetchWithGraphQLRetry(
+  transport: NetworkTransport,
+  requestClass: RailgunNetworkRequestClass,
+  url: string,
+  init: RequestInit
+): Promise<Response> {
+  for (let attempt = 0; ; attempt += 1) {
+    const response = await transport.fetch(url, init)
+    if (
+      requestClass !== 'graphql' ||
+      !TRANSIENT_GRAPHQL_STATUS.has(response.status) ||
+      attempt >= RAILGUN_GRAPHQL_RETRY_DELAYS_MS.length
+    ) {
+      return response
+    }
+    await response.body?.cancel().catch(() => undefined)
+    await new Promise<void>((resolveDelay) =>
+      setTimeout(resolveDelay, RAILGUN_GRAPHQL_RETRY_DELAYS_MS[attempt])
+    )
+  }
 }
 
 function filteredHeaders(
@@ -351,13 +375,21 @@ export async function performRailgunNetworkRequest(
     const controller = new AbortController()
     const timer = setTimeout(() => controller.abort(), timeoutMs)
     try {
-      const response = await transport.fetch(request.url, {
-        method: request.method.toUpperCase(),
-        headers: filteredHeaders(request.headers, FORWARDED_REQUEST_HEADERS),
-        body,
-        redirect: 'error',
-        signal: controller.signal
-      })
+      const response = await fetchWithGraphQLRetry(
+        transport,
+        requestClass,
+        request.url,
+        {
+          method: request.method.toUpperCase(),
+          headers: filteredHeaders(
+            request.headers,
+            FORWARDED_REQUEST_HEADERS
+          ),
+          body,
+          redirect: 'error',
+          signal: controller.signal
+        }
+      )
       if (response.status >= 300 && response.status < 400) {
         throw new Error('RAILGUN proxied request attempted a redirect')
       }

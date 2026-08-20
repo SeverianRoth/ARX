@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from 'vitest'
 import type { NetworkTransport } from '../src/main/network/transport'
 import {
   performRailgunNetworkRequest,
+  RAILGUN_GRAPHQL_RETRY_DELAYS_MS,
   RailgunNetworkPolicy
 } from '../src/main/privacy/railgunNetworkPolicy'
 import {
@@ -123,6 +124,30 @@ describe('RAILGUN fail-closed network policy', () => {
     expect(result.status).toBe(200)
     expect(result.headers).toEqual([['content-type', 'application/json']])
     expect(new TextDecoder().decode(result.body)).toContain('"result":"0x1"')
+  })
+
+  it('retries bounded transient GraphQL responses without changing the request', async () => {
+    const fetch = vi
+      .fn<NetworkTransport['fetch']>()
+      .mockResolvedValueOnce(new Response('bad gateway', { status: 502 }))
+      .mockResolvedValueOnce(
+        new Response('{"data":{"commitments":[]}}', {
+          status: 200,
+          headers: { 'content-type': 'application/json' }
+        })
+      )
+    const result = await performRailgunNetworkRequest(
+      transportWith(fetch),
+      new RailgunNetworkPolicy([RPC]),
+      request(GRAPHQL)
+    )
+
+    expect(RAILGUN_GRAPHQL_RETRY_DELAYS_MS).toEqual([250, 750])
+    expect(fetch).toHaveBeenCalledTimes(2)
+    expect(fetch.mock.calls[0]?.[0]).toBe(GRAPHQL)
+    expect(fetch.mock.calls[1]?.[0]).toBe(GRAPHQL)
+    expect(result.status).toBe(200)
+    expect(new TextDecoder().decode(result.body)).toContain('commitments')
   })
 
   it('turns malformed embedded transient RPC failures into provider failover', async () => {

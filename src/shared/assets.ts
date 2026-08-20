@@ -20,6 +20,7 @@ export type CustomAssetBuiltinNetworkId =
   (typeof CUSTOM_ASSET_BUILTIN_NETWORK_IDS)[number]
 
 export const CUSTOM_ASSET_PROTOCOLS = [
+  'evm-native',
   'evm-erc20',
   'solana-spl',
   'tron-trc20',
@@ -49,6 +50,22 @@ export interface CustomEvmNetworkDefinition extends CustomEvmNetworkInput {
   id: CustomEvmNetworkId
   supportsEip1559: boolean
   createdAt: string
+}
+
+export type AddCustomEvmNetworkRequest = CustomEvmNetworkInput
+
+export interface RemoveCustomEvmNetworkRequest {
+  networkId: CustomEvmNetworkId
+}
+
+/**
+ * A custom EVM network whose native currency is ETH belongs under the existing
+ * ETH wallet row instead of creating a second indistinguishable ETH coin.
+ */
+export function customEvmNativeHostAssetId(
+  nativeSymbol: string
+): Extract<WalletAssetId, 'eth'> | undefined {
+  return nativeSymbol.trim().toUpperCase() === 'ETH' ? 'eth' : undefined
 }
 
 interface CustomAssetDefinitionBase {

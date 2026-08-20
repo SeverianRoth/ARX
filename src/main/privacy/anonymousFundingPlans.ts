@@ -27,7 +27,12 @@ interface StoredFundingPlan {
 interface StoredFundingPlans {
   readonly version: 1
   readonly profileId: string
-  readonly plans: readonly StoredFundingPlan[]
+  /**
+   * Historical entries are retained as authenticated encrypted JSON, but they
+   * are validated only when their operation is resumed. A schema-incompatible
+   * completed plan must not prevent a new, unrelated shield review.
+   */
+  readonly plans: readonly unknown[]
 }
 
 function assertAtomic(value: string, label: string): void {
@@ -155,6 +160,24 @@ function validatePlan(value: unknown): StoredFundingPlan {
   }
 }
 
+function matchingPlan(
+  plans: readonly unknown[],
+  operationId: string
+): unknown | undefined {
+  const matches = plans.filter(
+    (candidate) =>
+      candidate !== null &&
+      typeof candidate === 'object' &&
+      Reflect.get(candidate, 'operationId') === operationId
+  )
+  if (matches.length > 1) {
+    throw new Error(
+      'Encrypted Anonymous funding plans contain a duplicate operation'
+    )
+  }
+  return matches[0]
+}
+
 export class AnonymousFundingPlanStore {
   readonly #filePath: string
   readonly #profileId: string
@@ -170,10 +193,8 @@ export class AnonymousFundingPlanStore {
     operationId: string
   ): Promise<RailgunPublicShieldPlan | undefined> {
     const stored = await this.#load(entropy)
-    const match = stored.plans.find(
-      (candidate) => candidate.operationId === operationId
-    )
-    return match ? structuredClone(match.plan) : undefined
+    const match = matchingPlan(stored.plans, operationId)
+    return match ? structuredClone(validatePlan(match).plan) : undefined
   }
 
   async save(
@@ -187,11 +208,12 @@ export class AnonymousFundingPlanStore {
       plan
     })
     await this.#mutate(entropy, (stored) => {
-      const current = stored.plans.find(
-        (value) => value.operationId === operationId
-      )
+      const current = matchingPlan(stored.plans, operationId)
       if (current) {
-        if (JSON.stringify(current.plan) !== JSON.stringify(candidate.plan)) {
+        const validated = validatePlan(current)
+        if (
+          JSON.stringify(validated.plan) !== JSON.stringify(candidate.plan)
+        ) {
           throw new Error('Anonymous funding plan checkpoint conflicts')
         }
         return stored
@@ -243,7 +265,7 @@ export class AnonymousFundingPlanStore {
       return {
         version: 1,
         profileId: this.#profileId,
-        plans: (Reflect.get(value, 'plans') as unknown[]).map(validatePlan)
+        plans: structuredClone(Reflect.get(value, 'plans') as unknown[])
       }
     } finally {
       keys.wipe()

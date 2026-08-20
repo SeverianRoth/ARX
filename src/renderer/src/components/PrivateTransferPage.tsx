@@ -31,7 +31,9 @@ import { formatTokenAmount } from '../features/wallet/format'
 import { useAppSelector } from '../hooks'
 import {
   formatAtomicAmount,
+  privateHistoryCanLoad,
   privateOperationStageLabel,
+  privateScanLabel,
   privateTransferPoiAvailabilityLabel,
   privateTransferProgress,
   privateTransferStageLabel,
@@ -881,7 +883,11 @@ export function PrivateAssetView({
         statusFailure = error
         nextLoadError = displayError(error)
       }
-      const historyRequest = nextStatus?.initialized && nextStatus.networkReady
+      // The official RAILGUN initialization command owns the worker queue until
+      // its first full history scan completes. Requesting private history while
+      // that command is still running waits behind the scan and prevents this
+      // view's status poll from observing subsequent progress callbacks.
+      const historyRequest = privateHistoryCanLoad(nextStatus)
         ? window.arxAnonymous.getPrivateHistory()
         : Promise.resolve(null)
       const secondaryResults = Promise.allSettled([
@@ -953,18 +959,6 @@ export function PrivateAssetView({
   const privateBalanceAvailable = Boolean(
     status?.initialized && status.networkReady && status.balancesLoaded
   )
-  const privateScanIncomplete = Boolean(
-    status?.scan.utxoStatus === 'Incomplete' ||
-    status?.scan.txidStatus === 'Incomplete'
-  )
-  const scanProgress = status
-    ? Math.round(
-        Math.min(
-          1,
-          Math.max(status.scan.utxoProgress, status.scan.txidProgress)
-        ) * 100
-      )
-    : 0
   const assetHistory = useMemo(
     () => history
       .filter((item) => historyTouchesAsset(item, asset))
@@ -1225,7 +1219,7 @@ export function PrivateAssetView({
               <span>POI standby <strong>{privateBalanceAvailable ? formatAtomicAmount(buckets?.standbyAtomic ?? '0', decimals, isUsdt ? 6 : 8) : 'Scanning'}</strong></span>
               <span>Proof submitted <strong>{privateBalanceAvailable ? formatAtomicAmount(buckets?.proofAtomic ?? '0', decimals, isUsdt ? 6 : 8) : 'Scanning'}</strong></span>
               {status && (
-                <span>Scan <strong>{status.phase === 'ready' ? 'Ready' : privateScanIncomplete ? 'Sync incomplete' : `${scanProgress}%`}</strong></span>
+                <span>Scan <strong>{privateScanLabel(status)}</strong></span>
               )}
             </BucketLine>
           </div>

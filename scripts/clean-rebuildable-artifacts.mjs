@@ -1,4 +1,4 @@
-import { readFile, rm } from 'node:fs/promises'
+import { readFile, readdir, rm } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -31,6 +31,28 @@ for (const relativeTarget of targets) {
   const target = resolve(projectRoot, relativeTarget)
   if (target !== join(projectRoot, relativeTarget)) {
     throw new Error(`Refusing unsafe cleanup target: ${relativeTarget}`)
+  }
+  if (relativeTarget === 'dist') {
+    const entries = await readdir(target, { withFileTypes: true }).catch(
+      (error) => {
+        if (error?.code === 'ENOENT') {
+          return []
+        }
+        throw error
+      }
+    )
+    const isolatedDataDirectories = entries
+      .filter(
+        (entry) =>
+          entry.isDirectory() &&
+          /^ARX First Run Portable .+ Data$/u.test(entry.name)
+      )
+      .map((entry) => entry.name)
+    if (isolatedDataDirectories.length > 0) {
+      throw new Error(
+        `Refusing to remove dist while isolated first-run data exists: ${isolatedDataDirectories.join(', ')}. Archive it first.`
+      )
+    }
   }
   await rm(target, { recursive: true, force: true })
   console.log(`Removed rebuildable ARX output: ${relativeTarget}`)

@@ -213,7 +213,10 @@ describe('shared 0zk Wallet presentation', () => {
     expect(sidebar).toContain('!privateBalanceResolved')
     expect(sidebar).not.toContain('setPrivateStatus(null)')
     expect(privateView).toContain('loadInFlight.current')
-    expect(privateView).toContain('nextStatus?.initialized && nextStatus.networkReady')
+    expect(privateView).toContain('privateHistoryCanLoad(nextStatus)')
+    expect(privateView).not.toContain(
+      'nextStatus?.initialized && nextStatus.networkReady'
+    )
     expect(privateView).toContain('void load().catch(() => undefined)')
     expect(privateView).not.toContain('void load(true).catch(() => undefined)')
     expect(privateView).not.toContain('window.arxAnonymous.refresh()')
@@ -223,7 +226,7 @@ describe('shared 0zk Wallet presentation', () => {
     )
     expect(privateView).toContain("status.phase === 'ready'")
     expect(privateView).toContain('status.networkReady && status.balancesLoaded')
-    expect(privateView).toContain("privateScanIncomplete ? 'Sync incomplete'")
+    expect(privateView).toContain('privateScanLabel(status)')
     expect(privateView).toContain("'Private balance is still scanning'")
   })
 

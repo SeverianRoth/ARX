@@ -1,7 +1,9 @@
 import { describe, expect, it } from 'vitest'
 import {
   findSwapHistoryTransaction,
-  resolveSwapBalanceTargets
+  newlyTerminalSwapHistory,
+  resolveSwapBalanceTargets,
+  snapshotSwapHistoryStatuses
 } from '../src/renderer/src/features/swap/swapBalanceRefresh'
 import {
   swapAssets,
@@ -87,5 +89,44 @@ describe('post-swap balance refresh targeting', () => {
     expect(
       findSwapHistoryTransaction([item], `0x${'A'.repeat(64)}`)
     ).toBe(item)
+  })
+
+  it('detects durable swap transitions into a terminal status', () => {
+    const pending = {
+      id: 'settling',
+      providerId: 'mayan-swift' as const,
+      networkId: 'polygon' as const,
+      destinationNetworkId: 'bsc' as const,
+      fromAssetOptionId: 'usdt-polygon' as const,
+      toAssetOptionId: 'usdt-bsc' as const,
+      amountIn: '20',
+      amountOut: '19.9',
+      txHash: `0x${'b'.repeat(64)}`,
+      status: 'pending' as const,
+      timestamp: '2030-01-01T00:00:00.000Z',
+      explorerUrl: `https://example.com/0x${'b'.repeat(64)}`
+    }
+
+    expect(newlyTerminalSwapHistory([pending], null)).toEqual([])
+    const previous = snapshotSwapHistoryStatuses([pending])
+    const confirmed = { ...pending, status: 'confirmed' as const }
+    expect(newlyTerminalSwapHistory([confirmed], previous)).toEqual([
+      confirmed
+    ])
+    expect(
+      newlyTerminalSwapHistory(
+        [confirmed],
+        snapshotSwapHistoryStatuses([confirmed])
+      )
+    ).toEqual([])
+
+    const newlyRecovered = {
+      ...confirmed,
+      id: 'recovered-terminal',
+      txHash: `0x${'c'.repeat(64)}`
+    }
+    expect(
+      newlyTerminalSwapHistory([confirmed, newlyRecovered], previous)
+    ).toEqual([confirmed, newlyRecovered])
   })
 })

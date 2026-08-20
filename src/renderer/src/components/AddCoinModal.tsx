@@ -14,10 +14,14 @@ import { useEffect, useMemo, useState } from 'react'
 import type {
   AddCustomAssetRequest,
   CustomAssetBuiltinNetworkId,
+  CustomEvmNetworkDefinition,
+  CustomEvmNetworkId,
   CustomEvmNetworkInput,
   WalletAssetCatalog
 } from '../../../shared/assets'
 import type { EvmWalletNetworkId } from '../../../shared/wallet'
+import type { AssetId, WalletAsset } from '../features/wallet/types'
+import { AssetIcon } from './AssetIcon'
 
 const Backdrop = styled.div`
   position: fixed;
@@ -149,7 +153,7 @@ const ChainButton = styled.button`
   }
 `
 
-const ChainMark = styled.span`
+const AddChainMark = styled.span`
   width: 34px;
   height: 34px;
   display: grid;
@@ -366,31 +370,34 @@ type ChainFamily = 'evm' | 'solana' | 'tron' | 'ton' | 'sui' | 'aptos' | 'stella
 interface ChainChoice {
   id: string
   family: ChainFamily
-  networkId: CustomAssetBuiltinNetworkId
+  networkId: CustomAssetBuiltinNetworkId | CustomEvmNetworkId
   name: string
   environment: string
-  mark: string
+  nativeAssetId: AssetId
+  nativeSymbol: string
   accent: string
+  logoDataUrl?: string
+  customNetwork?: CustomEvmNetworkDefinition
 }
 
 const CHAINS: readonly ChainChoice[] = [
-  { id: 'ethereum', family: 'evm', networkId: 'ethereum', name: 'Ethereum', environment: 'Mainnet · ERC-20', mark: 'ETH', accent: '#8c8cdb' },
-  { id: 'bsc', family: 'evm', networkId: 'bsc', name: 'BNB Smart Chain', environment: 'Mainnet · BEP-20', mark: 'BNB', accent: '#f3ba2f' },
-  { id: 'base', family: 'evm', networkId: 'base', name: 'Base', environment: 'Mainnet · ERC-20', mark: 'BASE', accent: '#006efe' },
-  { id: 'arbitrum', family: 'evm', networkId: 'arbitrum', name: 'Arbitrum One', environment: 'Mainnet · ERC-20', mark: 'ARB', accent: '#28a0f0' },
-  { id: 'polygon', family: 'evm', networkId: 'polygon', name: 'Polygon PoS', environment: 'Mainnet · ERC-20', mark: 'POL', accent: '#8247e5' },
-  { id: 'avalanche', family: 'evm', networkId: 'avalanche', name: 'Avalanche C-Chain', environment: 'Mainnet · ERC-20', mark: 'AVAX', accent: '#e84142' },
-  { id: 'optimism', family: 'evm', networkId: 'optimism', name: 'OP Mainnet', environment: 'Mainnet · ERC-20', mark: 'OP', accent: '#ff0420' },
-  { id: 'hyperevm', family: 'evm', networkId: 'hyperevm', name: 'HyperEVM', environment: 'Mainnet · ERC-20', mark: 'HYPE', accent: '#97fce4' },
-  { id: 'plasma', family: 'evm', networkId: 'plasma', name: 'Plasma', environment: 'Mainnet Beta · ERC-20', mark: 'XPL', accent: '#569f8c' },
-  { id: 'monad', family: 'evm', networkId: 'monad', name: 'Monad', environment: 'Mainnet · ERC-20', mark: 'MON', accent: '#836ef9' },
-  { id: 'solana', family: 'solana', networkId: 'solana', name: 'Solana', environment: 'Mainnet · SPL Token', mark: 'SOL', accent: '#14f195' },
-  { id: 'tron-mainnet', family: 'tron', networkId: 'tron-mainnet', name: 'TRON', environment: 'Mainnet · TRC-20', mark: 'TRX', accent: '#ef0027' },
-  { id: 'ton-mainnet', family: 'ton', networkId: 'ton-mainnet', name: 'TON', environment: 'Mainnet · Jetton', mark: 'TON', accent: '#0098ea' },
-  { id: 'sui-mainnet', family: 'sui', networkId: 'sui-mainnet', name: 'Sui', environment: 'Mainnet · Move coin', mark: 'SUI', accent: '#6fbcf0' },
-  { id: 'aptos-mainnet', family: 'aptos', networkId: 'aptos-mainnet', name: 'Aptos', environment: 'Mainnet · Coin / FA', mark: 'APT', accent: '#ededed' },
-  { id: 'stellar-mainnet', family: 'stellar', networkId: 'stellar-mainnet', name: 'Stellar', environment: 'Public network · issued asset', mark: 'XLM', accent: '#ededed' },
-  { id: 'xrp-mainnet', family: 'xrp', networkId: 'xrp-mainnet', name: 'XRP Ledger', environment: 'Mainnet · issued asset', mark: 'XRP', accent: '#ededed' },
+  { id: 'ethereum', family: 'evm', networkId: 'ethereum', name: 'Ethereum', environment: 'Mainnet · ERC-20', nativeAssetId: 'eth', nativeSymbol: 'ETH', accent: '#8c8cdb' },
+  { id: 'bsc', family: 'evm', networkId: 'bsc', name: 'BNB Smart Chain', environment: 'Mainnet · BEP-20', nativeAssetId: 'bnb', nativeSymbol: 'BNB', accent: '#f3ba2f' },
+  { id: 'base', family: 'evm', networkId: 'base', name: 'Base', environment: 'Mainnet · ERC-20', nativeAssetId: 'eth', nativeSymbol: 'ETH', accent: '#8c8cdb' },
+  { id: 'arbitrum', family: 'evm', networkId: 'arbitrum', name: 'Arbitrum One', environment: 'Mainnet · ERC-20', nativeAssetId: 'eth', nativeSymbol: 'ETH', accent: '#8c8cdb' },
+  { id: 'polygon', family: 'evm', networkId: 'polygon', name: 'Polygon PoS', environment: 'Mainnet · ERC-20', nativeAssetId: 'pol', nativeSymbol: 'POL', accent: '#8247e5' },
+  { id: 'avalanche', family: 'evm', networkId: 'avalanche', name: 'Avalanche C-Chain', environment: 'Mainnet · ERC-20', nativeAssetId: 'avax', nativeSymbol: 'AVAX', accent: '#e84142' },
+  { id: 'optimism', family: 'evm', networkId: 'optimism', name: 'OP Mainnet', environment: 'Mainnet · ERC-20', nativeAssetId: 'eth', nativeSymbol: 'ETH', accent: '#8c8cdb' },
+  { id: 'hyperevm', family: 'evm', networkId: 'hyperevm', name: 'HyperEVM', environment: 'Mainnet · ERC-20', nativeAssetId: 'hype', nativeSymbol: 'HYPE', accent: '#97fce4' },
+  { id: 'plasma', family: 'evm', networkId: 'plasma', name: 'Plasma', environment: 'Mainnet Beta · ERC-20', nativeAssetId: 'xpl', nativeSymbol: 'XPL', accent: '#569f8c' },
+  { id: 'monad', family: 'evm', networkId: 'monad', name: 'Monad', environment: 'Mainnet · ERC-20', nativeAssetId: 'mon', nativeSymbol: 'MON', accent: '#836ef9' },
+  { id: 'solana', family: 'solana', networkId: 'solana', name: 'Solana', environment: 'Mainnet · SPL Token', nativeAssetId: 'sol', nativeSymbol: 'SOL', accent: '#14f195' },
+  { id: 'tron-mainnet', family: 'tron', networkId: 'tron-mainnet', name: 'TRON', environment: 'Mainnet · TRC-20', nativeAssetId: 'trx', nativeSymbol: 'TRX', accent: '#ef0027' },
+  { id: 'ton-mainnet', family: 'ton', networkId: 'ton-mainnet', name: 'TON', environment: 'Mainnet · Jetton', nativeAssetId: 'ton', nativeSymbol: 'TON', accent: '#0098ea' },
+  { id: 'sui-mainnet', family: 'sui', networkId: 'sui-mainnet', name: 'Sui', environment: 'Mainnet · Move coin', nativeAssetId: 'sui', nativeSymbol: 'SUI', accent: '#6fbcf0' },
+  { id: 'aptos-mainnet', family: 'aptos', networkId: 'aptos-mainnet', name: 'Aptos', environment: 'Mainnet · Coin / FA', nativeAssetId: 'apt', nativeSymbol: 'APT', accent: '#ededed' },
+  { id: 'stellar-mainnet', family: 'stellar', networkId: 'stellar-mainnet', name: 'Stellar', environment: 'Public network · issued asset', nativeAssetId: 'xlm', nativeSymbol: 'XLM', accent: '#ededed' },
+  { id: 'xrp-mainnet', family: 'xrp', networkId: 'xrp-mainnet', name: 'XRP Ledger', environment: 'Mainnet · issued asset', nativeAssetId: 'xrp', nativeSymbol: 'XRP', accent: '#ededed' },
 ]
 
 type Step = 'chain' | 'custom-network' | 'asset' | 'success'
@@ -403,11 +410,13 @@ function errorMessage(error: unknown): string {
 }
 
 interface AddCoinModalProps {
+  assets: readonly WalletAsset[]
+  customEvmNetworks: readonly CustomEvmNetworkDefinition[]
   onClose: () => void
   onCatalog: (catalog: WalletAssetCatalog) => void
 }
 
-export function AddCoinModal({ onClose, onCatalog }: AddCoinModalProps): React.JSX.Element {
+export function AddCoinModal({ assets, customEvmNetworks, onClose, onCatalog }: AddCoinModalProps): React.JSX.Element {
   const [step, setStep] = useState<Step>('chain')
   const [choice, setChoice] = useState<ChainChoice | null>(null)
   const [customNetwork, setCustomNetwork] = useState<CustomEvmNetworkInput>({
@@ -421,6 +430,43 @@ export function AddCoinModal({ onClose, onCatalog }: AddCoinModalProps): React.J
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [addedSymbol, setAddedSymbol] = useState('')
+
+  const availableChains = useMemo<readonly ChainChoice[]>(
+    () => [
+      ...CHAINS,
+      ...customEvmNetworks.map((network): ChainChoice => {
+        const nativeAsset = assets
+          .flatMap((asset) => [
+            ...(asset.custom ? [asset.custom] : []),
+            ...asset.networks.flatMap((candidate) =>
+              candidate.customAsset ? [candidate.customAsset] : []
+            )
+          ])
+          .find(
+            (asset) =>
+              asset.protocol === 'evm-native' &&
+              asset.networkId === network.id &&
+              asset.adapterAssetId === `evm:native:${network.chainId}`
+          )
+        return {
+          id: network.id,
+          family: 'evm',
+          networkId: network.id,
+          name: network.name,
+          environment: `Custom chain · ERC-20 · ID ${network.chainId}`,
+          nativeAssetId:
+            nativeAsset?.id ?? (`custom-network-${network.id}` as AssetId),
+          nativeSymbol: nativeAsset?.symbol ?? network.nativeSymbol,
+          accent: nativeAsset?.accent ?? '#006efe',
+          ...(nativeAsset?.logoDataUrl
+            ? { logoDataUrl: nativeAsset.logoDataUrl }
+            : {}),
+          customNetwork: network
+        }
+      })
+    ],
+    [assets, customEvmNetworks]
+  )
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent): void => {
@@ -456,10 +502,21 @@ export function AddCoinModal({ onClose, onCatalog }: AddCoinModalProps): React.J
       case 'evm':
         return {
           protocol: 'evm-erc20',
-          network: {
-            kind: 'builtin',
-            networkId: choice.networkId as EvmWalletNetworkId
-          },
+          network: choice.customNetwork
+            ? {
+                kind: 'custom',
+                definition: {
+                  name: choice.customNetwork.name,
+                  rpcUrl: choice.customNetwork.rpcUrl,
+                  chainId: choice.customNetwork.chainId,
+                  nativeSymbol: choice.customNetwork.nativeSymbol,
+                  explorerUrl: choice.customNetwork.explorerUrl
+                }
+              }
+            : {
+                kind: 'builtin',
+                networkId: choice.networkId as EvmWalletNetworkId
+              },
           contractAddress: fields.address ?? ''
         }
       case 'solana':
@@ -520,15 +577,9 @@ export function AddCoinModal({ onClose, onCatalog }: AddCoinModalProps): React.J
     }
   }, [choice, fields])
 
-  const customRequest = useMemo<AddCustomAssetRequest>(() => ({
-    protocol: 'evm-erc20',
-    network: { kind: 'custom', definition: customNetwork },
-    contractAddress: fields.address ?? ''
-  }), [customNetwork, fields.address])
-
   const submitAsset = async (event: React.FormEvent): Promise<void> => {
     event.preventDefault()
-    const payload = choice ? request : customRequest
+    const payload = request
     if (!payload) return
     setBusy(true)
     setError(null)
@@ -546,33 +597,31 @@ export function AddCoinModal({ onClose, onCatalog }: AddCoinModalProps): React.J
     }
   }
 
-  const submitCustomNetwork = (event: React.FormEvent): void => {
+  const submitCustomNetwork = async (event: React.FormEvent): Promise<void> => {
     event.preventDefault()
-    setChoice(null)
-    setFields({ address: '' })
+    setBusy(true)
     setError(null)
-    setStep('asset')
+    try {
+      const catalog = await window.arxWallet.addCustomEvmNetwork(customNetwork)
+      setAddedSymbol(customNetwork.nativeSymbol.trim().toUpperCase())
+      onCatalog(catalog)
+      setStep('success')
+      window.setTimeout(onClose, 850)
+    } catch (caught) {
+      setError(errorMessage(caught))
+    } finally {
+      setBusy(false)
+    }
   }
 
   const goBack = (): void => {
     setError(null)
-    if (step === 'asset' && !choice) {
-      setStep('custom-network')
-    } else {
-      setChoice(null)
-      setStep('chain')
-    }
+    setChoice(null)
+    setStep('chain')
   }
 
   const assetFields = (): React.JSX.Element => {
-    if (!choice) {
-      return (
-        <Field data-wide="true">
-          ERC-20 contract address
-          <Input value={fields.address ?? ''} placeholder="0x…" onChange={(event) => updateField('address', event.target.value)} autoFocus />
-        </Field>
-      )
-    }
+    if (!choice) return <></>
     if (choice.family === 'stellar' || choice.family === 'xrp') {
       return (
         <>
@@ -652,16 +701,22 @@ export function AddCoinModal({ onClose, onCatalog }: AddCoinModalProps): React.J
             </Header>
             <ScrollArea>
               <ChainGrid>
-                {CHAINS.map((chain) => (
+                {availableChains.map((chain) => (
                   <ChainButton key={chain.id} type="button" data-add-coin-chain={chain.networkId} onClick={() => chooseChain(chain)}>
-                    <ChainMark style={{ '--chain-accent': chain.accent } as React.CSSProperties}>{chain.mark}</ChainMark>
+                    <AssetIcon
+                      assetId={chain.nativeAssetId}
+                      size={34}
+                      symbol={chain.nativeSymbol}
+                      accent={chain.accent}
+                      logoDataUrl={chain.logoDataUrl}
+                    />
                     <ChainCopy><ChainName>{chain.name}</ChainName><ChainMeta>{chain.environment}</ChainMeta></ChainCopy>
                     <ChevronRight size={16} strokeWidth={1.7} />
                   </ChainButton>
                 ))}
               </ChainGrid>
               <CustomNetworkButton type="button" data-add-custom-evm="true" onClick={() => { setChoice(null); setError(null); setStep('custom-network') }}>
-                <ChainMark style={{ '--chain-accent': '#006efe' } as React.CSSProperties}><Plus size={16} /></ChainMark>
+                <AddChainMark style={{ '--chain-accent': '#006efe' } as React.CSSProperties}><Plus size={16} /></AddChainMark>
                 <ChainCopy><ChainName>Add custom EVM chain</ChainName><ChainMeta>Credential-free HTTPS RPC and explorer</ChainMeta></ChainCopy>
                 <ChevronRight size={16} strokeWidth={1.7} />
               </CustomNetworkButton>
@@ -676,8 +731,8 @@ export function AddCoinModal({ onClose, onCatalog }: AddCoinModalProps): React.J
               <Title id="add-coin-title">Custom EVM chain</Title>
               <Subtitle>ARX checks the RPC-reported chain ID before saving the network.</Subtitle>
             </Header>
-            <Form onSubmit={submitCustomNetwork}>
-              <FormHeader><BackButton type="button" onClick={() => setStep('chain')}><ArrowLeft size={17} /></BackButton><FormContext><strong>Network details</strong><span>Stored only in this wallet profile</span></FormContext></FormHeader>
+            <Form onSubmit={(event) => void submitCustomNetwork(event)}>
+              <FormHeader><BackButton type="button" disabled={busy} onClick={() => setStep('chain')}><ArrowLeft size={17} /></BackButton><FormContext><strong>Network details</strong><span>Stored only in this wallet profile</span></FormContext></FormHeader>
               <FieldGrid>
                 <Field><span>Network name</span><Input value={customNetwork.name} placeholder="Network name" onChange={(event) => setCustomNetwork((current) => ({ ...current, name: event.target.value }))} autoFocus /></Field>
                 <Field><span>Native symbol</span><Input value={customNetwork.nativeSymbol} placeholder="ETH" onChange={(event) => setCustomNetwork((current) => ({ ...current, nativeSymbol: event.target.value }))} /></Field>
@@ -685,8 +740,11 @@ export function AddCoinModal({ onClose, onCatalog }: AddCoinModalProps): React.J
                 <Field data-wide="true"><span>RPC URL</span><Input value={customNetwork.rpcUrl} placeholder="https://…" onChange={(event) => setCustomNetwork((current) => ({ ...current, rpcUrl: event.target.value }))} /></Field>
                 <Field data-wide="true"><span>Explorer URL</span><Input value={customNetwork.explorerUrl} placeholder="https://…" onChange={(event) => setCustomNetwork((current) => ({ ...current, explorerUrl: event.target.value }))} /></Field>
               </FieldGrid>
-              <Note>Only root HTTPS origins are accepted. Paths, credentials, query parameters, and fragments are rejected because this catalog is public wallet state.</Note>
-              <SubmitButton type="submit" disabled={!customNetwork.name.trim() || !customNetwork.rpcUrl.trim() || !customNetwork.explorerUrl.trim() || customNetwork.chainId <= 0 || !customNetwork.nativeSymbol.trim()}>Continue</SubmitButton>
+              <Note>Only root HTTPS origins are accepted. Continue verifies and saves the chain, adds its native coin, and makes this network available here for adding ERC-20 tokens later.</Note>
+              {error && <ErrorBox role="alert">{error}</ErrorBox>}
+              <SubmitButton type="submit" disabled={busy || !customNetwork.name.trim() || !customNetwork.rpcUrl.trim() || !customNetwork.explorerUrl.trim() || customNetwork.chainId <= 0 || !customNetwork.nativeSymbol.trim()}>
+                {busy ? <><LoaderCircle size={16} data-spinning="true" />Checking network…</> : 'Continue'}
+              </SubmitButton>
             </Form>
           </>
         )}
@@ -714,7 +772,7 @@ export function AddCoinModal({ onClose, onCatalog }: AddCoinModalProps): React.J
           <Success>
             <SuccessIcon><Check size={27} strokeWidth={2} /></SuccessIcon>
             <Title>{addedSymbol} added</Title>
-            <Subtitle>The asset is now visible in this wallet profile.</Subtitle>
+            <Subtitle>The coin and network are now available in this wallet profile.</Subtitle>
           </Success>
         )}
       </Panel>

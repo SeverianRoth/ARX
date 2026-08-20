@@ -4,7 +4,12 @@ import type {
   WalletRuntimeStatus
 } from '../../../../shared/wallet'
 import type { WalletAssetCatalog } from '../../../../shared/assets'
-import { customAssetToWalletAsset, walletAssets } from './assets'
+import {
+  customAssetHostId,
+  customAssetNetwork,
+  customAssetToWalletAsset,
+  walletAssets
+} from './assets'
 import type {
   AssetId,
   AssetSort,
@@ -24,6 +29,7 @@ export interface WalletState {
   hiddenAssetIds: AssetId[]
   assetCatalogLoaded: boolean
   assetCatalogProfileId: string | null
+  customEvmNetworks: WalletAssetCatalog['customEvmNetworks']
   runtimeStatus: WalletRuntimeStatus | null
   runtimeLoading: boolean
   runtimeError: string | null
@@ -52,10 +58,32 @@ const initialState: WalletState = {
   hiddenAssetIds: [],
   assetCatalogLoaded: false,
   assetCatalogProfileId: null,
+  customEvmNetworks: [],
   runtimeStatus: null,
   runtimeLoading: true,
   runtimeError: null,
   portfolioRefreshing: false
+}
+
+function findAssetNetwork(
+  assets: readonly WalletAsset[],
+  assetId: AssetId,
+  networkId: NetworkId
+): { asset: WalletAsset; network: WalletAsset['networks'][number] } | undefined {
+  const direct = assets.find((candidate) => candidate.id === assetId)
+  const directNetwork = direct?.networks.find(
+    (candidate) => candidate.id === networkId
+  )
+  if (direct && directNetwork) return { asset: direct, network: directNetwork }
+
+  for (const asset of assets) {
+    const network = asset.networks.find(
+      (candidate) =>
+        candidate.id === networkId && candidate.customAsset?.id === assetId
+    )
+    if (network) return { asset, network }
+  }
+  return undefined
 }
 
 const walletSlice = createSlice({
@@ -85,20 +113,87 @@ const walletSlice = createSlice({
       state.onlyWithBalance = action.payload
     },
     applyAssetCatalog(state, action: PayloadAction<WalletAssetCatalog>) {
-      const builtInAssets = state.assets.filter((asset) => !asset.custom)
-      const customAssets = action.payload.customAssets.map((definition) => {
-        const current = state.assets.find((asset) => asset.id === definition.id)
-        if (!current) return customAssetToWalletAsset(definition)
+      const previousAssets = state.assets
+      const builtInAssets = structuredClone(walletAssets).map((template) => {
+        const current = previousAssets.find((asset) => asset.id === template.id)
         return {
-          ...customAssetToWalletAsset(definition),
-          price: current.price,
-          dayChange: current.dayChange,
-          lastUsedNetwork: current.lastUsedNetwork,
-          networks: current.networks.map((network) => ({ ...network }))
+          ...template,
+          price: current?.price ?? template.price,
+          dayChange: current?.dayChange ?? template.dayChange,
+          lastUsedNetwork: current?.lastUsedNetwork,
+          networks: template.networks.map((candidate) => {
+            const previous = current?.networks.find(
+              (network) => network.id === candidate.id
+            )
+            return previous
+              ? {
+                  ...candidate,
+                  balance: previous.balance,
+                  feeBalance: previous.feeBalance,
+                  transactions: previous.transactions.map((item) => ({ ...item }))
+                }
+              : candidate
+          })
         }
       })
+      const customAssets: WalletAsset[] = []
+      for (const definition of action.payload.customAssets) {
+        const hostId = customAssetHostId(definition)
+        const previousNetwork = previousAssets
+          .flatMap((asset) => asset.networks)
+          .find((network) => network.customAsset?.id === definition.id)
+        if (hostId) {
+          const host = builtInAssets.find((asset) => asset.id === hostId)
+          if (!host) continue
+          const added = customAssetNetwork(definition)
+          host.networks.push(
+            previousNetwork
+              ? {
+                  ...added,
+                  balance: previousNetwork.balance,
+                  feeBalance: previousNetwork.feeBalance,
+                  transactions: previousNetwork.transactions.map((item) => ({
+                    ...item
+                  }))
+                }
+              : added
+          )
+          continue
+        }
+
+        const projected = customAssetToWalletAsset(definition)
+        const current = previousAssets.find((asset) => asset.id === definition.id)
+        customAssets.push(
+          current
+            ? {
+                ...projected,
+                price: current.price,
+                dayChange: current.dayChange,
+                lastUsedNetwork: current.lastUsedNetwork,
+                networks: projected.networks.map((candidate) => {
+                  const previous = current.networks.find(
+                    (network) => network.id === candidate.id
+                  )
+                  return previous
+                    ? {
+                        ...candidate,
+                        balance: previous.balance,
+                        feeBalance: previous.feeBalance,
+                        transactions: previous.transactions.map((item) => ({
+                          ...item
+                        }))
+                      }
+                    : candidate
+                })
+              }
+            : projected
+        )
+      }
       state.assets = [...builtInAssets, ...customAssets]
       state.hiddenAssetIds = [...action.payload.hiddenAssetIds]
+      state.customEvmNetworks = action.payload.customEvmNetworks.map(
+        (network) => ({ ...network })
+      )
       state.assetCatalogLoaded = true
       state.assetCatalogProfileId = action.payload.profileId ?? null
       if (!state.assets.some((asset) => asset.id === state.selectedAssetId)) {
@@ -133,6 +228,7 @@ const walletSlice = createSlice({
       state.hiddenAssetIds = []
       state.assetCatalogLoaded = false
       state.assetCatalogProfileId = null
+      state.customEvmNetworks = []
       state.runtimeStatus = null
       state.runtimeLoading = true
       state.runtimeError = null
@@ -167,13 +263,13 @@ const walletSlice = createSlice({
         timestamp: string
       }>
     ) {
-      const asset = state.assets.find(
-        (candidate) => candidate.id === action.payload.assetId
+      const resolved = findAssetNetwork(
+        state.assets,
+        action.payload.assetId,
+        action.payload.networkId
       )
-      const network = asset?.networks.find(
-        (candidate) => candidate.id === action.payload.networkId
-      )
-      if (!asset || !network) return
+      if (!resolved) return
+      const { asset, network } = resolved
       const txid = action.payload.txid.toLowerCase()
       network.transactions = [
         {
@@ -217,13 +313,13 @@ const walletSlice = createSlice({
         return
       }
 
-      const spentAsset = state.assets.find(
-        (candidate) => candidate.id === action.payload.assetId
+      const spent = findAssetNetwork(
+        state.assets,
+        action.payload.assetId,
+        action.payload.networkId
       )
-      const spentNetwork = spentAsset?.networks.find(
-        (candidate) => candidate.id === action.payload.networkId
-      )
-      if (spentNetwork) {
+      if (spent) {
+        const spentNetwork = spent.network
         spentNetwork.balance = Math.max(0, spentNetwork.balance - amount)
         if (spentNetwork.feeBalance) {
           spentNetwork.feeBalance.balance = Math.max(
@@ -234,16 +330,15 @@ const walletSlice = createSlice({
       }
 
       if (action.payload.nativeAssetId) {
-        const nativeAsset = state.assets.find(
-          (candidate) => candidate.id === action.payload.nativeAssetId
+        const native = findAssetNetwork(
+          state.assets,
+          action.payload.nativeAssetId,
+          action.payload.networkId
         )
-        const nativeNetwork = nativeAsset?.networks.find(
-          (candidate) => candidate.id === action.payload.networkId
-        )
-        if (nativeNetwork) {
-          nativeNetwork.balance = Math.max(
+        if (native) {
+          native.network.balance = Math.max(
             0,
-            nativeNetwork.balance - feeAmount
+            native.network.balance - feeAmount
           )
         }
       }
@@ -262,13 +357,13 @@ const walletSlice = createSlice({
       }
 
       for (const snapshot of action.payload.networks) {
-        const asset = state.assets.find(
-          (candidate) => candidate.id === snapshot.assetId
+        const resolved = findAssetNetwork(
+          state.assets,
+          snapshot.assetId,
+          snapshot.networkId
         )
-        const network = asset?.networks.find(
-          (candidate) => candidate.id === snapshot.networkId
-        )
-        if (!asset || !network) continue
+        if (!resolved) continue
+        const { asset, network } = resolved
         if (!snapshot.error) {
           if (snapshot.priceUsd !== undefined) {
             asset.price = snapshot.priceUsd

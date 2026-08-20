@@ -29,7 +29,16 @@ describe('Windows portable packaging foundation', () => {
       join(process.cwd(), 'scripts', 'package-win-portable-hidden.ps1'),
       'utf8'
     )
+    const setupPackagingSource = readFileSync(
+      join(process.cwd(), 'scripts', 'package-win-setup-hidden.ps1'),
+      'utf8'
+    )
+    const cleanupSource = readFileSync(
+      join(process.cwd(), 'scripts', 'clean-rebuildable-artifacts.mjs'),
+      'utf8'
+    )
     expect(packagingSource).toContain('Verified ARX is closed before portable build.')
+    expect(packagingSource).toContain('catch [InvalidOperationException]')
     expect(packagingSource).toContain("'portable-prepare-proxy'")
     expect(packagingSource).toContain("'portable-typecheck'")
     expect(packagingSource).toContain("'portable-electron-builder'")
@@ -42,6 +51,17 @@ describe('Windows portable packaging foundation', () => {
       packagingSource.indexOf('Verified ARX is closed before portable build.')
     ).toBeLessThan(
       packagingSource.indexOf("'ARX First Run Portable * Data'")
+    )
+    expect(setupPackagingSource).toContain("'ARX First Run Portable * Data'")
+    expect(setupPackagingSource).toContain("'.local\\portable-archive'")
+    expect(setupPackagingSource).toContain(
+      'Preserved existing isolated first-run data'
+    )
+    expect(
+      setupPackagingSource.indexOf("'ARX First Run Portable * Data'")
+    ).toBeLessThan(setupPackagingSource.indexOf("'setup-clean-dist'"))
+    expect(cleanupSource).toContain(
+      'Refusing to remove dist while isolated first-run data exists'
     )
   })
 

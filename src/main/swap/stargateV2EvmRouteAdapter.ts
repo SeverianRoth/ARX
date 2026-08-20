@@ -253,6 +253,7 @@ export class StargateV2EvmRouteAdapter implements CrossChainRouteAdapter {
                   intents: [],
                   totalGasLimit: 0n
                 }
+            const runtime = getDirectEvmSwapRuntime(sourceAsset.networkId)
             const [sourceGas, feeData, blockNumber] = await Promise.all([
               estimateSourceGas(
                 sourceProvider,
@@ -262,7 +263,10 @@ export class StargateV2EvmRouteAdapter implements CrossChainRouteAdapter {
               sourceProvider.getFeeData(),
               sourceProvider.getBlockNumber()
             ])
-            const expectedGasPrice = expectedEvmGasPrice(feeData)
+            const expectedGasPrice = expectedEvmGasPrice(
+              feeData,
+              runtime.transactionEnvelope
+            )
             const gasPrice = maximumEvmGasPrice(feeData)
             const totalGas = sourceGas.gas + authorization.totalGasLimit
             const expiresAt = new Date(Date.now() + QUOTE_TTL_MS).toISOString()
@@ -278,7 +282,6 @@ export class StargateV2EvmRouteAdapter implements CrossChainRouteAdapter {
               transaction: protocol.transaction,
               quoteDeadline: expiresAt
             })
-            const runtime = getDirectEvmSwapRuntime(sourceAsset.networkId)
             const providerFeeBasisPoints = lossBasisPoints(
               amountInAtomic - protocol.arxFeeAtomic,
               sourceAsset.decimals,

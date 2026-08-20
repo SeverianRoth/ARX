@@ -616,6 +616,8 @@ export function customAssetMarketKey(
 
   let identifier: string | undefined
   switch (asset.protocol) {
+    case 'evm-native':
+      return undefined
     case 'evm-erc20':
     case 'tron-trc20':
       identifier = asset.metadata.contractAddress
@@ -813,7 +815,9 @@ export class PortfolioService {
         (await (await this.#registry).getAdapter(customAssetChainId(asset)))
       const account =
         accountOverride ??
-        (asset.protocol === 'evm-erc20' || asset.protocol === 'solana-spl'
+        (asset.protocol === 'evm-native' ||
+        asset.protocol === 'evm-erc20' ||
+        asset.protocol === 'solana-spl'
           ? walletChainAccount(
               profile,
               asset.networkId as WalletNetworkId

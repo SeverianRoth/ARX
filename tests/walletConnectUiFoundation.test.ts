@@ -28,13 +28,14 @@ describe('WalletConnect Settings-only UI boundary', () => {
     for (const source of forbiddenSurfaces) expect(source).not.toContain('WalletConnect')
   })
 
-  it('uses only the ARX modal approval surface and explicitly excludes 0zk', async () => {
+  it('uses only the styled ARX modal approval surface', async () => {
     const source = await readFile(
       join(ROOT, 'src/renderer/src/components/WalletConnectSettings.tsx'),
       'utf8'
     )
     expect(source).toContain('role="dialog"')
-    expect(source).toContain('never exposes Anonymous 0zk')
+    expect(source).toContain('Connect these public accounts')
+    expect(source).toContain('Reviewed')
     expect(source).not.toContain('showMessageBox')
     expect(source).not.toContain('window.confirm')
     expect(source).not.toContain('<img')

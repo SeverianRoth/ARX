@@ -38,7 +38,7 @@ const FUNGIBLE_ASSET_PAYLOAD_BCS =
   '0x0200000000000000000000000000000000000000000000000000000000000000010d6170746f735f6163636f756e74187472616e736665725f66756e6769626c655f6173736574730003202ebb2ccac5e027a87fa0e2e5f656a3a4238d6a48d93ec9b610d570fc0aa0df122007968dab936c1bad187c60ce4082f307d030d780e91e694ae03aef16aba73f300800e1f50500000000'
 
 describe('Aptos codec and pinned differential vectors', () => {
-  it('matches independent authentication-key reference vectors', () => {
+  it('matches independent Wallet Core and OneKey authentication-key vectors', () => {
     const vectors = [
       {
         publicKey:

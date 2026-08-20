@@ -18,6 +18,8 @@ import {
 } from '../src/renderer/src/features/wallet/walletMath'
 import { shouldShowImmediatePending } from '../src/renderer/src/features/wallet/transactionPolicy'
 import { formatTokenAmount } from '../src/renderer/src/features/wallet/format'
+import { createCustomEvmNativeAsset } from '../src/main/wallet/customAssets'
+import type { CustomEvmNetworkDefinition } from '../src/shared/assets'
 
 describe('wallet network selection', () => {
   it('prefers the latest-used network even when another network has more balance', () => {
@@ -220,6 +222,78 @@ describe('wallet balance aggregation', () => {
     const custom = state.assets.find((asset) => asset.id === customId)
     expect(custom?.price).toBe(0.9995)
     expect(getAssetFiatBalance(custom!)).toBeCloseTo(99.840055)
+  })
+
+  it('merges an ETH-native custom chain into ETH and routes its custom balance updates', () => {
+    const network: CustomEvmNetworkDefinition = {
+      id: 'custom-evm-111111111111111111111111',
+      name: 'Custom Rollup',
+      rpcUrl: 'https://rpc.example.com',
+      chainId: 1_337,
+      nativeSymbol: 'ETH',
+      explorerUrl: 'https://explorer.example.com',
+      supportsEip1559: true,
+      createdAt: '2030-01-01T00:00:00.000Z'
+    }
+    const native = createCustomEvmNativeAsset(network)
+    let state = walletReducer(
+      undefined,
+      applyAssetCatalog({
+        version: 1,
+        profileId: 'a'.repeat(24),
+        hiddenAssetIds: [],
+        customAssets: [native],
+        customEvmNetworks: [network]
+      })
+    )
+    const eth = state.assets.find((asset) => asset.id === 'eth')!
+    expect(state.assets.some((asset) => asset.id === native.id)).toBe(false)
+    expect(
+      eth.networks.find((candidate) => candidate.id === network.id)
+    ).toMatchObject({
+      name: network.name,
+      customAsset: { id: native.id, protocol: 'evm-native' }
+    })
+    expect(state.customEvmNetworks).toEqual([network])
+
+    state = walletReducer(
+      state,
+      applyPortfolioSnapshot({
+        updatedAt: '2030-01-01T00:00:01.000Z',
+        market: [],
+        networks: [
+          {
+            assetId: native.id,
+            networkId: network.id,
+            balance: '0.5',
+            activity: [],
+            activityComplete: false,
+            updatedAt: '2030-01-01T00:00:01.000Z'
+          }
+        ]
+      })
+    )
+    expect(
+      state.assets
+        .find((asset) => asset.id === 'eth')
+        ?.networks.find((candidate) => candidate.id === network.id)?.balance
+    ).toBe(0.5)
+
+    state = walletReducer(
+      state,
+      applyLocalEvmBroadcastSpend({
+        assetId: native.id,
+        networkId: network.id,
+        amount: '0.1',
+        feeAmount: '0.001',
+        nativeAssetId: native.id
+      })
+    )
+    expect(
+      state.assets
+        .find((asset) => asset.id === 'eth')
+        ?.networks.find((candidate) => candidate.id === network.id)?.balance
+    ).toBeCloseTo(0.399, 12)
   })
 
   it('shows a multichain asset total in the asset list model', () => {

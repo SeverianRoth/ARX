@@ -23,8 +23,9 @@ Release changes are recorded in [CHANGELOG.md](./CHANGELOG.md).
   shown before confirmation.
 - Use optional privacy-focused wallets and assets, including 0zk private
   balances, Monero, and shielded or unshielded Zcash.
-- Connect EVM dApps through WalletConnect with an ARX review before every
-  transaction or signature.
+- Connect dApps through WalletConnect using profile-bound public accounts.
+  Actionable EVM, Solana, and Bitcoin-family requests receive an ARX review
+  before every transaction or signature.
 - Route wallet traffic through a configured proxy, the current Windows VPN
   route, or a direct connection.
 

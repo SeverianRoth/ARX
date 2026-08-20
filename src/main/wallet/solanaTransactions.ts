@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto'
+
 import bs58 from 'bs58'
 import {
   ComputeBudgetProgram,
@@ -7,8 +9,11 @@ import {
   type ParsedAccountData,
   PublicKey,
   SystemProgram,
-  Transaction
+  Transaction,
+  VersionedTransaction,
+  type VersionedMessage
 } from '@solana/web3.js'
+import nacl from 'tweetnacl'
 
 import type {
   SolanaWalletNetworkId,
@@ -62,6 +67,16 @@ const SOLANA_DECIMALS = 9
 const SOLANA_MAX_COMPUTE_UNITS = 1_400_000
 const SOLANA_MAX_PRIORITY_MICROLAMPORTS = 1_000_000
 const U64_MAX = 0xffff_ffff_ffff_ffffn
+export const SOLANA_WALLETCONNECT_SIGNING_FORMAT =
+  'solana.walletconnect-transaction-v1'
+export const SOLANA_WALLETCONNECT_SIGNED_FORMAT =
+  'solana.walletconnect-signed-transaction-v1'
+
+export interface SolanaWalletConnectTransactionDraft {
+  readonly serializedTransaction: Uint8Array
+  readonly expectedSigner: string
+  readonly broadcast: boolean
+}
 
 interface SolanaAccountMetadata extends JsonObject {
   accountIndex: number
@@ -761,15 +776,321 @@ async function prepareSolanaSweep(
   )
 }
 
+function versionedStaticAccountKeys(
+  message: VersionedMessage
+): readonly PublicKey[] {
+  return message.version === 'legacy'
+    ? message.accountKeys
+    : message.staticAccountKeys
+}
+
+function versionedCompiledInstructions(
+  message: VersionedMessage
+): readonly { programIdIndex: number }[] {
+  return message.version === 'legacy'
+    ? message.instructions
+    : message.compiledInstructions
+}
+
+function isZeroSignature(signature: Uint8Array): boolean {
+  return signature.every((byte) => byte === 0)
+}
+
+function assertWalletConnectSolanaEnvelope(
+  transaction: VersionedTransaction,
+  serialized: Uint8Array,
+  expectedSigner: string
+): { signerIndex: number; staticKeys: readonly PublicKey[] } {
+  if (
+    serialized.byteLength === 0 ||
+    serialized.byteLength > 1_232 ||
+    !Buffer.from(transaction.serialize()).equals(Buffer.from(serialized))
+  ) {
+    throw new ChainAdapterError(
+      'verification_failed',
+      'WalletConnect Solana transaction is not a canonical wire transaction'
+    )
+  }
+  const staticKeys = versionedStaticAccountKeys(transaction.message)
+  const requiredSigners = transaction.message.header.numRequiredSignatures
+  if (
+    requiredSigners < 1 ||
+    requiredSigners > staticKeys.length ||
+    transaction.signatures.length !== requiredSigners
+  ) {
+    throw new ChainAdapterError(
+      'verification_failed',
+      'WalletConnect Solana signer metadata is malformed'
+    )
+  }
+  const signerIndex = staticKeys
+    .slice(0, requiredSigners)
+    .findIndex((key) => key.toBase58() === expectedSigner)
+  if (signerIndex < 0) {
+    throw new ChainAdapterError(
+      'verification_failed',
+      'The bound Solana account is not a required transaction signer'
+    )
+  }
+  if (!isZeroSignature(transaction.signatures[signerIndex])) {
+    throw new ChainAdapterError(
+      'verification_failed',
+      'The dApp supplied a pre-existing signature for the ARX Solana account'
+    )
+  }
+  return { signerIndex, staticKeys }
+}
+
+export async function prepareSolanaWalletConnectTransaction(
+  context: ChainAdapterContext,
+  draft: SolanaWalletConnectTransactionDraft,
+  signingKey: SigningKeyReference
+): Promise<PreparedTransaction> {
+  const expectedSigner = parsePublicKey(
+    draft.expectedSigner,
+    'WalletConnect signer'
+  ).toBase58()
+  let transaction: VersionedTransaction
+  try {
+    transaction = VersionedTransaction.deserialize(
+      Uint8Array.from(draft.serializedTransaction)
+    )
+  } catch (cause) {
+    throw new ChainAdapterError(
+      'invalid_request',
+      'WalletConnect supplied an invalid Solana transaction',
+      { cause }
+    )
+  }
+  const { staticKeys } = assertWalletConnectSolanaEnvelope(
+    transaction,
+    draft.serializedTransaction,
+    expectedSigner
+  )
+  const instructions = versionedCompiledInstructions(transaction.message)
+  if (instructions.length === 0 || instructions.length > 128) {
+    throw new ChainAdapterError(
+      'invalid_request',
+      'WalletConnect Solana transaction has an invalid instruction count'
+    )
+  }
+  const programIds = [...new Set(
+    instructions.map((instruction) => {
+      const program = staticKeys[instruction.programIdIndex]
+      if (!program) {
+        throw new ChainAdapterError(
+          'verification_failed',
+          'WalletConnect Solana instruction has an invalid program index'
+        )
+      }
+      return program.toBase58()
+    })
+  )]
+  const connection = createSolanaConnection(
+    legacyNetworkTransport(context.transport, 'rpc'),
+    'solana'
+  )
+  const [feeResult, balance] = await Promise.all([
+    connection.getFeeForMessage(transaction.message, 'confirmed'),
+    connection.getBalance(new PublicKey(expectedSigner), 'confirmed')
+  ])
+  if (feeResult.value === null) {
+    throw new ChainAdapterError(
+      'fee_unavailable',
+      'Solana did not provide a fee for the WalletConnect transaction'
+    )
+  }
+  const feeLamports = exactRpcInteger(
+    feeResult.value,
+    'WalletConnect transaction fee'
+  )
+  const signerBalance = exactRpcInteger(balance, 'signer balance')
+  const simulation = await connection.simulateTransaction(transaction, {
+    commitment: 'confirmed',
+    sigVerify: false,
+    replaceRecentBlockhash: false,
+    accounts: {
+      encoding: 'base64',
+      addresses: [expectedSigner]
+    },
+    innerInstructions: true
+  })
+  if (simulation.value.err) {
+    throw new ChainAdapterError(
+      'verification_failed',
+      'WalletConnect Solana transaction simulation failed',
+      {
+        diagnostic: JSON.stringify(simulation.value.err).slice(0, 512)
+      }
+    )
+  }
+  const simulatedSigner = simulation.value.accounts?.[0]
+  if (!simulatedSigner) {
+    throw new ChainAdapterError(
+      'verification_failed',
+      'Solana simulation omitted the bound signer account'
+    )
+  }
+  const postBalance = exactRpcInteger(
+    simulatedSigner.lamports,
+    'simulated signer balance'
+  )
+  const totalDebit = signerBalance > postBalance
+    ? signerBalance - postBalance
+    : 0n
+  if (totalDebit > signerBalance || signerBalance < feeLamports) {
+    throw new ChainAdapterError(
+      'insufficient_balance',
+      'The Solana account cannot cover the WalletConnect transaction fee'
+    )
+  }
+  const valueDebit = totalDebit > feeLamports
+    ? totalDebit - feeLamports
+    : 0n
+  const messageBytes = transaction.message.serialize()
+  const payloadHash = createHash('sha256')
+    .update(draft.serializedTransaction)
+    .digest('hex')
+  const now = context.now()
+  return createPreparedTransaction({
+    chainId: 'solana',
+    networkId: 'solana',
+    operation: 'send',
+    createdAtMs: now,
+    expiresAtMs: now + SOLANA_PREVIEW_TTL_MS,
+    intent: {
+      from: expectedSigner,
+      to: programIds.length === 1 ? programIds[0] : 'Multiple Solana programs',
+      assetId: 'sol',
+      amountAtomic: valueDebit.toString(),
+      fee: {
+        assetId: 'sol',
+        amountAtomic: feeLamports.toString(),
+        maximum: true
+      },
+      warnings: [
+        `Programs: ${programIds.join(', ')}.`,
+        `Instructions: ${instructions.length}; message SHA-256: ${createHash('sha256').update(messageBytes).digest('hex')}.`,
+        `Wire transaction SHA-256: ${payloadHash}.`,
+        'ARX simulated the exact transaction, but unknown program effects must be verified from the listed program IDs.',
+        ...(draft.broadcast
+          ? ['Approval signs and submits the transaction through ARX.']
+          : ['Approval signs only; the dApp receives the signed transaction bytes.'])
+      ]
+    },
+    signing: {
+      engine: 'chain-native',
+      format: SOLANA_WALLETCONNECT_SIGNING_FORMAT,
+      signedFormat: SOLANA_WALLETCONNECT_SIGNED_FORMAT,
+      key: signingKey,
+      payload: Uint8Array.from(draft.serializedTransaction)
+    },
+    chainData: {
+      recentBlockhash: transaction.message.recentBlockhash,
+      programIds,
+      instructionCount: instructions.length,
+      messageHash: createHash('sha256').update(messageBytes).digest('hex'),
+      transactionHash: payloadHash,
+      broadcast: draft.broadcast,
+      presentation: {
+        assetDecimals: SOLANA_DECIMALS,
+        feeDecimals: SOLANA_DECIMALS,
+        feeSymbol: 'SOL'
+      }
+    }
+  })
+}
+
 export function signSolanaPreparedTransaction(
   prepared: PreparedTransaction,
   secret: Uint8Array
 ): SignedTransaction {
-  if (
-    prepared.chainId !== 'solana' ||
-    prepared.signing.format !== 'solana.legacy-message'
-  ) {
+  if (prepared.chainId !== 'solana') {
     throw new ChainAdapterError('chain_mismatch', 'Expected a Solana message')
+  }
+  if (prepared.signing.format === SOLANA_WALLETCONNECT_SIGNING_FORMAT) {
+    let transaction: VersionedTransaction
+    try {
+      transaction = VersionedTransaction.deserialize(prepared.signing.payload)
+    } catch (cause) {
+      throw new ChainAdapterError(
+        'verification_failed',
+        'The reviewed WalletConnect Solana transaction is malformed',
+        { cause }
+      )
+    }
+    const { signerIndex, staticKeys } = assertWalletConnectSolanaEnvelope(
+      transaction,
+      prepared.signing.payload,
+      prepared.intent.from
+    )
+    const signer = keypairFromSolanaSecret(secret)
+    try {
+      if (
+        signer.publicKey.toBase58() !== prepared.intent.from ||
+        staticKeys[signerIndex]?.toBase58() !== prepared.intent.from
+      ) {
+        throw new ChainAdapterError(
+          'verification_failed',
+          'Solana signing key does not match the reviewed WalletConnect signer'
+        )
+      }
+      const originalSignatures = transaction.signatures.map((signature) =>
+        Uint8Array.from(signature)
+      )
+      transaction.sign([signer])
+      const message = transaction.message.serialize()
+      const signature = transaction.signatures[signerIndex]
+      if (
+        !signature ||
+        isZeroSignature(signature) ||
+        !nacl.sign.detached.verify(
+          message,
+          signature,
+          signer.publicKey.toBytes()
+        )
+      ) {
+        throw new ChainAdapterError(
+          'signing_failed',
+          'Solana WalletConnect transaction did not produce a valid signature'
+        )
+      }
+      for (let index = 0; index < transaction.signatures.length; index += 1) {
+        if (index === signerIndex) continue
+        if (
+          !Buffer.from(transaction.signatures[index]).equals(
+            Buffer.from(originalSignatures[index])
+          )
+        ) {
+          throw new ChainAdapterError(
+            'verification_failed',
+            'Solana signing modified another transaction signer'
+          )
+        }
+      }
+      const firstSignature = transaction.signatures[0]
+      return {
+        chainId: prepared.chainId,
+        networkId: prepared.networkId,
+        preparedCommitment: prepared.commitment,
+        signingPayloadHash: prepared.signing.payloadHash,
+        format: prepared.signing.signedFormat,
+        encoded: transaction.serialize(),
+        ...(
+          firstSignature && !isZeroSignature(firstSignature)
+            ? { transactionId: bs58.encode(firstSignature) }
+            : {}
+        )
+      }
+    } finally {
+      signer.secretKey.fill(0)
+    }
+  }
+  if (prepared.signing.format !== 'solana.legacy-message') {
+    throw new ChainAdapterError(
+      'verification_failed',
+      'Unsupported Solana signing payload format'
+    )
   }
   const message = Message.from(prepared.signing.payload)
   const transaction = Transaction.populate(message)
@@ -835,36 +1156,121 @@ async function broadcastSolana(
     legacyNetworkTransport(context.transport, 'broadcast'),
     verified.prepared.networkId as SolanaWalletNetworkId
   )
-  const transaction = Transaction.from(verified.signed.encoded)
+  let expectedSignature: string
   if (
-    !Buffer.from(transaction.serializeMessage()).equals(
-      Buffer.from(verified.prepared.signing.payload)
-    ) ||
-    !transaction.signature ||
-    !transaction.verifySignatures()
+    verified.prepared.signing.format ===
+    SOLANA_WALLETCONNECT_SIGNING_FORMAT
   ) {
-    throw new ChainAdapterError(
-      'verification_failed',
-      'Signed Solana transaction does not match its previewed message'
+    let original: VersionedTransaction
+    let signed: VersionedTransaction
+    try {
+      original = VersionedTransaction.deserialize(
+        verified.prepared.signing.payload
+      )
+      signed = VersionedTransaction.deserialize(verified.signed.encoded)
+    } catch (cause) {
+      throw new ChainAdapterError(
+        'verification_failed',
+        'Signed WalletConnect Solana transaction is malformed',
+        { cause }
+      )
+    }
+    const { signerIndex, staticKeys } = assertWalletConnectSolanaEnvelope(
+      original,
+      verified.prepared.signing.payload,
+      verified.prepared.intent.from
     )
-  }
-  const expectedSignature = bs58.encode(transaction.signature)
-  if (expectedSignature !== verified.signed.transactionId) {
-    throw new ChainAdapterError(
-      'verification_failed',
-      'Signed Solana transaction signature does not match its bytes'
+    if (
+      !Buffer.from(signed.message.serialize()).equals(
+        Buffer.from(original.message.serialize())
+      ) ||
+      signed.signatures.length !== original.signatures.length
+    ) {
+      throw new ChainAdapterError(
+        'verification_failed',
+        'Signed Solana transaction does not match its reviewed message'
+      )
+    }
+    for (let index = 0; index < signed.signatures.length; index += 1) {
+      const signature = signed.signatures[index]
+      const signerKey = staticKeys[index]
+      if (!signature || !signerKey || isZeroSignature(signature)) {
+        throw new ChainAdapterError(
+          'verification_failed',
+          'WalletConnect Solana transaction is missing a required signature'
+        )
+      }
+      if (
+        index !== signerIndex &&
+        !Buffer.from(signature).equals(Buffer.from(original.signatures[index]))
+      ) {
+        throw new ChainAdapterError(
+          'verification_failed',
+          'WalletConnect Solana signing changed another signer'
+        )
+      }
+      if (
+        !nacl.sign.detached.verify(
+          signed.message.serialize(),
+          signature,
+          signerKey.toBytes()
+        )
+      ) {
+        throw new ChainAdapterError(
+          'verification_failed',
+          'WalletConnect Solana transaction contains an invalid signature'
+        )
+      }
+    }
+    expectedSignature = bs58.encode(signed.signatures[0])
+    if (expectedSignature !== verified.signed.transactionId) {
+      throw new ChainAdapterError(
+        'verification_failed',
+        'Signed Solana transaction signature does not match its bytes'
+      )
+    }
+    const validity = await connection.isBlockhashValid(
+      signed.message.recentBlockhash,
+      { commitment: 'confirmed' }
     )
-  }
-  const lastValidBlockHeight = preparedLastValidBlockHeight(verified.prepared)
-  const blockHeight = safeRpcHeight(
-    await connection.getBlockHeight('confirmed'),
-    'block height'
-  )
-  if (blockHeight > lastValidBlockHeight) {
-    throw new ChainAdapterError(
-      'stale_state',
-      'The prepared Solana blockhash has expired'
+    if (!validity.value) {
+      throw new ChainAdapterError(
+        'stale_state',
+        'The WalletConnect Solana transaction blockhash has expired'
+      )
+    }
+  } else {
+    const transaction = Transaction.from(verified.signed.encoded)
+    if (
+      !Buffer.from(transaction.serializeMessage()).equals(
+        Buffer.from(verified.prepared.signing.payload)
+      ) ||
+      !transaction.signature ||
+      !transaction.verifySignatures()
+    ) {
+      throw new ChainAdapterError(
+        'verification_failed',
+        'Signed Solana transaction does not match its previewed message'
+      )
+    }
+    expectedSignature = bs58.encode(transaction.signature)
+    if (expectedSignature !== verified.signed.transactionId) {
+      throw new ChainAdapterError(
+        'verification_failed',
+        'Signed Solana transaction signature does not match its bytes'
+      )
+    }
+    const lastValidBlockHeight = preparedLastValidBlockHeight(verified.prepared)
+    const blockHeight = safeRpcHeight(
+      await connection.getBlockHeight('confirmed'),
+      'block height'
     )
+    if (blockHeight > lastValidBlockHeight) {
+      throw new ChainAdapterError(
+        'stale_state',
+        'The prepared Solana blockhash has expired'
+      )
+    }
   }
   try {
     const signature = await connection.sendRawTransaction(

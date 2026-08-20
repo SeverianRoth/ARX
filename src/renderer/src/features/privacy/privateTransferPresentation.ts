@@ -3,7 +3,8 @@ import type {
   AnonymousFundingStage,
   AnonymousPrivateOperation,
   AnonymousPrivateOperationStage,
-  AnonymousRailgunBucketBalances
+  AnonymousRailgunBucketBalances,
+  AnonymousRailgunStatus
 } from '../../../../shared/privacy'
 
 const STAGE_LABELS: Readonly<Record<AnonymousFundingStage, string>> = {
@@ -78,6 +79,47 @@ const PRIVATE_OPERATION_STAGE_PROGRESS: Readonly<
 // POI_SHIELD_PENDING_SEC. Keep this presentation timer pinned to the reused
 // protocol constant; spendability is still decided only by worker state.
 export const RAILGUN_POI_SHIELD_PENDING_SECONDS = 60 * 60
+
+export function privateHistoryCanLoad(
+  status: AnonymousRailgunStatus | null
+): boolean {
+  return status?.phase === 'ready' && status.balancesLoaded
+}
+
+export function privateScanLabel(status: AnonymousRailgunStatus): string {
+  if (status.phase === 'ready') return 'Ready'
+  if (
+    status.scan.utxoStatus === 'Incomplete' ||
+    status.scan.txidStatus === 'Incomplete'
+  ) {
+    return 'Sync incomplete'
+  }
+  const activeProgress =
+    status.scan.utxoStatus === 'Complete' &&
+    status.scan.txidStatus !== 'Complete'
+      ? status.scan.txidProgress
+      : Math.max(status.scan.utxoProgress, status.scan.txidProgress)
+  const progress = Math.round(Math.min(1, activeProgress) * 100)
+  if (!status.initialized || !status.networkReady || progress < 10) {
+    return 'Starting…'
+  }
+  if (status.scan.utxoStatus !== 'Complete' && progress <= 10) {
+    return 'Downloading history…'
+  }
+  if (
+    status.scan.utxoStatus === 'Complete' &&
+    status.scan.txidStatus !== 'Complete'
+  ) {
+    return `Verifying ${progress}%`
+  }
+  if (
+    status.scan.utxoStatus === 'Complete' &&
+    status.scan.txidStatus === 'Complete'
+  ) {
+    return 'Finishing…'
+  }
+  return `${progress}%`
+}
 
 function parseAtomic(value: string): bigint {
   if (!/^\d+$/u.test(value)) return 0n

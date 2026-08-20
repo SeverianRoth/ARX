@@ -122,6 +122,46 @@ if ($runningArx.Count -gt 0) {
 }
 Write-Output 'Verified ARX is closed before packaging.'
 
+$distDirectory = Join-Path $projectDirectory 'dist'
+$existingFirstRunDataDirectories = @(
+  Get-ChildItem `
+    -LiteralPath $distDirectory `
+    -Directory `
+    -Filter 'ARX First Run Portable * Data' `
+    -ErrorAction SilentlyContinue
+)
+foreach ($existingFirstRunDataDirectory in $existingFirstRunDataDirectories) {
+  $artifactBaseName = $existingFirstRunDataDirectory.Name.Substring(
+    0,
+    $existingFirstRunDataDirectory.Name.Length - ' Data'.Length
+  )
+  $existingFirstRunArtifact = Join-Path $distDirectory "$artifactBaseName.exe"
+  $archiveVersion = $artifactBaseName.Substring(
+    'ARX First Run Portable '.Length
+  )
+  $archiveDirectory = Join-Path (
+    Join-Path $projectDirectory '.local\portable-archive'
+  ) $archiveVersion
+  $archivedData = Join-Path $archiveDirectory $existingFirstRunDataDirectory.Name
+  $archivedArtifact = Join-Path $archiveDirectory "$artifactBaseName.exe"
+  if (
+    (Test-Path -LiteralPath $archivedData) -or
+    (Test-Path -LiteralPath $archivedArtifact)
+  ) {
+    throw "The first-run portable archive already exists: $archiveDirectory"
+  }
+  New-Item -ItemType Directory -Force -Path $archiveDirectory | Out-Null
+  if (Test-Path -LiteralPath $existingFirstRunArtifact -PathType Leaf) {
+    Move-Item `
+      -LiteralPath $existingFirstRunArtifact `
+      -Destination $archivedArtifact
+  }
+  Move-Item `
+    -LiteralPath $existingFirstRunDataDirectory.FullName `
+    -Destination $archivedData
+  Write-Output "Preserved existing isolated first-run data: $archivedData"
+}
+
 New-Item -ItemType Directory -Force -Path $logDirectory | Out-Null
 New-Item -ItemType Directory -Force -Path $builderCacheDirectory | Out-Null
 New-Item -ItemType Directory -Force -Path $releaseDirectory | Out-Null

@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto'
 
+import bs58 from 'bs58'
 import {
   getAddress,
   getBytes,
@@ -21,9 +22,15 @@ import type {
 import { z } from 'zod'
 
 import type {
+  WalletAssetId,
+  WalletNetworkId,
   OperationalWalletProfileKind,
   WalletTransactionPreview
 } from '../../shared/wallet'
+import type {
+  CustomEvmNetworkDefinition,
+  CustomEvmNetworkId
+} from '../../shared/assets'
 import type {
   WalletConnectPeer,
   WalletConnectPendingRequest,
@@ -47,6 +54,12 @@ import {
   type InstalledWalletConnectNetworkBoundary
 } from './walletConnectNetwork'
 import type { WalletConnectSecureStorage } from './walletConnectStorage'
+import {
+  getWalletConnectBuiltInChain,
+  WALLETCONNECT_BUILT_IN_CHAINS,
+  walletConnectChainsForNamespace,
+  type WalletConnectBuiltInChain
+} from './walletConnectChains'
 
 const WALLETCONNECT_PROJECT_ID = 'de9b0dbe49de16d02f336df6f31d8368'
 const SERVICE_STORAGE_KEY = 'arx:walletconnect:service-state:v1'
@@ -70,11 +83,21 @@ const SUPPORTED_METHODS = Object.freeze([
 ])
 const SUPPORTED_EVENTS = Object.freeze(['accountsChanged', 'chainChanged'])
 
+const boundAccountSchema = z
+  .object({
+    chainId: z.string().min(3).max(128),
+    networkId: z.string().min(1).max(128),
+    networkName: z.string().min(1).max(120),
+    address: z.string().min(1).max(512)
+  })
+  .strict()
+
 const bindingSchema = z
   .object({
     profile: z.enum(['main', 'agent', 'anonymous']),
     profileId: z.string().min(1).max(256),
-    account: z.string().regex(/^0x[a-fA-F0-9]{40}$/u)
+    account: z.string().regex(/^0x[a-fA-F0-9]{40}$/u),
+    accounts: z.record(z.string().min(3).max(128), boundAccountSchema).optional()
   })
   .strict()
 
@@ -90,11 +113,30 @@ const peerSchema = z
   })
   .strict()
 
+type WalletConnectJson =
+  | null
+  | string
+  | number
+  | boolean
+  | WalletConnectJson[]
+  | { [key: string]: WalletConnectJson }
+
+const walletConnectJsonSchema: z.ZodType<WalletConnectJson> = z.lazy(() =>
+  z.union([
+    z.null(),
+    z.string().max(2 * 1024 * 1024),
+    z.number().finite(),
+    z.boolean(),
+    z.array(walletConnectJsonSchema).max(256),
+    z.record(z.string().max(128), walletConnectJsonSchema)
+  ])
+)
+
 const completedRequestSchema = z
   .object({
     topic: z.string().regex(/^[a-fA-F0-9]{64}$/u),
     requestId: z.number().int().nonnegative().safe(),
-    result: z.union([z.string(), z.null()]),
+    result: walletConnectJsonSchema,
     completedAt: z.string().datetime()
   })
   .strict()
@@ -109,14 +151,23 @@ const serviceStateSchema = z
   })
   .strict()
 
-interface StoredBinding extends WalletConnectProfileBinding {
+type StoredBinding = Omit<WalletConnectProfileBinding, 'accounts'> & {
   profileId: string
+  accounts: Record<
+    string,
+    {
+      chainId: string
+      networkId: string
+      networkName: string
+      address: string
+    }
+  >
 }
 
 interface StoredCompletion {
   topic: string
   requestId: number
-  result: string | null
+  result: WalletConnectJson
   completedAt: string
 }
 
@@ -163,13 +214,64 @@ interface InternalRequestBase {
   id: number
   topic: string
   chainId: string
-  networkId: WalletIntegratedEvmNetworkId
+  networkId: WalletNetworkId | CustomEvmNetworkId
   networkName: string
+  customNetwork?: CustomEvmNetworkDefinition
   method: string
   receivedAt: string
   expiresAt: string
   peer: WalletConnectPeer
   binding: StoredBinding
+}
+
+interface ParsedChainMessage {
+  payload: Uint8Array
+  presentation: {
+    encoding: 'text' | 'hex' | 'base58' | 'base64'
+    display: string
+    bytes: number
+    payloadHash: string
+  }
+}
+
+type InternalChainTransactionAction =
+  | {
+      type: 'bip122-send-transfer'
+      assetId: Extract<WalletAssetId, 'btc' | 'doge' | 'ltc' | 'bch'>
+      networkId: Extract<
+        WalletNetworkId,
+        | 'bitcoin-taproot'
+        | 'dogecoin-mainnet'
+        | 'litecoin-mainnet'
+        | 'bitcoin-cash-mainnet'
+      >
+      recipientAddress: string
+      amountAtomic: string
+      memo?: string
+    }
+  | {
+      type: 'solana-transaction'
+      serializedTransaction: Uint8Array
+      expectedSigner: string
+      broadcast: boolean
+    }
+
+interface InternalChainTransactionRequest extends InternalRequestBase {
+  kind: 'chain-transaction'
+  transaction: {
+    summary: string
+    details: string[]
+    payloadHash: string
+  }
+  action: InternalChainTransactionAction
+  preview?: WalletTransactionPreview
+  previewError?: string
+}
+
+interface InternalChainMessageRequest extends InternalRequestBase {
+  kind: 'chain-message'
+  message: ParsedChainMessage
+  signer: string
 }
 
 interface InternalTransactionRequest extends InternalRequestBase {
@@ -193,8 +295,9 @@ interface InternalSwitchRequest extends InternalRequestBase {
   kind: 'switch-chain'
   target: {
     chainId: string
-    networkId: WalletIntegratedEvmNetworkId
+    networkId: WalletIntegratedEvmNetworkId | CustomEvmNetworkId
     networkName: string
+    customNetwork?: CustomEvmNetworkDefinition
   }
 }
 
@@ -203,6 +306,8 @@ type InternalRequest =
   | InternalPersonalRequest
   | InternalTypedRequest
   | InternalSwitchRequest
+  | InternalChainTransactionRequest
+  | InternalChainMessageRequest
 
 type WalletKitModule = typeof import('@reown/walletkit')
 type WalletKitClient = Awaited<
@@ -237,6 +342,22 @@ function unique(values: readonly string[]): string[] {
   return [...new Set(values)]
 }
 
+function sameCustomEvmNetwork(
+  left: CustomEvmNetworkDefinition,
+  right: CustomEvmNetworkDefinition
+): boolean {
+  return (
+    left.id === right.id &&
+    left.name === right.name &&
+    left.rpcUrl === right.rpcUrl &&
+    left.chainId === right.chainId &&
+    left.nativeSymbol === right.nativeSymbol &&
+    left.explorerUrl === right.explorerUrl &&
+    left.supportsEip1559 === right.supportsEip1559 &&
+    left.createdAt === right.createdAt
+  )
+}
+
 export function findWalletConnectProposal(
   proposals:
     | Readonly<Record<number, ProposalTypes.Struct>>
@@ -249,25 +370,123 @@ export function findWalletConnectProposal(
   return Object.values(proposals).find((proposal) => proposal.id === id)
 }
 
-function parseCaipEvmChainId(value: string): {
+interface WalletConnectEvmChain {
   chainId: number
   caipChainId: string
-  networkId: WalletIntegratedEvmNetworkId
+  networkId: WalletIntegratedEvmNetworkId | CustomEvmNetworkId
   networkName: string
-} {
+  customNetwork?: CustomEvmNetworkDefinition
+}
+
+interface WalletConnectResolvedChain {
+  namespace: string
+  caipChainId: string
+  networkId: WalletNetworkId | CustomEvmNetworkId
+  networkName: string
+  assetId: WalletAssetId
+  methods: readonly string[]
+  events: readonly string[]
+  evm?: WalletConnectEvmChain
+  builtIn?: WalletConnectBuiltInChain
+}
+
+export function parseCaipEvmChainId(
+  value: string,
+  customNetworks: readonly CustomEvmNetworkDefinition[] = []
+): WalletConnectEvmChain {
   const match = /^eip155:([1-9][0-9]*)$/u.exec(value)
   if (!match) throw new Error('Only EVM WalletConnect chains are supported')
   const chainId = Number(match[1])
+  if (!Number.isSafeInteger(chainId)) {
+    throw new Error(`EVM chain ID ${match[1]} is outside ARX's safe range`)
+  }
   const network = getEvmNetworkConfigByChainId(chainId)
-  if (!network || !isEvmBroadcastEnabled(network)) {
+  if (network && isEvmBroadcastEnabled(network)) {
+    return {
+      chainId,
+      caipChainId: `eip155:${chainId}`,
+      networkId: network.networkId,
+      networkName: network.name
+    }
+  }
+  const customNetwork = customNetworks.find(
+    (candidate) => candidate.chainId === chainId
+  )
+  if (!customNetwork || network) {
     throw new Error(`EVM chain ID ${match[1]} is not enabled in ARX`)
   }
   return {
     chainId,
     caipChainId: `eip155:${chainId}`,
-    networkId: network.networkId,
-    networkName: network.name
+    networkId: customNetwork.id,
+    networkName: customNetwork.name,
+    customNetwork: structuredClone(customNetwork)
   }
+}
+
+function parseCaipWalletConnectChain(
+  value: string,
+  customNetworks: readonly CustomEvmNetworkDefinition[] = []
+): WalletConnectResolvedChain {
+  if (value.startsWith('eip155:')) {
+    const evm = parseCaipEvmChainId(value, customNetworks)
+    const network = getEvmNetworkConfigByChainId(evm.chainId)
+    const customAssetId = evm.customNetwork
+      ? (`evm-native:${evm.customNetwork.chainId}` as WalletAssetId)
+      : undefined
+    return {
+      namespace: 'eip155',
+      caipChainId: evm.caipChainId,
+      networkId: evm.networkId,
+      networkName: evm.networkName,
+      assetId: customAssetId ?? network?.nativeAssetId ?? 'eth',
+      methods: SUPPORTED_METHODS,
+      events: SUPPORTED_EVENTS,
+      evm
+    }
+  }
+  const builtIn = getWalletConnectBuiltInChain(value)
+  if (!builtIn) {
+    throw new Error(`WalletConnect chain ${value} is not enabled in ARX`)
+  }
+  return {
+    namespace: builtIn.namespace,
+    caipChainId: builtIn.caipChainId,
+    networkId: builtIn.networkId,
+    networkName: builtIn.networkName,
+    assetId: builtIn.assetId,
+    methods: builtIn.methods,
+    events: builtIn.events,
+    builtIn
+  }
+}
+
+function namespaceKeyNamespace(key: string): string {
+  return key.split(':', 1)[0]
+}
+
+function namespaceChainsForProposalEntry(
+  key: string,
+  namespace: {
+    readonly chains?: readonly string[]
+    readonly methods: readonly string[]
+    readonly events: readonly string[]
+  },
+  customNetworks: readonly CustomEvmNetworkDefinition[]
+): string[] {
+  if (namespace.chains?.length) return [...namespace.chains]
+  if (key.includes(':')) return [key]
+  if (key === 'eip155') {
+    return [
+      ...Object.values(EVM_NETWORKS)
+        .filter(isEvmBroadcastEnabled)
+        .map((network) => `eip155:${network.chainId}`),
+      ...customNetworks.map((network) => `eip155:${network.chainId}`)
+    ]
+  }
+  return walletConnectChainsForNamespace(key).map(
+    (definition) => definition.caipChainId
+  )
 }
 
 function parseInteger(value: unknown, label: string): bigint {
@@ -405,9 +624,10 @@ function decodeCall(data: string): {
 
 export function parseWalletConnectTransaction(
   params: unknown,
-  caipChainId: string
+  caipChainId: string,
+  customNetworks: readonly CustomEvmNetworkDefinition[] = []
 ): ParsedWalletConnectTransaction {
-  const chain = parseCaipEvmChainId(caipChainId)
+  const chain = parseCaipEvmChainId(caipChainId, customNetworks)
   if (!Array.isArray(params) || params.length !== 1) {
     throw new Error('eth_sendTransaction requires exactly one transaction object')
   }
@@ -549,6 +769,150 @@ function parsePersonalMessage(params: unknown): ParsedPersonalMessage {
   }
 }
 
+function parseSolanaMessage(
+  params: unknown,
+  boundAddress: string
+): { signer: string; message: ParsedChainMessage } {
+  const value = z
+    .object({
+      message: z.string().min(1).max(MAX_MESSAGE_BYTES * 2),
+      pubkey: z.string().min(32).max(64)
+    })
+    .strict()
+    .parse(params)
+  if (value.pubkey !== boundAddress) {
+    throw new Error('Solana message signer does not match the bound account')
+  }
+  let payload: Uint8Array
+  try {
+    payload = bs58.decode(value.message)
+  } catch {
+    throw new Error('Solana message is not valid base58')
+  }
+  if (payload.byteLength === 0 || payload.byteLength > MAX_MESSAGE_BYTES) {
+    throw new Error('Solana message exceeds the 64 KiB signing limit')
+  }
+  let display = value.message
+  try {
+    const text = new TextDecoder('utf-8', { fatal: true }).decode(payload)
+    if (/^[\t\n\r\x20-\x7e]*$/u.test(text)) display = text
+  } catch {
+    // Binary payloads remain visible as exact base58.
+  }
+  return {
+    signer: value.pubkey,
+    message: {
+      payload,
+      presentation: {
+        encoding: 'base58',
+        display,
+        bytes: payload.byteLength,
+        payloadHash: sha256(payload)
+      }
+    }
+  }
+}
+
+export function parseSolanaTransaction(
+  params: unknown,
+  boundAddress: string,
+  broadcast: boolean
+): InternalChainTransactionAction & { type: 'solana-transaction' } {
+  const value = z
+    .object({
+      transaction: z.string().min(4).max(2_000),
+      pubkey: z.string().min(32).max(64),
+      sendOptions: z
+        .object({
+          skipPreflight: z.boolean().optional(),
+          preflightCommitment: z.string().max(32).optional(),
+          maxRetries: z.number().int().nonnegative().max(100).optional(),
+          minContextSlot: z.number().int().nonnegative().safe().optional()
+        })
+        .strict()
+        .optional()
+    })
+    .strict()
+    .parse(params)
+  if (value.pubkey !== boundAddress) {
+    throw new Error('Solana transaction signer does not match the bound account')
+  }
+  if (!/^[A-Za-z0-9+/]+={0,2}$/u.test(value.transaction)) {
+    throw new Error('Solana transaction is not valid base64')
+  }
+  const serializedTransaction = Buffer.from(value.transaction, 'base64')
+  if (
+    serializedTransaction.byteLength === 0 ||
+    serializedTransaction.byteLength > 1_232 ||
+    serializedTransaction.toString('base64') !== value.transaction
+  ) {
+    throw new Error('Solana transaction is not a canonical wire transaction')
+  }
+  return {
+    type: 'solana-transaction',
+    serializedTransaction: Uint8Array.from(serializedTransaction),
+    expectedSigner: value.pubkey,
+    broadcast
+  }
+}
+
+function formatAtomicUnits(value: string, decimals: number): string {
+  if (!/^(?:0|[1-9][0-9]*)$/u.test(value)) {
+    throw new Error('WalletConnect transfer amount must be a base-unit integer')
+  }
+  const padded = value.padStart(decimals + 1, '0')
+  const whole = padded.slice(0, -decimals)
+  const fraction = padded.slice(-decimals).replace(/0+$/u, '')
+  return fraction ? `${whole}.${fraction}` : whole
+}
+
+function parseBip122SendTransfer(
+  params: unknown,
+  chain: WalletConnectBuiltInChain,
+  boundAddress: string
+): InternalChainTransactionAction & { type: 'bip122-send-transfer' } {
+  const value = z
+    .object({
+      account: z.string().min(1).max(512),
+      recipientAddress: z.string().min(1).max(512),
+      amount: z.string().regex(/^[1-9][0-9]*$/u).max(80),
+      changeAddress: z.string().min(1).max(512).optional(),
+      memo: z.string().max(512).optional()
+    })
+    .strict()
+    .parse(params)
+  if (value.account !== boundAddress) {
+    throw new Error('Bitcoin-family transfer account does not match the bound account')
+  }
+  if (value.changeAddress && value.changeAddress !== boundAddress) {
+    throw new Error('A dApp cannot redirect Bitcoin-family change to another address')
+  }
+  if (
+    chain.assetId !== 'btc' &&
+    chain.assetId !== 'doge' &&
+    chain.assetId !== 'ltc' &&
+    chain.assetId !== 'bch'
+  ) {
+    throw new Error('WalletConnect sendTransfer requires a Bitcoin-family chain')
+  }
+  if (
+    chain.networkId !== 'bitcoin-taproot' &&
+    chain.networkId !== 'dogecoin-mainnet' &&
+    chain.networkId !== 'litecoin-mainnet' &&
+    chain.networkId !== 'bitcoin-cash-mainnet'
+  ) {
+    throw new Error('WalletConnect sendTransfer network is invalid')
+  }
+  return {
+    type: 'bip122-send-transfer',
+    assetId: chain.assetId,
+    networkId: chain.networkId,
+    recipientAddress: value.recipientAddress,
+    amountAtomic: value.amount,
+    ...(value.memo ? { memo: value.memo } : {})
+  }
+}
+
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return (
     typeof value === 'object' &&
@@ -560,9 +924,10 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 
 export function parseWalletConnectTypedData(
   params: unknown,
-  caipChainId: string
+  caipChainId: string,
+  customNetworks: readonly CustomEvmNetworkDefinition[] = []
 ): ParsedTypedData {
-  const expectedChain = parseCaipEvmChainId(caipChainId)
+  const expectedChain = parseCaipEvmChainId(caipChainId, customNetworks)
   if (!Array.isArray(params) || params.length !== 2) {
     throw new Error('Typed-data signing requires an address and typed data')
   }
@@ -658,7 +1023,10 @@ export function parseWalletConnectTypedData(
   }
 }
 
-function parseSwitchChain(params: unknown): ReturnType<typeof parseCaipEvmChainId> {
+function parseSwitchChain(
+  params: unknown,
+  customNetworks: readonly CustomEvmNetworkDefinition[] = []
+): WalletConnectEvmChain {
   if (!Array.isArray(params) || params.length !== 1 || !isPlainObject(params[0])) {
     throw new Error('wallet_switchEthereumChain requires one chain object')
   }
@@ -670,7 +1038,7 @@ function parseSwitchChain(params: unknown): ReturnType<typeof parseCaipEvmChainI
   if (!Number.isSafeInteger(numeric) || numeric <= 0) {
     throw new Error('wallet_switchEthereumChain chain ID is out of range')
   }
-  return parseCaipEvmChainId(`eip155:${numeric}`)
+  return parseCaipEvmChainId(`eip155:${numeric}`, customNetworks)
 }
 
 function peerFromMetadata(
@@ -712,7 +1080,10 @@ function proposalPeer(
   )
 }
 
-export function proposalRequirements(proposal: ProposalTypes.Struct): {
+export function proposalRequirements(
+  proposal: ProposalTypes.Struct,
+  customNetworks: readonly CustomEvmNetworkDefinition[] = []
+): {
   chains: string[]
   methods: string[]
   events: string[]
@@ -730,37 +1101,51 @@ export function proposalRequirements(proposal: ProposalTypes.Struct): {
     proposal.optionalNamespaces ?? {}
   ]) {
     for (const [key, namespace] of Object.entries(namespaces)) {
-      const namespaceChains = namespace.chains ?? (key.includes(':') ? [key] : [])
+      const namespaceChains = namespaceChainsForProposalEntry(
+        key,
+        namespace,
+        customNetworks
+      )
       chains.push(...namespaceChains)
       methods.push(...namespace.methods)
       events.push(...namespace.events)
     }
   }
   for (const [key, namespace] of Object.entries(proposal.requiredNamespaces)) {
-    if (key.split(':')[0] !== 'eip155') {
-      unsupportedReason = `Required namespace ${key} is not supported`
-      break
-    }
-    const requiredChains = namespace.chains ?? (key.includes(':') ? [key] : [])
+    const requestedNamespace = namespaceKeyNamespace(key)
+    const requiredChains = namespaceChainsForProposalEntry(
+      key,
+      namespace,
+      customNetworks
+    )
     if (requiredChains.length === 0) {
-      unsupportedReason = 'A required EVM namespace did not specify a chain'
+      unsupportedReason = `Required namespace ${key} has no ARX chain`
       break
     }
+    let resolved: WalletConnectResolvedChain[]
     try {
-      requiredChains.forEach(parseCaipEvmChainId)
+      resolved = requiredChains.map((chainId) => {
+        const chain = parseCaipWalletConnectChain(chainId, customNetworks)
+        if (chain.namespace !== requestedNamespace) {
+          throw new Error(
+            `WalletConnect chain ${chainId} does not belong to namespace ${requestedNamespace}`
+          )
+        }
+        return chain
+      })
     } catch (error) {
       unsupportedReason = cleanError(error)
       break
     }
     const unsupportedMethod = namespace.methods.find(
-      (method) => !SUPPORTED_METHODS.includes(method)
+      (method) => resolved.some((chain) => !chain.methods.includes(method))
     )
     if (unsupportedMethod) {
       unsupportedReason = `Required method ${unsupportedMethod} is not supported`
       break
     }
     const unsupportedEvent = namespace.events.find(
-      (event) => !SUPPORTED_EVENTS.includes(event)
+      (event) => resolved.some((chain) => !chain.events.includes(event))
     )
     if (unsupportedEvent) {
       unsupportedReason = `Required event ${unsupportedEvent} is not supported`
@@ -873,10 +1258,13 @@ export class WalletConnectService {
 
     await this.#ensurePendingProposalBindings()
     await this.#refreshRequests()
-    const proposals = Object.values(
-      this.#walletKit.getPendingSessionProposals()
+    const proposals = (
+      await Promise.all(
+        Object.values(this.#walletKit.getPendingSessionProposals()).map(
+          (proposal) => this.#presentProposal(proposal)
+        )
+      )
     )
-      .map((proposal) => this.#presentProposal(proposal))
       .filter((proposal): proposal is WalletConnectProposal => Boolean(proposal))
       .sort((left, right) => right.id - left.id)
     const requests = (
@@ -915,8 +1303,6 @@ export class WalletConnectService {
     )
     const binding = this.#proposalBindings.get(id)
     if (!proposal || !binding) throw new Error('WalletConnect proposal is unavailable')
-    const requirements = proposalRequirements(proposal)
-    if (requirements.unsupportedReason) throw new Error(requirements.unsupportedReason)
     const peer = this.#proposalPeers.get(id)
     if (!peer) {
       throw new Error(
@@ -927,27 +1313,53 @@ export class WalletConnectService {
       throw new Error('Reown Verify rejected this WalletConnect origin')
     }
     await this.#assertBindingReady(binding)
-
-    const supportedChains = Object.values(EVM_NETWORKS)
-      .filter(isEvmBroadcastEnabled)
-      .map((network) => `eip155:${network.chainId}`)
-    const accounts = supportedChains.map(
-      (chain) => `${chain}:${getAddress(binding.account)}`
+    const customNetworks = await this.#customNetworksForBinding(binding)
+    const requirements = proposalRequirements(proposal, customNetworks)
+    if (requirements.unsupportedReason) throw new Error(requirements.unsupportedReason)
+    const approvedBinding = await this.#bindingWithAccounts(
+      binding,
+      requirements.chains,
+      customNetworks
     )
+    const supportedNamespaces: Record<
+      string,
+      { chains: string[]; methods: string[]; events: string[]; accounts: string[] }
+    > = {}
+    for (const chainId of requirements.chains) {
+      let chain: WalletConnectResolvedChain
+      try {
+        chain = parseCaipWalletConnectChain(chainId, customNetworks)
+      } catch {
+        // Optional unknown chains are intentionally omitted.
+        continue
+      }
+      const bound = approvedBinding.accounts[chain.caipChainId]
+      if (!bound) continue
+      const current = supportedNamespaces[chain.namespace] ?? {
+        chains: [],
+        methods: [],
+        events: [],
+        accounts: []
+      }
+      current.chains.push(chain.caipChainId)
+      current.methods.push(...chain.methods)
+      current.events.push(...chain.events)
+      current.accounts.push(`${chain.caipChainId}:${bound.address}`)
+      supportedNamespaces[chain.namespace] = current
+    }
+    for (const namespace of Object.values(supportedNamespaces)) {
+      namespace.chains = unique(namespace.chains)
+      namespace.methods = unique(namespace.methods)
+      namespace.events = unique(namespace.events)
+      namespace.accounts = unique(namespace.accounts)
+    }
     const { buildApprovedNamespaces } = await import('@walletconnect/utils')
     const namespaces = buildApprovedNamespaces({
       proposal,
-      supportedNamespaces: {
-        eip155: {
-          chains: supportedChains,
-          methods: [...SUPPORTED_METHODS],
-          events: [...SUPPORTED_EVENTS],
-          accounts
-        }
-      }
+      supportedNamespaces
     })
     const session = await walletKit.approveSession({ id, namespaces })
-    this.#sessionBindings.set(session.topic, binding)
+    this.#sessionBindings.set(session.topic, approvedBinding)
     this.#proposalBindings.delete(id)
     this.#proposalPeers.delete(id)
     this.#proposalVerify.delete(id)
@@ -986,10 +1398,14 @@ export class WalletConnectService {
     }
     const completionKey = requestKey(request.topic, request.id)
     const existing = this.#completedRequests.get(completionKey)
-    let result: string | null
+    if (!existing) await this.#assertRequestNetworksCurrent(request)
+    let result: WalletConnectJson
     if (existing) {
       result = existing.result
-    } else if (request.kind === 'transaction') {
+    } else if (
+      request.kind === 'transaction' ||
+      request.kind === 'chain-transaction'
+    ) {
       const engine = this.#profiles.getEngine(request.binding.profile)
       if (
         !expectedPreviewId ||
@@ -1009,9 +1425,26 @@ export class WalletConnectService {
         )
       }
       engine.getTransactionAuthorization(request.preview.id, 'walletconnect')
-      result = (
-        await engine.confirmTransaction(request.preview.id, 'walletconnect')
-      ).txid
+      if (
+        request.kind === 'chain-transaction' &&
+        request.action.type === 'solana-transaction' &&
+        !request.action.broadcast
+      ) {
+        const signed = await engine.signWalletConnectTransaction(
+          request.preview.id
+        )
+        result = { transaction: signed.signedTransactionBase64 }
+      } else {
+        const txid = (
+          await engine.confirmTransaction(request.preview.id, 'walletconnect')
+        ).txid
+        result =
+          request.kind === 'chain-transaction'
+            ? request.action.type === 'solana-transaction'
+              ? { signature: txid }
+              : { txid }
+            : txid
+      }
       request.preview = undefined
     } else if (request.kind === 'personal-sign') {
       result = await this.#profiles
@@ -1021,7 +1454,10 @@ export class WalletConnectService {
           payload: request.personal.payload
         })
     } else if (request.kind === 'typed-data') {
-      const chain = parseCaipEvmChainId(request.chainId)
+      const chain = parseCaipEvmChainId(
+        request.chainId,
+        request.customNetwork ? [request.customNetwork] : []
+      )
       result = await this.#profiles
         .getEngine(request.binding.profile)
         .signWalletConnectTypedData({
@@ -1032,6 +1468,18 @@ export class WalletConnectService {
           primaryType: request.typed.primaryType,
           message: request.typed.message
         })
+    } else if (request.kind === 'chain-message') {
+      if (request.method !== 'solana_signMessage') {
+        throw new Error('WalletConnect chain-message method is unsupported')
+      }
+      result = {
+        signature: await this.#profiles
+          .getEngine(request.binding.profile)
+          .signWalletConnectSolanaMessage({
+            address: request.signer,
+            payload: request.message.payload
+          })
+      }
     } else {
       result = null
     }
@@ -1055,7 +1503,12 @@ export class WalletConnectService {
         chainId: request.target.chainId,
         event: {
           name: 'chainChanged',
-          data: `0x${parseCaipEvmChainId(request.target.chainId).chainId.toString(16)}`
+          data: `0x${parseCaipEvmChainId(
+            request.target.chainId,
+            request.target.customNetwork
+              ? [request.target.customNetwork]
+              : []
+          ).chainId.toString(16)}`
         }
       })
     }
@@ -1096,7 +1549,11 @@ export class WalletConnectService {
     if (this.#disposed) return
     this.#disposed = true
     for (const request of this.#requests.values()) {
-      if (request.kind === 'transaction' && request.preview) {
+      if (
+        (request.kind === 'transaction' ||
+          request.kind === 'chain-transaction') &&
+        request.preview
+      ) {
         this.#profiles
           .getEngine(request.binding.profile)
           .cancelTransaction(request.preview.id, 'walletconnect')
@@ -1239,9 +1696,19 @@ export class WalletConnectService {
       })
       return
     }
-    let chain: ReturnType<typeof parseCaipEvmChainId>
+    let customNetworks: CustomEvmNetworkDefinition[]
     try {
-      chain = parseCaipEvmChainId(event.params.chainId)
+      customNetworks = await this.#customNetworksForBinding(binding)
+    } catch (error) {
+      await walletKit.respondSessionRequest({
+        topic,
+        response: responseError(id, 4100, cleanError(error))
+      })
+      return
+    }
+    let chain: WalletConnectResolvedChain
+    try {
+      chain = parseCaipWalletConnectChain(event.params.chainId, customNetworks)
     } catch (error) {
       await walletKit.respondSessionRequest({
         topic,
@@ -1257,29 +1724,51 @@ export class WalletConnectService {
       })
       return
     }
-    if (method === 'eth_accounts' || method === 'eth_requestAccounts') {
+    const boundAddress = binding.accounts[chain.caipChainId]?.address ??
+      (chain.evm ? getAddress(binding.account) : undefined)
+    if (!boundAddress) {
+      await walletKit.respondSessionRequest({
+        topic,
+        response: responseError(id, 4100, 'WalletConnect chain account is not bound')
+      })
+      return
+    }
+    if (
+      method === 'eth_accounts' ||
+      method === 'eth_requestAccounts' ||
+      method === 'solana_requestAccounts' ||
+      method === 'solana_getAccounts' ||
+      method === 'getAccountAddresses'
+    ) {
       await walletKit.respondSessionRequest({
         topic,
         response: {
           id,
           jsonrpc: '2.0',
-          result: [getAddress(binding.account)]
+          result: [boundAddress]
         }
       })
       return
     }
     if (method === 'eth_chainId') {
+      if (!chain.evm) {
+        await walletKit.respondSessionRequest({
+          topic,
+          response: responseError(id, -32601, 'eth_chainId requires an EVM chain')
+        })
+        return
+      }
       await walletKit.respondSessionRequest({
         topic,
         response: {
           id,
           jsonrpc: '2.0',
-          result: `0x${chain.chainId.toString(16)}`
+          result: `0x${chain.evm.chainId.toString(16)}`
         }
       })
       return
     }
-    if (!SUPPORTED_METHODS.includes(method)) {
+    if (!chain.methods.includes(method)) {
       await walletKit.respondSessionRequest({
         topic,
         response: responseError(id, -32601, 'WalletConnect method is not supported')
@@ -1311,6 +1800,9 @@ export class WalletConnectService {
       chainId: chain.caipChainId,
       networkId: chain.networkId,
       networkName: chain.networkName,
+      ...(chain.evm?.customNetwork
+        ? { customNetwork: chain.evm.customNetwork }
+        : {}),
       method,
       receivedAt: new Date().toISOString(),
       expiresAt: new Date(expiresAtSeconds * 1_000).toISOString(),
@@ -1319,10 +1811,11 @@ export class WalletConnectService {
     }
     try {
       let request: InternalRequest
-      if (method === 'eth_sendTransaction') {
+      if (method === 'eth_sendTransaction' && chain.evm) {
         const transaction = parseWalletConnectTransaction(
           event.params.request.params,
-          chain.caipChainId
+          chain.evm.caipChainId,
+          customNetworks
         )
         if (
           getAddress(transaction.request.from) !== getAddress(binding.account)
@@ -1334,7 +1827,7 @@ export class WalletConnectService {
           kind: 'transaction',
           transaction
         }
-      } else if (method === 'personal_sign') {
+      } else if (method === 'personal_sign' && chain.evm) {
         const personal = parsePersonalMessage(event.params.request.params)
         if (getAddress(personal.address) !== getAddress(binding.account)) {
           throw new Error('WalletConnect message signer does not match the bound account')
@@ -1344,10 +1837,11 @@ export class WalletConnectService {
           kind: 'personal-sign',
           personal
         }
-      } else if (method.startsWith('eth_signTypedData')) {
+      } else if (method.startsWith('eth_signTypedData') && chain.evm) {
         const typed = parseWalletConnectTypedData(
           event.params.request.params,
-          chain.caipChainId
+          chain.caipChainId,
+          customNetworks
         )
         if (getAddress(typed.address) !== getAddress(binding.account)) {
           throw new Error('WalletConnect typed-data signer does not match the bound account')
@@ -1357,8 +1851,11 @@ export class WalletConnectService {
           kind: 'typed-data',
           typed
         }
-      } else if (method === 'wallet_switchEthereumChain') {
-        const target = parseSwitchChain(event.params.request.params)
+      } else if (method === 'wallet_switchEthereumChain' && chain.evm) {
+        const target = parseSwitchChain(
+          event.params.request.params,
+          customNetworks
+        )
         if (!this.#sessionHasChainAccount(session, target.caipChainId, binding)) {
           throw new Error('The requested target chain is not authorized by this session')
         }
@@ -1368,7 +1865,77 @@ export class WalletConnectService {
           target: {
             chainId: target.caipChainId,
             networkId: target.networkId,
-            networkName: target.networkName
+            networkName: target.networkName,
+            ...(target.customNetwork
+              ? { customNetwork: target.customNetwork }
+              : {})
+          }
+        }
+      } else if (method === 'solana_signMessage' && chain.builtIn) {
+        const parsed = parseSolanaMessage(
+          event.params.request.params,
+          boundAddress
+        )
+        request = {
+          ...base,
+          kind: 'chain-message',
+          message: parsed.message,
+          signer: parsed.signer
+        }
+      } else if (
+        (method === 'solana_signTransaction' ||
+          method === 'solana_signAndSendTransaction') &&
+        chain.builtIn?.assetId === 'sol'
+      ) {
+        const action = parseSolanaTransaction(
+          event.params.request.params,
+          boundAddress,
+          method === 'solana_signAndSendTransaction'
+        )
+        request = {
+          ...base,
+          kind: 'chain-transaction',
+          action,
+          transaction: {
+            summary: action.broadcast
+              ? 'Sign and submit Solana transaction'
+              : 'Sign Solana transaction',
+            details: [
+              `Signer: ${action.expectedSigner}`,
+              `Wire bytes: ${action.serializedTransaction.byteLength}`,
+              action.broadcast
+                ? 'ARX will submit the signed transaction.'
+                : 'ARX will return signed bytes to the dApp without submitting.'
+            ],
+            payloadHash: sha256(action.serializedTransaction)
+          }
+        }
+      } else if (method === 'sendTransfer' && chain.builtIn) {
+        const action = parseBip122SendTransfer(
+          event.params.request.params,
+          chain.builtIn,
+          boundAddress
+        )
+        request = {
+          ...base,
+          kind: 'chain-transaction',
+          action,
+          transaction: {
+            summary: `Send ${action.assetId.toUpperCase()}`,
+            details: [
+              `Recipient: ${action.recipientAddress}`,
+              `Amount (base units): ${action.amountAtomic}`,
+              ...(action.memo ? [`Memo: ${action.memo}`] : [])
+            ],
+            payloadHash: sha256(
+              JSON.stringify({
+                chainId: chain.caipChainId,
+                account: boundAddress,
+                recipientAddress: action.recipientAddress,
+                amount: action.amountAtomic,
+                memo: action.memo ?? null
+              })
+            )
           }
         }
       } else {
@@ -1400,7 +1967,22 @@ export class WalletConnectService {
   }
 
   async #refreshRequest(request: InternalRequest): Promise<void> {
-    if (request.kind !== 'transaction') return
+    if (
+      request.kind !== 'transaction' &&
+      request.kind !== 'chain-transaction'
+    ) return
+    try {
+      await this.#assertRequestNetworksCurrent(request)
+    } catch (error) {
+      if (request.preview) {
+        this.#profiles
+          .getEngine(request.binding.profile)
+          .cancelTransaction(request.preview.id, 'walletconnect')
+        request.preview = undefined
+      }
+      request.previewError = cleanError(error)
+      return
+    }
     const readiness = await this.#bindingReadiness(request.binding)
     if (!readiness.ready) return
     if (request.preview && Date.parse(request.preview.expiresAt) > Date.now()) {
@@ -1420,7 +2002,11 @@ export class WalletConnectService {
       request.preview = undefined
     }
     try {
-      await this.#ensureTransactionPreview(request)
+      if (request.kind === 'transaction') {
+        await this.#ensureTransactionPreview(request)
+      } else {
+        await this.#ensureChainTransactionPreview(request)
+      }
       request.previewError = undefined
     } catch (error) {
       request.previewError = cleanError(error)
@@ -1431,7 +2017,39 @@ export class WalletConnectService {
     if (request.preview && Date.parse(request.preview.expiresAt) > Date.now()) return
     request.preview = await this.#profiles
       .getEngine(request.binding.profile)
-      .previewWalletConnectTransaction(request.transaction.request)
+      .previewWalletConnectTransaction(
+        request.transaction.request,
+        request.customNetwork
+      )
+  }
+
+  async #ensureChainTransactionPreview(
+    request: InternalChainTransactionRequest
+  ): Promise<void> {
+    if (request.preview && Date.parse(request.preview.expiresAt) > Date.now()) return
+    if (request.action.type === 'bip122-send-transfer') {
+      request.preview = await this.#profiles
+        .getEngine(request.binding.profile)
+        .previewWalletConnectSend({
+          assetId: request.action.assetId,
+          networkId: request.action.networkId,
+          to: request.action.recipientAddress,
+          amount: formatAtomicUnits(request.action.amountAtomic, 8),
+          ...(request.action.memo ? { memo: request.action.memo } : {})
+        })
+      return
+    }
+    if (request.action.type === 'solana-transaction') {
+      request.preview = await this.#profiles
+        .getEngine(request.binding.profile)
+        .previewWalletConnectSolanaTransaction({
+          serializedTransaction: request.action.serializedTransaction,
+          expectedSigner: request.action.expectedSigner,
+          broadcast: request.action.broadcast
+        })
+      return
+    }
+    throw new Error('WalletConnect chain transaction is not implemented')
   }
 
   async #presentRequest(
@@ -1439,27 +2057,43 @@ export class WalletConnectService {
     activeProfile: OperationalWalletProfileKind
   ): Promise<WalletConnectPendingRequest> {
     const readiness = await this.#bindingReadiness(request.binding, activeProfile)
+    let networkError: string | undefined
+    try {
+      await this.#assertRequestNetworksCurrent(request)
+    } catch (error) {
+      networkError = cleanError(error)
+    }
     const verifyBlocked =
       request.peer.isScam || request.peer.validation === 'INVALID'
+    const isTransaction =
+      request.kind === 'transaction' || request.kind === 'chain-transaction'
     const previewBlocked =
-      request.kind === 'transaction' && (!request.preview || request.previewError)
-    const approvalEnabled = readiness.ready && !verifyBlocked && !previewBlocked
+      isTransaction && (!request.preview || request.previewError)
+    const approvalEnabled =
+      readiness.ready && !networkError && !verifyBlocked && !previewBlocked
     const approvalBlockedReason = !readiness.ready
       ? readiness.reason
-      : verifyBlocked
-        ? 'Reown Verify rejected this origin'
-        : request.kind === 'transaction' && request.previewError
-          ? request.previewError
-          : request.kind === 'transaction' && !request.preview
-            ? 'A fresh ARX transaction preview is unavailable'
-            : undefined
+      : networkError
+        ? networkError
+        : verifyBlocked
+          ? 'Reown Verify rejected this origin'
+          : isTransaction && request.previewError
+            ? request.previewError
+            : isTransaction && !request.preview
+              ? 'A fresh ARX transaction preview is unavailable'
+              : undefined
+    const boundAccount = request.binding.accounts[request.chainId]?.address
+    if (!boundAccount) {
+      throw new Error('WalletConnect request chain has no bound profile account')
+    }
     const base = {
       id: request.id,
       topic: request.topic,
       peer: request.peer,
       profile: request.binding.profile,
       profileLabel: profileLabel(request.binding.profile),
-      account: getAddress(request.binding.account),
+      account: boundAccount,
+      accounts: this.#bindingAccounts(request.binding),
       chainId: request.chainId,
       networkId: request.networkId,
       networkName: request.networkName,
@@ -1491,6 +2125,21 @@ export class WalletConnectService {
         typedData: request.typed.presentation
       }
     }
+    if (request.kind === 'chain-transaction') {
+      return {
+        ...base,
+        kind: 'chain-transaction',
+        ...(request.preview ? { preview: request.preview } : {}),
+        transaction: request.transaction
+      }
+    }
+    if (request.kind === 'chain-message') {
+      return {
+        ...base,
+        kind: 'chain-message',
+        message: request.message.presentation
+      }
+    }
     return {
       ...base,
       kind: 'switch-chain',
@@ -1498,10 +2147,38 @@ export class WalletConnectService {
     }
   }
 
-  #presentProposal(proposal: ProposalTypes.Struct): WalletConnectProposal | undefined {
+  async #presentProposal(
+    proposal: ProposalTypes.Struct
+  ): Promise<WalletConnectProposal | undefined> {
     const binding = this.#proposalBindings.get(proposal.id)
     if (!binding) return undefined
-    const requirements = proposalRequirements(proposal)
+    let customNetworks: CustomEvmNetworkDefinition[] = []
+    let catalogError: string | undefined
+    try {
+      customNetworks = await this.#customNetworksForBinding(binding)
+    } catch (error) {
+      catalogError = cleanError(error)
+    }
+    const requirements = proposalRequirements(proposal, customNetworks)
+    let presentedBinding = binding
+    if (!catalogError) {
+      try {
+        presentedBinding = await this.#bindingWithAccounts(
+          binding,
+          requirements.chains,
+          customNetworks
+        )
+        if (
+          Object.keys(presentedBinding.accounts).length !==
+          Object.keys(binding.accounts).length
+        ) {
+          this.#proposalBindings.set(proposal.id, presentedBinding)
+          await this.#persistState()
+        }
+      } catch (error) {
+        catalogError = cleanError(error)
+      }
+    }
     const peer =
       this.#proposalPeers.get(proposal.id) ??
       proposalPeer(proposal, this.#proposalVerify.get(proposal.id))
@@ -1510,12 +2187,16 @@ export class WalletConnectService {
       ? 'Security verification context is unavailable after restart; reject and pair again'
       : peer.isScam || peer.validation === 'INVALID'
         ? 'Reown Verify rejected this origin'
-        : requirements.unsupportedReason
+        : catalogError ?? requirements.unsupportedReason
     return {
       id: proposal.id,
-      profile: binding.profile,
-      profileLabel: profileLabel(binding.profile),
-      account: getAddress(binding.account),
+      profile: presentedBinding.profile,
+      profileLabel: profileLabel(presentedBinding.profile),
+      account:
+        requirements.chains
+          .map((chainId) => presentedBinding.accounts[chainId]?.address)
+          .find(Boolean) ?? getAddress(presentedBinding.account),
+      accounts: this.#bindingAccounts(presentedBinding),
       peer,
       chains: requirements.chains,
       methods: requirements.methods,
@@ -1533,7 +2214,11 @@ export class WalletConnectService {
       topic: session.topic,
       profile: binding.profile,
       profileLabel: profileLabel(binding.profile),
-      account: getAddress(binding.account),
+      account:
+        sessionChains(session)
+          .map((chainId) => binding.accounts[chainId]?.address)
+          .find(Boolean) ?? getAddress(binding.account),
+      accounts: this.#bindingAccounts(binding),
       peer: peerFromMetadata(session.peer.metadata),
       chains: sessionChains(session),
       methods: unique(
@@ -1551,8 +2236,48 @@ export class WalletConnectService {
       profile: state.activeProfile,
       profileLabel: profileLabel(state.activeProfile),
       profileId: profile.id,
-      account: getAddress(profile.evmAddress)
+      account: getAddress(profile.evmAddress),
+      accounts: {}
     }
+  }
+
+  async #bindingWithAccounts(
+    binding: StoredBinding,
+    chainIds: readonly string[],
+    customNetworks: readonly CustomEvmNetworkDefinition[]
+  ): Promise<StoredBinding> {
+    const engine = this.#profiles.getEngine(binding.profile)
+    const accounts = { ...binding.accounts }
+    for (const chainId of unique(chainIds)) {
+      let chain: WalletConnectResolvedChain
+      try {
+        chain = parseCaipWalletConnectChain(chainId, customNetworks)
+      } catch {
+        continue
+      }
+      if (accounts[chain.caipChainId]) continue
+      const address = chain.evm
+        ? getAddress(binding.account)
+        : (
+            await engine.getReceiveAddress({
+              assetId: chain.assetId as WalletAssetId,
+              networkId: chain.networkId as WalletNetworkId
+            })
+          ).address
+      accounts[chain.caipChainId] = {
+        chainId: chain.caipChainId,
+        networkId: chain.networkId,
+        networkName: chain.networkName,
+        address
+      }
+    }
+    return { ...binding, accounts }
+  }
+
+  #bindingAccounts(binding: StoredBinding) {
+    return Object.values(binding.accounts).sort((left, right) =>
+      left.networkName.localeCompare(right.networkName)
+    )
   }
 
   async #bindingReadiness(
@@ -1585,20 +2310,64 @@ export class WalletConnectService {
     if (!readiness.ready) throw new Error(readiness.reason)
   }
 
+  async #customNetworksForBinding(
+    binding: StoredBinding
+  ): Promise<CustomEvmNetworkDefinition[]> {
+    const engine = this.#profiles.getEngine(binding.profile)
+    const status = await engine.getStatus()
+    if (!status.profile || status.profile.id !== binding.profileId) {
+      throw new Error('The bound wallet identity was replaced')
+    }
+    if (getAddress(status.profile.evmAddress) !== getAddress(binding.account)) {
+      throw new Error('The bound wallet address no longer matches')
+    }
+    return engine.getCustomEvmNetworks()
+  }
+
+  async #assertRequestNetworksCurrent(
+    request: InternalRequest
+  ): Promise<void> {
+    const snapshots = [
+      ...(request.customNetwork ? [request.customNetwork] : []),
+      ...(request.kind === 'switch-chain' && request.target.customNetwork
+        ? [request.target.customNetwork]
+        : [])
+    ]
+    if (snapshots.length === 0) return
+    const current = await this.#customNetworksForBinding(request.binding)
+    for (const snapshot of snapshots) {
+      const match = current.find((network) => network.id === snapshot.id)
+      if (!match || !sameCustomEvmNetwork(match, snapshot)) {
+        throw new Error(
+          `${snapshot.name} changed or was removed after the WalletConnect request; reconnect and review again`
+        )
+      }
+    }
+  }
+
   #sessionAuthorizes(
     session: SessionTypes.Struct,
     chainId: string,
     method: string
   ): boolean {
+    const binding = this.#sessionBindings.get(session.topic)
+    const address = binding?.accounts[chainId]?.address ??
+      (chainId.startsWith('eip155:') ? binding?.account : undefined)
+    if (!address) return false
+    const requestedNamespace = namespaceKeyNamespace(chainId)
+    const methodSupported = chainId.startsWith('eip155:')
+      ? SUPPORTED_METHODS.includes(method)
+      : getWalletConnectBuiltInChain(chainId)?.methods.includes(method) === true
+    if (!methodSupported) return false
     return Object.entries(session.namespaces).some(([key, namespace]) => {
       const chains = namespace.chains ?? namespace.accounts.map(
         (account) => account.split(':').slice(0, 2).join(':')
       )
       return (
-        (key === 'eip155' || key === chainId) &&
+        (key === requestedNamespace || key === chainId) &&
         chains.includes(chainId) &&
         namespace.methods.includes(method) &&
-        namespace.accounts.includes(`${chainId}:${getAddress(this.#sessionBindings.get(session.topic)?.account ?? '0x0000000000000000000000000000000000000000')}`)
+        namespace.accounts.includes(`${chainId}:${address}`)
       )
     })
   }
@@ -1608,13 +2377,17 @@ export class WalletConnectService {
     chainId: string,
     binding: StoredBinding
   ): boolean {
-    const account = `${chainId}:${getAddress(binding.account)}`
+    const address = binding.accounts[chainId]?.address ??
+      (chainId.startsWith('eip155:') ? getAddress(binding.account) : undefined)
+    if (!address) return false
+    const account = `${chainId}:${address}`
+    const requestedNamespace = namespaceKeyNamespace(chainId)
     return Object.entries(session.namespaces).some(([key, namespace]) => {
       const chains = namespace.chains ?? namespace.accounts.map(
         (candidate) => candidate.split(':').slice(0, 2).join(':')
       )
       return (
-        (key === 'eip155' || key === chainId) &&
+        (key === requestedNamespace || key === chainId) &&
         chains.includes(chainId) &&
         namespace.accounts.includes(account)
       )
@@ -1666,7 +2439,28 @@ export class WalletConnectService {
             profile,
             profileLabel: profileLabel(profile),
             profileId: status.profile.id,
-            account: getAddress(status.profile.evmAddress)
+            account: getAddress(status.profile.evmAddress),
+            accounts: Object.values(session.namespaces)
+              .flatMap((namespace) => namespace.accounts)
+              .reduce<StoredBinding['accounts']>((result, caipAccount) => {
+                  const parts = caipAccount.split(':')
+                  const chainId = parts.slice(0, 2).join(':')
+                  const address = parts.slice(2).join(':')
+                  if (!chainId || !address) return result
+                  let chain: WalletConnectResolvedChain | undefined
+                  try {
+                    chain = parseCaipWalletConnectChain(chainId)
+                  } catch {
+                    return result
+                  }
+                  result[chainId] = {
+                    chainId,
+                    networkId: chain.networkId,
+                    networkName: chain.networkName,
+                    address
+                  }
+                  return result
+                }, {})
           }
           break
         }
@@ -1692,7 +2486,12 @@ export class WalletConnectService {
   }
 
   async #removeRequest(request: InternalRequest, cancel = true): Promise<void> {
-    if (cancel && request.kind === 'transaction' && request.preview) {
+    if (
+      cancel &&
+      (request.kind === 'transaction' ||
+        request.kind === 'chain-transaction') &&
+      request.preview
+    ) {
       this.#profiles
         .getEngine(request.binding.profile)
         .cancelTransaction(request.preview.id, 'walletconnect')
@@ -1742,12 +2541,14 @@ export class WalletConnectService {
     for (const [id, binding] of Object.entries(state.proposalBindings)) {
       this.#proposalBindings.set(Number(id), {
         ...binding,
+        accounts: binding.accounts ?? {},
         profileLabel: profileLabel(binding.profile)
       })
     }
     for (const [topic, binding] of Object.entries(state.sessionBindings)) {
       this.#sessionBindings.set(topic, {
         ...binding,
+        accounts: binding.accounts ?? {},
         profileLabel: profileLabel(binding.profile)
       })
     }
@@ -1769,7 +2570,8 @@ export class WalletConnectService {
         {
           profile: binding.profile,
           profileId: binding.profileId,
-          account: binding.account
+          account: binding.account,
+          accounts: binding.accounts
         }
       ])
     )
@@ -1779,7 +2581,8 @@ export class WalletConnectService {
         {
           profile: binding.profile,
           profileId: binding.profileId,
-          account: binding.account
+          account: binding.account,
+          accounts: binding.accounts
         }
       ])
     )

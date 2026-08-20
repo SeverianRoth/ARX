@@ -61,6 +61,26 @@ export const RAILGUN_TRUSTED_FEE_SIGNERS = Object.freeze([
   '0zk1qy88aamk4dp3rn2dvfdu5u8vvtfs89vg8h6zyajr4g5mq0ykm28e0rv7j6fe3z53l7zpahc5w52u8juzg54ypn24slqsyy3dy57s5k3669dyg3jxyp6czxszfs7'
 ] as const)
 
+/**
+ * The official Engine's QuickSync callbacks are coarse and its batched TXID
+ * scan can report a lower percentage after a higher inner-batch percentage.
+ * Preserve the official completion state while presenting one monotonic scan
+ * within each fresh worker lifetime.
+ */
+export function normalizedRailgunScanProgress(
+  currentProgress: number,
+  scanStatus: unknown,
+  reportedProgress: unknown
+): number {
+  if (String(scanStatus ?? '') === 'Complete') return 1
+  const current = Number.isFinite(currentProgress)
+    ? Math.min(1, Math.max(0, currentProgress))
+    : 0
+  const reported = Number(reportedProgress)
+  if (!Number.isFinite(reported)) return current
+  return Math.max(current, Math.min(1, Math.max(0, reported)))
+}
+
 export interface RailgunWorkerInitializeRequest {
   readonly runtimeDirectory: string
   readonly railgunDirectory: string

@@ -159,6 +159,10 @@ const arxWallet: ARXWalletApi = {
   saveTransactionExport: (request) =>
     ipcRenderer.invoke(ARX_IPC.walletSaveTransactionExport, request),
   getAssetCatalog: () => ipcRenderer.invoke(ARX_IPC.walletGetAssetCatalog),
+  addCustomEvmNetwork: (request) =>
+    ipcRenderer.invoke(ARX_IPC.walletAddCustomEvmNetwork, request),
+  removeCustomEvmNetwork: (request) =>
+    ipcRenderer.invoke(ARX_IPC.walletRemoveCustomEvmNetwork, request),
   addCustomAsset: (request) =>
     ipcRenderer.invoke(ARX_IPC.walletAddCustomAsset, request),
   removeCustomAsset: (request) =>

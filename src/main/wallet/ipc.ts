@@ -10,8 +10,10 @@ import { z } from 'zod'
 
 import { ARX_IPC } from '../../shared/ipc'
 import type {
+  AddCustomEvmNetworkRequest,
   AddCustomAssetRequest,
   RemoveCustomAssetRequest,
+  RemoveCustomEvmNetworkRequest,
   SetAssetVisibilityRequest,
   WalletAssetKey,
   WalletNetworkKey
@@ -23,7 +25,6 @@ import type {
   WalletExperienceMode
 } from '../../shared/wallet'
 import { assertMainFrameIpcSender } from '../ipcSecurity'
-import { requireNativeApproval } from '../nativeApproval'
 import {
   BTC_ADDRESS_TYPES,
   EVM_WALLET_NETWORK_IDS,
@@ -227,13 +228,34 @@ const walletRecipientValidationRequestSchema = z
 const displayNameSchema = z.string().trim().min(1).max(120)
 const displaySymbolSchema = z.string().trim().min(1).max(24)
 const chainIdentifierSchema = z.string().trim().min(1).max(512)
+const credentialFreeHttpsOriginSchema = z
+  .string()
+  .trim()
+  .url()
+  .max(2_048)
+  .superRefine((value, context) => {
+    const url = new URL(value)
+    if (
+      url.protocol !== 'https:' ||
+      url.username ||
+      url.password ||
+      url.search ||
+      url.hash ||
+      (url.pathname !== '' && url.pathname !== '/')
+    ) {
+      context.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'Custom network URLs must be credential-free HTTPS origins'
+      })
+    }
+  })
 const customEvmNetworkInputSchema = z
   .object({
     name: z.string().trim().min(1).max(80),
-    rpcUrl: z.string().trim().url().max(2_048),
+    rpcUrl: credentialFreeHttpsOriginSchema,
     chainId: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
     nativeSymbol: z.string().trim().regex(/^[A-Za-z0-9]{1,12}$/u),
-    explorerUrl: z.string().trim().url().max(2_048)
+    explorerUrl: credentialFreeHttpsOriginSchema
   })
   .strict()
 const addCustomAssetRequestSchema = z.discriminatedUnion('protocol', [
@@ -323,6 +345,9 @@ const addCustomAssetRequestSchema = z.discriminatedUnion('protocol', [
 ])
 const removeCustomAssetRequestSchema = z
   .object({ assetId: customAssetIdSchema })
+  .strict()
+const removeCustomEvmNetworkRequestSchema = z
+  .object({ networkId: customEvmNetworkIdSchema })
   .strict()
 const setAssetVisibilityRequestSchema = z
   .object({
@@ -440,19 +465,12 @@ export function registerWalletIpc(
     )
     handle(
       ARX_IPC.walletBackupAnonymousSeed,
-      async (event, kind: unknown, password: unknown) => {
+      async (_event, kind: unknown, password: unknown) => {
         const parsedKind = anonymousSeedKindSchema.parse(kind)
         const parsedPassword =
           password === undefined || password === ''
             ? undefined
             : currentPasswordSchema.parse(password)
-        await requireNativeApproval(event, {
-          title: 'Reveal recovery phrase',
-          message: `Allow ARX to reveal the Anonymous ${parsedKind === '0zk' ? '0zk' : 'public'} recovery phrase?`,
-          detail:
-            'Anyone with this phrase can control the corresponding wallet. Verify this native prompt before the phrase is released to the renderer.',
-          confirmLabel: 'Reveal phrase'
-        })
         return profiles.backupAnonymousSeed(
           parsedKind,
           parsedPassword
@@ -461,18 +479,11 @@ export function registerWalletIpc(
     )
     handle(
       ARX_IPC.walletCreateNewAnonymousPublicWallet,
-      async (event, password: unknown) => {
+      async (_event, password: unknown) => {
         const parsedPassword =
           password === undefined || password === ''
             ? undefined
             : currentPasswordSchema.parse(password)
-        await requireNativeApproval(event, {
-          title: 'Replace Anonymous public wallet',
-          message: 'Create a new Anonymous public wallet identity?',
-          detail:
-            'This changes every public-chain address for the Anonymous profile. Existing public funds are not moved automatically.',
-          confirmLabel: 'Replace public wallet'
-        })
         return profiles.createNewAnonymousPublicWallet(parsedPassword)
       }
     )
@@ -482,33 +493,19 @@ export function registerWalletIpc(
   handle(ARX_IPC.walletRestore, (_event, mnemonic: unknown) =>
     engine.restoreWallet(mnemonicSchema.parse(mnemonic))
   )
-  handle(ARX_IPC.walletReplace, async (event, mnemonic: unknown) => {
+  handle(ARX_IPC.walletReplace, async (_event, mnemonic: unknown) => {
     const parsedMnemonic = mnemonicSchema.parse(mnemonic)
-    await requireNativeApproval(event, {
-      title: 'Replace wallet',
-      message: 'Replace the active wallet with this recovery phrase?',
-      detail:
-        'The active public wallet identity will be replaced. Funds are not transferred from the previous addresses.',
-      confirmLabel: 'Replace wallet'
-    })
     return engine.replaceWallet(parsedMnemonic)
   })
   handle(ARX_IPC.walletUnlock, (_event, request: unknown) =>
     engine.unlockWallet(walletUnlockRequestSchema.parse(request))
   )
   handle(ARX_IPC.walletLock, () => engine.lockWallet())
-  handle(ARX_IPC.walletBackupSeed, async (event, password: unknown) => {
+  handle(ARX_IPC.walletBackupSeed, async (_event, password: unknown) => {
     const parsedPassword =
       password === undefined || password === ''
         ? undefined
         : currentPasswordSchema.parse(password)
-    await requireNativeApproval(event, {
-      title: 'Reveal recovery phrase',
-      message: 'Allow ARX to reveal the active wallet recovery phrase?',
-      detail:
-        'Anyone with this phrase can control the wallet. Verify this native prompt before the phrase is released to the renderer.',
-      confirmLabel: 'Reveal phrase'
-    })
     return engine.backupSeed(parsedPassword)
   })
   handle(ARX_IPC.walletSetUpPassword, (_event, password: unknown) =>
@@ -649,15 +646,8 @@ export function registerWalletIpc(
       )
     }
   )
-  handle(ARX_IPC.walletExportPrivateKey, async (event, request: unknown) => {
+  handle(ARX_IPC.walletExportPrivateKey, async (_event, request: unknown) => {
     const parsed = assetNetworkRequestSchema.parse(request)
-    await requireNativeApproval(event, {
-      title: 'Reveal private key',
-      message: `Allow ARX to reveal the ${parsed.networkId} private key?`,
-      detail:
-        'Anyone with this private key can spend the funds controlled by that account. Only continue if you deliberately requested this export.',
-      confirmLabel: 'Reveal key'
-    })
     return engine.exportPrivateKey({
       assetId: parsed.assetId as WalletAssetId,
       networkId: parsed.networkId as WalletNetworkId
@@ -665,17 +655,10 @@ export function registerWalletIpc(
   })
   handle(
     ARX_IPC.walletExportBitcoinXpub,
-    async (event, addressType: unknown) => {
+    async (_event, addressType: unknown) => {
       const parsedAddressType = z.enum(BTC_ADDRESS_TYPES).parse(
         addressType
       ) as BtcAddressType
-      await requireNativeApproval(event, {
-        title: 'Reveal Bitcoin extended public key',
-        message: `Allow ARX to reveal the ${parsedAddressType} xPub?`,
-        detail:
-          'An extended public key exposes the complete address and balance history for this Bitcoin account.',
-        confirmLabel: 'Reveal xPub'
-      })
       return engine.exportBitcoinXpub(parsedAddressType)
     }
   )
@@ -700,6 +683,18 @@ export function registerWalletIpc(
     }
   )
   handle(ARX_IPC.walletGetAssetCatalog, () => engine.getAssetCatalog())
+  handle(ARX_IPC.walletAddCustomEvmNetwork, (_event, request: unknown) =>
+    engine.addCustomEvmNetwork(
+      customEvmNetworkInputSchema.parse(request) as AddCustomEvmNetworkRequest
+    )
+  )
+  handle(ARX_IPC.walletRemoveCustomEvmNetwork, (_event, request: unknown) =>
+    engine.removeCustomEvmNetwork(
+      removeCustomEvmNetworkRequestSchema.parse(
+        request
+      ) as RemoveCustomEvmNetworkRequest
+    )
+  )
   handle(ARX_IPC.walletAddCustomAsset, (_event, request: unknown) =>
     engine.addCustomAsset(
       addCustomAssetRequestSchema.parse(request) as AddCustomAssetRequest

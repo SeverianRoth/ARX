@@ -36,6 +36,7 @@ const forbiddenPaths = [
   /(^|\/)node_modules\//u,
   /^(?:out|dist|dist-update|coverage|captures|\.tmp|\.local)\//u,
   /^removed providers\//u,
+  /^QUESTIONABLE_LICENSES\.md$/u,
   /^docs\/anonymous-funded-evidence\.md$/u,
   /(^|\/)wallet-vault\.json$/u,
   /(^|\/)\.env(?:\.|$)/u,

@@ -1,6 +1,6 @@
 {
   "name": "arx",
-  "version": "0.1.61",
+  "version": "0.1.72",
   "private": true,
   "description": "ARX Windows-first self-custody wallet",
   "main": "./out/main/index.js",
@@ -24,6 +24,7 @@
     "verify:native:zcash": "node scripts/verify-zcash-sidecar.mjs",
     "prepare:native:zcash": "node scripts/prepare-zcash-sidecar.mjs && npm run verify:native:zcash",
     "prepare:native": "npm run prepare:native:proxy && npm run prepare:native:monero && npm run prepare:native:zcash",
+    "patch:railgun-runtime": "node scripts/patch-railgun-runtime.mjs",
     "integrity:railgun": "node scripts/generate-railgun-runtime-integrity.mjs",
     "patch:electron-builder:no-powershell": "node scripts/patch-electron-builder-no-powershell.mjs",
     "package:win": "npm run package:win:setup",
@@ -92,8 +93,9 @@
     "socks": "^2.8.9",
     "socks-proxy-agent": "10.1.0",
     "tiny-secp256k1": "^2.2.4",
+    "tweetnacl": "1.0.3",
     "velopack": "1.2.0",
-    "write-file-atomic": "6.0.0",
+    "write-file-atomic": "^6.0.0",
     "ws": "8.21.3",
     "zod": "^3.23.8"
   },

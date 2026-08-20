@@ -363,7 +363,7 @@ describe('direct EVM SDK service registration', () => {
       treasuryAddress: ARX_PUBLIC_TREASURY_ADDRESSES.evm
     })
     expect(quote.gas.swapGasLimit).toBe('125000')
-    expect(quote.gas.networkFeeNative).toBe('0.000000000000125')
+    expect(quote.gas.networkFeeNative).toBe('0.0000000000002')
     expect(quote.gas.totalFeeNative).toBe('0.000000000000625')
     expect(calculateDirectEvmRouteCommitment(quote)).toBe(routeCommitment)
     expect(estimateGas).toHaveBeenCalledWith({
@@ -401,6 +401,7 @@ describe('direct EVM SDK service registration', () => {
     })
     expect(unfundedQuote.amountIn).toBe('10.0')
     expect(unfundedQuote.gas.swapGasLimit).toBe('1062500')
+    expect(unfundedQuote.gas.networkFeeNative).toBeUndefined()
     expect(unfundedQuote.gas.feeEstimateComplete).toBe(false)
     expect(unfundedQuote.gas.feeWarning).toContain(
       'will be re-estimated before signing'
@@ -542,6 +543,7 @@ describe('direct EVM SDK service registration', () => {
     expect(quote.gas.approvalFeeNative).toBe('0.0000036340625')
     expect(quote.gas.swapGasLimit).toBe('243750')
     expect(quote.gas.swapFeeNative).toBe('0.000015234375')
+    expect(quote.gas.networkFeeNative).toBe('0.0000120758')
     expect(
       reviewedSwapGasLimit(
         approvalEstimate,
@@ -763,5 +765,49 @@ describe('public-mempool EVM swap runtime', () => {
         rawTransaction
       )
     ).rejects.toThrow(/wrong swap transaction hash/iu)
+  })
+
+  it('accepts a duplicate broadcast error only when the exact signed hash is known', async () => {
+    const runtime = PUBLIC_DIRECT_EVM_SWAP_RUNTIMES.polygon
+    const rawTransaction = await new Wallet(
+      `0x${'33'.repeat(32)}`
+    ).signTransaction({
+      chainId: runtime.chainId,
+      nonce: 7,
+      to: '0x4444444444444444444444444444444444444444',
+      value: 1n,
+      gasLimit: 21_000n,
+      maxFeePerGas: 2n,
+      maxPriorityFeePerGas: 1n,
+      type: 2
+    })
+    const parsedHash = Transaction.from(rawTransaction).hash!
+    const duplicateError = new Error('already exists')
+    const getTransactionReceipt = vi.fn().mockResolvedValue(null)
+    const getTransaction = vi.fn().mockResolvedValue({ hash: parsedHash })
+
+    await expect(
+      runtime.submitRawTransaction(
+        {
+          broadcastTransaction: vi.fn().mockRejectedValue(duplicateError),
+          getTransactionReceipt,
+          getTransaction
+        } as unknown as JsonRpcProvider,
+        rawTransaction
+      )
+    ).resolves.toBe(parsedHash)
+    expect(getTransactionReceipt).toHaveBeenCalledWith(parsedHash)
+    expect(getTransaction).toHaveBeenCalledWith(parsedHash)
+
+    await expect(
+      runtime.submitRawTransaction(
+        {
+          broadcastTransaction: vi.fn().mockRejectedValue(duplicateError),
+          getTransactionReceipt: vi.fn().mockResolvedValue(null),
+          getTransaction: vi.fn().mockResolvedValue(null)
+        } as unknown as JsonRpcProvider,
+        rawTransaction
+      )
+    ).rejects.toBe(duplicateError)
   })
 })

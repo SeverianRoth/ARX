@@ -22,6 +22,7 @@ import {
 import { normalizeRailgunHistory } from './railgunHistory'
 import {
   emptyAnonymousRailgunStatus,
+  normalizedRailgunScanProgress,
   RAILGUN_ETHEREUM_CHAIN_ID,
   RAILGUN_ETHEREUM_PROXY_ADDRESS,
   RAILGUN_ETHEREUM_RELAY_ADAPT_ADDRESS,
@@ -76,7 +77,10 @@ import {
 } from './railgunStorage'
 import {
   configureRailgunWakuProxy,
+  RAILGUN_BROADCASTER_SELECTION_MINIMUM_TTL_MS,
+  RAILGUN_BROADCASTER_SEND_MINIMUM_TTL_MS,
   type RailgunWakuBroadcasterCandidate,
+  selectCompatibleRailgunBroadcasterRefresh,
   selectRailgunBroadcasterForFeeToken,
   safeRailgunWakuDiagnostic,
   waitForRailgunBroadcasterSelection,
@@ -582,6 +586,15 @@ interface WakuBroadcasterClientLike {
   ): readonly RailgunWakuBroadcasterCandidate[] | undefined
 }
 
+interface RailgunBroadcasterFeeCacheLike {
+  getAuthorizedFee(tokenAddress: string):
+    | {
+        readonly feePerUnitGas: string
+        readonly expiration: number
+      }
+    | undefined
+}
+
 interface BroadcasterTransactionLike {
   send(): Promise<string>
 }
@@ -618,6 +631,7 @@ interface WorkerContext {
   readonly railgunAddress: string
   readonly chain: { readonly type: number; readonly id: number }
   readonly waku: WakuBroadcasterClientLike
+  readonly broadcasterFeeCache: RailgunBroadcasterFeeCacheLike
   readonly BroadcasterTransaction: BroadcasterTransactionConstructor
   readonly wakuAgent: { destroy(): void }
   readonly broadcasterLifecycle: RailgunBroadcasterLifecycle
@@ -728,14 +742,19 @@ function registerCallbacks(sdk: RailgunWalletSDK): void {
   sdk.setOnUTXOMerkletreeScanCallback((value) => {
     const event = eventObject(value)
     if (!isEthereumEvent(event)) return
+    const scanStatus = String(event.scanStatus ?? '')
     updateStatus({
       scan: {
         ...status.scan,
-        utxoStatus: String(event.scanStatus ?? ''),
-        utxoProgress: Number(event.progress ?? 0)
+        utxoStatus: scanStatus,
+        utxoProgress: normalizedRailgunScanProgress(
+          status.scan.utxoProgress,
+          scanStatus,
+          event.progress
+        )
       }
     })
-    if (String(event.scanStatus ?? '') === 'Incomplete') {
+    if (scanStatus === 'Incomplete') {
       scanRecovery.noteIncomplete()
     }
     updateReadyPhase()
@@ -743,14 +762,19 @@ function registerCallbacks(sdk: RailgunWalletSDK): void {
   sdk.setOnTXIDMerkletreeScanCallback((value) => {
     const event = eventObject(value)
     if (!isEthereumEvent(event)) return
+    const scanStatus = String(event.scanStatus ?? '')
     updateStatus({
       scan: {
         ...status.scan,
-        txidStatus: String(event.scanStatus ?? ''),
-        txidProgress: Number(event.progress ?? 0)
+        txidStatus: scanStatus,
+        txidProgress: normalizedRailgunScanProgress(
+          status.scan.txidProgress,
+          scanStatus,
+          event.progress
+        )
       }
     })
-    if (String(event.scanStatus ?? '') === 'Incomplete') {
+    if (scanStatus === 'Incomplete') {
       scanRecovery.noteIncomplete()
     }
     updateReadyPhase()
@@ -883,6 +907,7 @@ async function loadWakuClient(
   runtimeDirectory: string
 ): Promise<{
   readonly WakuBroadcasterClient: WakuBroadcasterClientLike
+  readonly BroadcasterFeeCache: RailgunBroadcasterFeeCacheLike
   readonly BroadcasterTransaction: BroadcasterTransactionConstructor
 }> {
   const moduleURL = pathToFileURL(
@@ -895,10 +920,38 @@ async function loadWakuClient(
       'index.js'
     )
   ).href
-  return (await import(moduleURL)) as {
+  const feeCacheModuleURL = pathToFileURL(
+    join(
+      runtimeDirectory,
+      'node_modules',
+      '@railgun-community',
+      'waku-broadcaster-client-node',
+      'dist',
+      'fees',
+      'broadcaster-fee-cache.js'
+    )
+  ).href
+  const [wakuModule, feeCacheModule] = await Promise.all([
+    import(moduleURL),
+    import(feeCacheModuleURL)
+  ])
+  const loaded = {
+    ...wakuModule,
+    BroadcasterFeeCache: Reflect.get(feeCacheModule, 'BroadcasterFeeCache')
+  } as {
     WakuBroadcasterClient: WakuBroadcasterClientLike
+    BroadcasterFeeCache: RailgunBroadcasterFeeCacheLike
     BroadcasterTransaction: BroadcasterTransactionConstructor
   }
+  if (
+    typeof loaded.WakuBroadcasterClient?.findBroadcastersForToken !==
+      'function' ||
+    typeof loaded.BroadcasterFeeCache?.getAuthorizedFee !== 'function' ||
+    typeof loaded.BroadcasterTransaction?.create !== 'function'
+  ) {
+    throw new Error('The official RAILGUN broadcaster runtime is invalid')
+  }
+  return loaded
 }
 
 async function initialize(request: RailgunWorkerInitializeRequest): Promise<void> {
@@ -1119,6 +1172,7 @@ async function initialize(request: RailgunWorkerInitializeRequest): Promise<void
       railgunAddress: walletInfo.railgunAddress,
       chain,
       waku,
+      broadcasterFeeCache: wakuModule.BroadcasterFeeCache,
       BroadcasterTransaction: wakuModule.BroadcasterTransaction,
       wakuAgent: wakuConfiguration.agent,
       broadcasterLifecycle,
@@ -1586,6 +1640,47 @@ function broadcasterFeeTokenSymbol(
   return tokenAddress === RAILGUN_ETHEREUM_WETH_ADDRESS ? 'WETH' : 'USDT'
 }
 
+function trustedAuthorizedFeePerUnitGas(
+  active: WorkerContext,
+  tokenAddress: RailgunBroadcasterFeeTokenAddress
+): bigint | undefined {
+  const trusted = active.broadcasterFeeCache.getAuthorizedFee(tokenAddress)
+  if (!trusted) return undefined
+  let feePerUnitGas: bigint
+  try {
+    feePerUnitGas = BigInt(trusted.feePerUnitGas)
+  } catch {
+    return undefined
+  }
+  if (
+    feePerUnitGas <= 0n ||
+    !Number.isFinite(trusted.expiration) ||
+    trusted.expiration <
+      Date.now() + RAILGUN_BROADCASTER_SELECTION_MINIMUM_TTL_MS
+  ) {
+    return undefined
+  }
+  return feePerUnitGas
+}
+
+function railgunBroadcasterQuote(
+  selected: RailgunWakuBroadcasterCandidate,
+  selectedFeeTokenAddress: RailgunBroadcasterFeeTokenAddress,
+  useRelayAdapt: boolean
+): RailgunBroadcasterQuote {
+  return {
+    railgunAddress: selected.railgunAddress,
+    tokenAddress: selectedFeeTokenAddress,
+    feePerUnitGas: selected.tokenFee.feePerUnitGas,
+    expiration: selected.tokenFee.expiration,
+    feesId: selected.tokenFee.feesID,
+    relayAdapt: selected.tokenFee.relayAdapt,
+    reliability: selected.tokenFee.reliability,
+    availableWallets: selected.tokenFee.availableWallets,
+    useRelayAdapt
+  }
+}
+
 async function currentBroadcaster(
   active: WorkerContext,
   useRelayAdapt: boolean,
@@ -1626,14 +1721,22 @@ async function currentBroadcaster(
     throw new Error('RAILGUN broadcaster is not connected')
   }
   const findPreferredBroadcaster = () => {
-    const primary = selectRailgunBroadcasterForFeeToken(
-      active.waku.findBroadcastersForToken(
-        active.chain,
-        feeTokenAddress,
-        useRelayAdapt
-      ),
+    const primaryCandidates = active.waku.findBroadcastersForToken(
+      active.chain,
+      feeTokenAddress,
+      useRelayAdapt
+    )
+    const primaryAuthorizedFee = trustedAuthorizedFeePerUnitGas(
+      active,
       feeTokenAddress
     )
+    const primary = primaryAuthorizedFee === undefined
+      ? undefined
+      : selectRailgunBroadcasterForFeeToken(
+          primaryCandidates,
+          feeTokenAddress,
+          primaryAuthorizedFee
+        )
     if (primary) {
       return { selected: primary, feeTokenAddress }
     }
@@ -1641,14 +1744,22 @@ async function currentBroadcaster(
       fallbackFeeTokenAddress &&
       fallbackFeeTokenAddress !== feeTokenAddress
     ) {
-      const fallback = selectRailgunBroadcasterForFeeToken(
-        active.waku.findBroadcastersForToken(
-          active.chain,
-          fallbackFeeTokenAddress,
-          useRelayAdapt
-        ),
+      const fallbackCandidates = active.waku.findBroadcastersForToken(
+        active.chain,
+        fallbackFeeTokenAddress,
+        useRelayAdapt
+      )
+      const fallbackAuthorizedFee = trustedAuthorizedFeePerUnitGas(
+        active,
         fallbackFeeTokenAddress
       )
+      const fallback = fallbackAuthorizedFee === undefined
+        ? undefined
+        : selectRailgunBroadcasterForFeeToken(
+            fallbackCandidates,
+            fallbackFeeTokenAddress,
+            fallbackAuthorizedFee
+          )
       if (fallback) {
         return {
           selected: fallback,
@@ -1698,17 +1809,11 @@ async function currentBroadcaster(
     RAILGUN_ETHEREUM_RELAY_ADAPT_ADDRESS.toLowerCase()) {
     throw new Error('RAILGUN broadcaster quoted an unexpected Relay Adapt deployment')
   }
-  return {
-    railgunAddress: selected.railgunAddress,
-    tokenAddress: selectedFeeTokenAddress,
-    feePerUnitGas: selected.tokenFee.feePerUnitGas,
-    expiration: selected.tokenFee.expiration,
-    feesId: selected.tokenFee.feesID,
-    relayAdapt: selected.tokenFee.relayAdapt,
-    reliability: selected.tokenFee.reliability,
-    availableWallets: selected.tokenFee.availableWallets,
+  return railgunBroadcasterQuote(
+    selected,
+    selectedFeeTokenAddress,
     useRelayAdapt
-  }
+  )
 }
 
 function assertFreshBroadcaster(
@@ -1716,13 +1821,14 @@ function assertFreshBroadcaster(
   useRelayAdapt: boolean,
   expectedFeeTokenAddress:
     | typeof RAILGUN_ETHEREUM_USDT_ADDRESS
-    | typeof RAILGUN_ETHEREUM_WETH_ADDRESS
+    | typeof RAILGUN_ETHEREUM_WETH_ADDRESS,
+  minimumRemainingMs = RAILGUN_BROADCASTER_SELECTION_MINIMUM_TTL_MS
 ): void {
   if (
     quote.tokenAddress.toLowerCase() !==
       expectedFeeTokenAddress.toLowerCase() ||
     quote.useRelayAdapt !== useRelayAdapt ||
-    quote.expiration < Date.now() + 40_000 ||
+    quote.expiration < Date.now() + minimumRemainingMs ||
     BigInt(quote.feePerUnitGas) <= 0n ||
     (useRelayAdapt &&
       quote.relayAdapt.toLowerCase() !==
@@ -1730,6 +1836,37 @@ function assertFreshBroadcaster(
   ) {
     throw new Error('Reviewed RAILGUN broadcaster quote expired or changed')
   }
+}
+
+function refreshedBroadcasterForSend(
+  active: WorkerContext,
+  reviewed: RailgunBroadcasterQuote
+): RailgunBroadcasterQuote {
+  const feeTokenAddress = supportedBroadcasterFeeTokenAddress(
+    reviewed.tokenAddress
+  )
+  const refreshed = selectCompatibleRailgunBroadcasterRefresh(
+    active.waku.findBroadcastersForToken(
+      active.chain,
+      feeTokenAddress,
+      reviewed.useRelayAdapt
+    ),
+    reviewed
+  )
+  if (refreshed) {
+    return railgunBroadcasterQuote(
+      refreshed,
+      feeTokenAddress,
+      reviewed.useRelayAdapt
+    )
+  }
+  assertFreshBroadcaster(
+    reviewed,
+    reviewed.useRelayAdapt,
+    feeTokenAddress,
+    RAILGUN_BROADCASTER_SEND_MINIMUM_TTL_MS
+  )
+  return reviewed
 }
 
 function feeTokenDetails(
@@ -2873,7 +3010,14 @@ async function broadcastPrivateTransaction(
   request: RailgunBroadcastPrivateTransactionRequest
 ): Promise<RailgunBroadcastPrivateTransactionResult> {
   const active = activePrivateContext()
-  const prepared = request.prepared
+  const reviewedPrepared = request.prepared
+  const prepared = {
+    ...reviewedPrepared,
+    broadcaster: refreshedBroadcasterForSend(
+      active,
+      reviewedPrepared.broadcaster
+    )
+  }
   assertOperationId(prepared.operationId)
   const unshieldAllowsAlternateFeeToken =
     prepared.operationKind === 'usdt' ||
@@ -2883,7 +3027,8 @@ async function broadcastPrivateTransaction(
     prepared.useRelayAdapt,
     unshieldAllowsAlternateFeeToken
       ? supportedBroadcasterFeeTokenAddress(prepared.broadcaster.tokenAddress)
-      : RAILGUN_ETHEREUM_USDT_ADDRESS
+      : RAILGUN_ETHEREUM_USDT_ADDRESS,
+    RAILGUN_BROADCASTER_SEND_MINIMUM_TTL_MS
   )
   await validatePreparedPrivateTransaction(active, prepared)
   const broadcasterTransaction = await active.BroadcasterTransaction.create(

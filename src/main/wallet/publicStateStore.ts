@@ -143,10 +143,14 @@ const evmOutgoingTransactionSchema: z.ZodType<EvmOutgoingTransaction> = z
         message: 'Custom EVM journal network identity is inconsistent'
       })
     }
-    if (customAsset !== Boolean(transaction.customToken)) {
+    if (
+      (Boolean(transaction.customToken) && !customAsset) ||
+      (customAsset && !transaction.customToken && !customNetwork) ||
+      (customNetwork && !customAsset)
+    ) {
       context.addIssue({
         code: z.ZodIssueCode.custom,
-        message: 'Custom EVM journal token identity is inconsistent'
+        message: 'Custom EVM journal asset identity is inconsistent'
       })
     }
     if (transaction.customNetwork) {
@@ -1172,6 +1176,22 @@ const customAssetDefinitionSchema = z
         path: ['decimals'],
         message: 'ARX supports custom EVM tokens with 0 to 30 decimals'
       })
+    }
+    if (asset.protocol === 'evm-native') {
+      const chainId = asset.metadata.chainId
+      if (
+        !asset.networkId.startsWith('custom-evm-') ||
+        asset.environment !== 'custom' ||
+        asset.decimals !== 18 ||
+        !chainId ||
+        !/^\d+$/u.test(chainId) ||
+        asset.adapterAssetId !== `evm:native:${chainId}`
+      ) {
+        context.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: 'Custom EVM native asset identity is inconsistent'
+        })
+      }
     }
   })
 

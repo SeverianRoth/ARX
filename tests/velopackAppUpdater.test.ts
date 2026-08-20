@@ -14,8 +14,6 @@ vi.mock('velopack', () => ({
 
 import {
   createVelopackUpdaterPort,
-  isOfficialUpdateFeedUrl,
-  OFFICIAL_UPDATE_FEED_URL,
   parseRuntimeUpdateFeedUrl
 } from '../src/main/update/velopackAppUpdater'
 import type {
@@ -63,17 +61,6 @@ describe('Velopack installed update adapter', () => {
     expect(parseRuntimeUpdateFeedUrl('http://localhost:3000/windows/')).toBe(
       'http://localhost:3000/windows'
     )
-  })
-
-  it('enables installed updates only for the repository release feed', () => {
-    expect(OFFICIAL_UPDATE_FEED_URL).toBe(
-      'https://github.com/SeverianRoth/ARX/releases/latest/download'
-    )
-    expect(isOfficialUpdateFeedUrl(`${OFFICIAL_UPDATE_FEED_URL}/`)).toBe(true)
-    expect(isOfficialUpdateFeedUrl('https://updates.example.com/windows')).toBe(
-      false
-    )
-    expect(isOfficialUpdateFeedUrl('http://127.0.0.1:3000')).toBe(false)
   })
 
   it.each([

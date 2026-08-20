@@ -81,6 +81,8 @@ import {
 } from './evmNetworks'
 import {
   assertEvmPreparedNonceCurrent,
+  createCustomEvmNetworkAdapterOptions,
+  createEvmChainAdapter,
   prepareEvmPendingTransactionAction,
   prepareEvmWalletConnectTransaction,
   type EvmWalletConnectTransactionRequest
@@ -91,6 +93,10 @@ import { TronTransactionJournal } from './tronTransactionJournal'
 import { XrpTransactionJournal } from './xrpTransactionJournal'
 import { PublicStateStore } from './publicStateStore'
 import { SOLANA_TOKENS } from './networkConfig'
+import {
+  prepareSolanaWalletConnectTransaction,
+  type SolanaWalletConnectTransactionDraft
+} from './solanaTransactions'
 import { createWalletChainRegistry } from './chainRuntimeRegistry'
 import { SessionSigningKeyStore } from './signingKeyStore'
 import {
@@ -115,6 +121,7 @@ import {
   customAssetChainId,
   customAssetFeePresentation
 } from './customAssetOperations'
+import { createCustomEvmNativeAsset } from './customAssets'
 import {
   SUI_CHAIN_ID,
   SUI_COIN_TYPE,
@@ -193,6 +200,13 @@ export interface UtxoProductAccountLease {
 
 export interface WalletSignedTransactionCheckpoint {
   readonly transactionId: string
+  readonly signedFormat: string
+  readonly signedTransactionBase64: string
+  readonly preparedCommitment: string
+}
+
+export interface WalletSignedTransactionResult {
+  readonly transactionId?: string
   readonly signedFormat: string
   readonly signedTransactionBase64: string
   readonly preparedCommitment: string
@@ -341,24 +355,44 @@ function assertEvmPreparedSigningPolicy(
 ): void {
   if (prepared.chainId !== 'evm') return
   if (customAsset) {
-    const contractAddress = customAsset.metadata.contractAddress
     if (
-      customAsset.protocol !== 'evm-erc20' ||
       customAsset.networkId !== prepared.networkId ||
       prepared.intent.assetId.toLowerCase() !==
-        customAsset.adapterAssetId.toLowerCase() ||
-      !contractAddress ||
-      customAsset.adapterAssetId.toLowerCase() !==
-        `evm:erc20:${contractAddress.toLowerCase()}`
+        customAsset.adapterAssetId.toLowerCase()
     ) {
       throw new ChainAdapterError(
         'verification_failed',
-        'Custom EVM token identity changed before signing',
+        'Custom EVM asset identity changed before signing',
         {
           chainId: 'evm',
           networkId: prepared.networkId,
           operation: 'broadcastPrepared'
         }
+      )
+    }
+    if (customAsset.protocol === 'evm-erc20') {
+      const contractAddress = customAsset.metadata.contractAddress
+      if (
+        !contractAddress ||
+        customAsset.adapterAssetId.toLowerCase() !==
+          `evm:erc20:${contractAddress.toLowerCase()}`
+      ) {
+        throw new ChainAdapterError(
+          'verification_failed',
+          'Custom EVM token identity changed before signing'
+        )
+      }
+    } else if (
+      customAsset.protocol !== 'evm-native' ||
+      !customNetwork ||
+      customNetwork.id !== customAsset.networkId ||
+      customAsset.adapterAssetId !== `evm:native:${customNetwork.chainId}` ||
+      customAsset.decimals !== 18 ||
+      customAsset.symbol !== customNetwork.nativeSymbol
+    ) {
+      throw new ChainAdapterError(
+        'verification_failed',
+        'Custom EVM native asset identity changed before signing'
       )
     }
   }
@@ -595,6 +629,7 @@ export class TransactionService {
               draft.amount,
               assetDecimals(draft)
             ).toString(),
+        ...(draft.memo ? { memo: draft.memo } : {}),
         ...(draft.sendMax ? { options: { sendMax: true } } : {}),
         signingKey: key
       } as ChainSendRequest & { signingKey: SigningKeyReference })
@@ -615,7 +650,8 @@ export class TransactionService {
   async previewWalletConnectTransaction(
     profile: WalletPublicProfile,
     seed: Buffer,
-    request: Omit<EvmWalletConnectTransactionRequest, 'signingKey'>
+    request: Omit<EvmWalletConnectTransactionRequest, 'signingKey'>,
+    customNetwork?: CustomEvmNetworkDefinition
   ): Promise<WalletTransactionPreview> {
     if (request.from.toLowerCase() !== profile.evmAddress.toLowerCase()) {
       seed.fill(0)
@@ -624,15 +660,102 @@ export class TransactionService {
       )
     }
     const key = this.#keys.addVault('evm', seed, profile.accountIndex)
+    let configuredAdapter: ChainAdapter | undefined
+    let registered = false
     try {
+      if (customNetwork && customNetwork.id !== request.networkId) {
+        throw new Error(
+          'WalletConnect custom network does not match the reviewed request'
+        )
+      }
+      if (!customNetwork && request.networkId.startsWith('custom-evm-')) {
+        throw new Error(
+          'WalletConnect custom network definition is unavailable'
+        )
+      }
+      const adapterOptions = customNetwork
+        ? createCustomEvmNetworkAdapterOptions(customNetwork)
+        : undefined
+      const customAsset = customNetwork
+        ? createCustomEvmNativeAsset(customNetwork)
+        : undefined
+      configuredAdapter = customNetwork
+        ? createEvmChainAdapter(this.#adapterContext, adapterOptions)
+        : undefined
       const transaction = await prepareEvmWalletConnectTransaction(
         this.#adapterContext,
-        { ...request, signingKey: key }
+        { ...request, signingKey: key },
+        adapterOptions
       )
       this.#assertPrepared(
         transaction,
         'evm',
         request.networkId,
+        'send',
+        key
+      )
+      const presentation = presentationFromPrepared(transaction)
+      const preview = this.#registerPrepared(
+        transaction,
+        key,
+        profile.id,
+        {
+          ...(customNetwork ? { customEvmNetwork: customNetwork } : {}),
+          ...(customAsset ? { customAsset } : {}),
+          ...(configuredAdapter
+            ? {
+                broadcaster: (verified) =>
+                  configuredAdapter!.broadcastPrepared(verified),
+                disposeAdapter: () => configuredAdapter!.dispose?.()
+              }
+            : {})
+        }
+      )
+      registered = true
+      try {
+        const result = toWalletTransactionPreview(preview, presentation)
+        return customAsset
+          ? {
+              ...result,
+              assetId: customAsset.id,
+              networkId: customAsset.networkId
+            }
+          : result
+      } catch (error) {
+        this.cancel(preview.id)
+        throw error
+      }
+    } catch (error) {
+      if (!registered) {
+        this.#keys.dispose(key)
+        await configuredAdapter?.dispose?.()
+      }
+      throw error
+    }
+  }
+
+  async previewWalletConnectSolanaTransaction(
+    profile: WalletPublicProfile,
+    seed: Buffer,
+    draft: SolanaWalletConnectTransactionDraft
+  ): Promise<WalletTransactionPreview> {
+    if (draft.expectedSigner !== profile.solanaAddress) {
+      seed.fill(0)
+      throw new Error(
+        'WalletConnect Solana signer does not match the bound wallet profile'
+      )
+    }
+    const key = this.#keys.addVault('solana', seed, profile.accountIndex)
+    try {
+      const transaction = await prepareSolanaWalletConnectTransaction(
+        this.#adapterContext,
+        draft,
+        key
+      )
+      this.#assertPrepared(
+        transaction,
+        'solana',
+        'solana',
         'send',
         key
       )
@@ -657,7 +780,7 @@ export class TransactionService {
   ): Promise<WalletTransactionPreview> {
     if (draft.assetId !== asset.id) {
       keyMaterial.fill(0)
-      throw new Error('The custom-token send request does not match the profile catalog')
+      throw new Error('The custom-asset send request does not match the profile catalog')
     }
     const chainId = customAssetChainId(asset)
     if (draft.sendMax && chainId !== 'evm') {
@@ -2042,6 +2165,27 @@ export class TransactionService {
           }
           return await confirmPrepared()
         }
+      )
+    } finally {
+      this.#release(previewId)
+    }
+  }
+
+  async signOnly(previewId: string): Promise<WalletSignedTransactionResult> {
+    try {
+      return await this.#store.confirm(
+        previewId,
+        this.#signer,
+        async (verified) => ({
+          ...(verified.signed.transactionId
+            ? { transactionId: verified.signed.transactionId }
+            : {}),
+          signedFormat: verified.signed.format,
+          signedTransactionBase64: Buffer.from(
+            verified.signed.encoded
+          ).toString('base64'),
+          preparedCommitment: verified.prepared.commitment
+        })
       )
     } finally {
       this.#release(previewId)

@@ -2,10 +2,10 @@
 
 const packageMetadata = require('./package.json')
 const {
-  resolveUpdateFeedUrl
+  requireUpdateFeedUrl
 } = require('./scripts/update-feed-config.cjs')
 
-const updateFeedUrl = resolveUpdateFeedUrl(
+const updateFeedUrl = requireUpdateFeedUrl(
   process.env.ARX_UPDATE_FEED_URL
 )
 const base = packageMetadata.build

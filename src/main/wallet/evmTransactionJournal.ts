@@ -164,10 +164,23 @@ function journalToken(
     if (
       !customAsset ||
       customAsset.id !== assetId ||
-      customAsset.protocol !== 'evm-erc20' ||
       customAsset.networkId !== network.networkId
     ) {
-      throw new Error('Custom EVM journal token identity is unavailable')
+      throw new Error('Custom EVM journal asset identity is unavailable')
+    }
+    if (customAsset.protocol === 'evm-native') {
+      if (
+        !network.custom ||
+        customAsset.adapterAssetId !== network.nativeAssetId ||
+        customAsset.decimals !== network.nativeDecimals ||
+        customAsset.symbol !== network.nativeSymbol
+      ) {
+        throw new Error('Custom EVM journal native asset is inconsistent')
+      }
+      return undefined
+    }
+    if (customAsset.protocol !== 'evm-erc20') {
+      throw new Error('Custom EVM journal protocol is unsupported')
     }
     const contractAddress = customAsset.metadata.contractAddress
     if (
@@ -245,7 +258,8 @@ function journalTokenForEntry(
 ): CustomTokenSnapshot | undefined {
   if (transaction.customToken) return transaction.customToken
   if (network.custom) {
-    throw new Error('Custom EVM journal token metadata is unavailable')
+    if (transaction.assetId.startsWith('custom-')) return undefined
+    throw new Error('Custom EVM journal asset metadata is unavailable')
   }
   if (transaction.assetId === network.nativeAssetId) return undefined
   const token = network.config.tokens[transaction.assetId as WalletAssetId]
@@ -300,14 +314,28 @@ function sameHash(first: string, second: string): boolean {
 
 function assertSignedIntent(
   transaction: Transaction,
-  network: JournalNetwork,
   token: CustomTokenSnapshot | undefined,
-  assetId: EvmOutgoingTransaction['assetId'],
+  nativeAsset: boolean,
   operation: EvmOutgoingTransaction['operation'],
-  intent: VerifiedPreparedTransaction['prepared']['intent']
+  intent: VerifiedPreparedTransaction['prepared']['intent'],
+  walletConnectUnsignedPayload?: Uint8Array
 ): void {
   const amount = BigInt(intent.amountAtomic)
-  if (operation === 'cancel') {
+  if (walletConnectUnsignedPayload) {
+    if (
+      operation !== 'send' ||
+      token ||
+      !nativeAsset ||
+      transaction.to?.toLowerCase() !== intent.to.toLowerCase() ||
+      transaction.value !== amount ||
+      transaction.unsignedSerialized.toLowerCase() !==
+        hexlify(walletConnectUnsignedPayload).toLowerCase()
+    ) {
+      throw new Error(
+        'Signed WalletConnect transaction does not match its exact reviewed bytes'
+      )
+    }
+  } else if (operation === 'cancel') {
     if (
       transaction.to?.toLowerCase() !== intent.from.toLowerCase() ||
       intent.to.toLowerCase() !== intent.from.toLowerCase() ||
@@ -317,7 +345,7 @@ function assertSignedIntent(
     ) {
       throw new Error('Signed EVM cancellation does not match its journal intent')
     }
-  } else if (!token && assetId === network.nativeAssetId) {
+  } else if (!token && nativeAsset) {
     if (
       transaction.to?.toLowerCase() !== intent.to.toLowerCase() ||
       transaction.value !== amount ||
@@ -401,6 +429,9 @@ export class EvmTransactionJournal {
     const assetId = (customAsset?.id ?? preparedAssetId) as
       EvmOutgoingTransaction['assetId']
     const token = journalToken(network, assetId, customAsset)
+    const nativeAsset =
+      preparedAssetId === network.nativeAssetId ||
+      customAsset?.protocol === 'evm-native'
     const replacement = replacementMetadata(verified)
     const operation =
       replacement.operation ??
@@ -420,11 +451,13 @@ export class EvmTransactionJournal {
     }
     assertSignedIntent(
       decoded,
-      network,
       token,
-      assetId,
+      nativeAsset,
       operation,
-      verified.prepared.intent
+      verified.prepared.intent,
+      verified.prepared.chainData.walletConnect === undefined
+        ? undefined
+        : verified.prepared.signing.payload
     )
     const timestamp = new Date(this.#now()).toISOString()
     return this.#store.upsertEvmTransaction({

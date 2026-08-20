@@ -20,7 +20,7 @@ describe('ARX update eligibility and presentation', () => {
         isPackaged: true,
         platform: 'win32',
         hasUpdateConfiguration: true,
-        hasTrustedReleaseSource: true
+        hasTrustedReleaseVerifier: true
       })
     ).toBe(true)
     expect(
@@ -29,7 +29,7 @@ describe('ARX update eligibility and presentation', () => {
         platform: 'win32',
         portableExecutableFile: 'D:\\ARX Portable.exe',
         hasUpdateConfiguration: true,
-        hasTrustedReleaseSource: true
+        hasTrustedReleaseVerifier: true
       })
     ).toBe(false)
     expect(
@@ -37,7 +37,7 @@ describe('ARX update eligibility and presentation', () => {
         isPackaged: false,
         platform: 'win32',
         hasUpdateConfiguration: true,
-        hasTrustedReleaseSource: true
+        hasTrustedReleaseVerifier: true
       })
     ).toBe(false)
     expect(
@@ -45,7 +45,7 @@ describe('ARX update eligibility and presentation', () => {
         isPackaged: true,
         platform: 'win32',
         hasUpdateConfiguration: false,
-        hasTrustedReleaseSource: true
+        hasTrustedReleaseVerifier: true
       })
     ).toBe(false)
     expect(
@@ -53,7 +53,7 @@ describe('ARX update eligibility and presentation', () => {
         isPackaged: true,
         platform: 'win32',
         hasUpdateConfiguration: true,
-        hasTrustedReleaseSource: false
+        hasTrustedReleaseVerifier: false
       })
     ).toBe(false)
   })

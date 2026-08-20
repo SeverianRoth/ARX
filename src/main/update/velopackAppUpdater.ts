@@ -2,7 +2,6 @@ import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 
 import { app } from 'electron'
-import packageMetadata from '../../../package.json'
 import {
   UpdateManager,
   type UpdateInfo,
@@ -20,7 +19,11 @@ interface VelopackCandidate extends AppUpdateCandidate {
   readonly opaque: UpdateInfo | VelopackAsset
 }
 
-export const OFFICIAL_UPDATE_FEED_URL = packageMetadata.arx.updateFeedUrl
+// Velopack validates feed hashes, but this build does not yet pin and verify a
+// publisher signature rooted outside that same mutable feed. Installed updates
+// therefore remain fail-closed instead of treating feed-controlled hashes as
+// release authenticity.
+export const TRUSTED_UPDATE_SIGNATURES_ENFORCED = false
 
 export function parseRuntimeUpdateFeedUrl(value: unknown): string {
   if (typeof value !== 'string' || value.trim().length === 0) {
@@ -46,17 +49,6 @@ export function parseRuntimeUpdateFeedUrl(value: unknown): string {
   }
 
   return parsed.toString().replace(/\/$/u, '')
-}
-
-export function isOfficialUpdateFeedUrl(value: unknown): boolean {
-  try {
-    return (
-      parseRuntimeUpdateFeedUrl(value) ===
-      parseRuntimeUpdateFeedUrl(OFFICIAL_UPDATE_FEED_URL)
-    )
-  } catch {
-    return false
-  }
 }
 
 function readUpdateFeedUrl(configurationPath: string): string {
@@ -114,28 +106,18 @@ function disabledUpdaterPort(): AppUpdaterPort {
 
 export function createVelopackAppUpdateService(): AppUpdateService {
   const configurationPath = join(process.resourcesPath, 'app-update.yml')
-  const hasUpdateConfiguration = existsSync(configurationPath)
-  let feedUrl: string | null = null
-  if (hasUpdateConfiguration) {
-    try {
-      feedUrl = readUpdateFeedUrl(configurationPath)
-    } catch (error: unknown) {
-      console.error('[update] ARX update feed configuration is invalid', error)
-    }
-  }
-
   let enabled = isInstalledUpdateBuild({
     isPackaged: app.isPackaged,
     platform: process.platform,
     portableExecutableFile: process.env.PORTABLE_EXECUTABLE_FILE,
-    hasUpdateConfiguration,
-    hasTrustedReleaseSource: isOfficialUpdateFeedUrl(feedUrl)
+    hasUpdateConfiguration: existsSync(configurationPath),
+    hasTrustedReleaseVerifier: TRUSTED_UPDATE_SIGNATURES_ENFORCED
   })
   let updater = disabledUpdaterPort()
 
-  if (enabled && feedUrl) {
+  if (enabled) {
     try {
-      const manager = new UpdateManager(feedUrl)
+      const manager = new UpdateManager(readUpdateFeedUrl(configurationPath))
       if (manager.isPortable()) {
         enabled = false
       } else {

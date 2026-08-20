@@ -11,8 +11,10 @@ import { pathToFileURL } from 'node:url'
 
 import type { ARXProxyEndpoint } from '../../shared/proxy'
 import {
+  RAILGUN_ETHEREUM_RELAY_ADAPT_ADDRESS,
   RAILGUN_ETHEREUM_WETH_ADDRESS,
-  RAILGUN_WAKU_DIRECT_PEERS
+  RAILGUN_WAKU_DIRECT_PEERS,
+  type RailgunBroadcasterQuote
 } from './railgunProtocol'
 
 const WAKU_TLS_TIMEOUT_MS = 30_000
@@ -31,6 +33,11 @@ const RAILGUN_BROADCASTER_READY_POLL_MS = 250
  */
 export const RAILGUN_WETH_MINIMUM_BROADCASTER_FEE_PER_UNIT_GAS =
   1_100_000_000_000_000_000n
+export const RAILGUN_BROADCASTER_SELECTION_MINIMUM_TTL_MS = 40_000
+export const RAILGUN_BROADCASTER_SEND_MINIMUM_TTL_MS = 5_000
+const RAILGUN_BROADCASTER_FEE_RATIO_SCALE = 10_000n
+const RAILGUN_USDT_MINIMUM_AUTHORIZED_FEE_RATIO_BASIS_POINTS = 10_000n
+const RAILGUN_WETH_MINIMUM_AUTHORIZED_FEE_RATIO_BASIS_POINTS = 11_000n
 
 export interface RailgunWakuBroadcasterCandidate {
   readonly railgunAddress: string
@@ -47,13 +54,30 @@ export interface RailgunWakuBroadcasterCandidate {
 
 export function selectRailgunBroadcasterForFeeToken(
   candidates: readonly RailgunWakuBroadcasterCandidate[] | undefined,
-  feeTokenAddress: string
+  feeTokenAddress: string,
+  authorizedFeePerUnitGas?: bigint
 ): RailgunWakuBroadcasterCandidate | undefined {
   const expectedToken = feeTokenAddress.toLowerCase()
-  const minimumFeePerUnitGas =
+  const fixedMinimumFeePerUnitGas =
     expectedToken === RAILGUN_ETHEREUM_WETH_ADDRESS.toLowerCase()
       ? RAILGUN_WETH_MINIMUM_BROADCASTER_FEE_PER_UNIT_GAS
       : 1n
+  const authorizedRatioBasisPoints =
+    expectedToken === RAILGUN_ETHEREUM_WETH_ADDRESS.toLowerCase()
+      ? RAILGUN_WETH_MINIMUM_AUTHORIZED_FEE_RATIO_BASIS_POINTS
+      : RAILGUN_USDT_MINIMUM_AUTHORIZED_FEE_RATIO_BASIS_POINTS
+  const authorizedMinimumFeePerUnitGas =
+    authorizedFeePerUnitGas && authorizedFeePerUnitGas > 0n
+      ? (
+          authorizedFeePerUnitGas * authorizedRatioBasisPoints +
+          RAILGUN_BROADCASTER_FEE_RATIO_SCALE -
+          1n
+        ) / RAILGUN_BROADCASTER_FEE_RATIO_SCALE
+      : 1n
+  const minimumFeePerUnitGas =
+    fixedMinimumFeePerUnitGas > authorizedMinimumFeePerUnitGas
+      ? fixedMinimumFeePerUnitGas
+      : authorizedMinimumFeePerUnitGas
   const viable = (candidates ?? []).flatMap((candidate) => {
     let feePerUnitGas: bigint
     try {
@@ -76,6 +100,71 @@ export function selectRailgunBroadcasterForFeeToken(
   viable.sort((left, right) => {
     if (left.feePerUnitGas < right.feePerUnitGas) return -1
     if (left.feePerUnitGas > right.feePerUnitGas) return 1
+    return right.candidate.tokenFee.reliability -
+      left.candidate.tokenFee.reliability
+  })
+  return viable[0]?.candidate
+}
+
+/**
+ * A RAILGUN proof binds the broadcaster address and exact fee payment, but it
+ * does not bind the broadcaster's short-lived fee-cache identifier. The
+ * official broadcaster reference rotates that identifier every fee broadcast
+ * and keeps it for only five minutes. After a slow first proof, reuse only a
+ * newer quote from the same broadcaster whose required unit fee is no higher
+ * than the amount already proved. This preserves every reviewed economic term
+ * while avoiding expiry between proof completion and submission.
+ */
+export function selectCompatibleRailgunBroadcasterRefresh(
+  candidates: readonly RailgunWakuBroadcasterCandidate[] | undefined,
+  reviewed: RailgunBroadcasterQuote,
+  now = Date.now()
+): RailgunWakuBroadcasterCandidate | undefined {
+  const reviewedFeePerUnitGas = BigInt(reviewed.feePerUnitGas)
+  const expectedAddress = reviewed.railgunAddress.toLowerCase()
+  const expectedToken = reviewed.tokenAddress.toLowerCase()
+  const expectedRelayAdapt = reviewed.relayAdapt.toLowerCase()
+  const viable = (candidates ?? []).flatMap((candidate) => {
+    let feePerUnitGas: bigint
+    try {
+      feePerUnitGas = BigInt(candidate.tokenFee.feePerUnitGas)
+    } catch {
+      return []
+    }
+    if (
+      candidate.railgunAddress.toLowerCase() !== expectedAddress ||
+      candidate.tokenAddress.toLowerCase() !== expectedToken ||
+      feePerUnitGas <= 0n ||
+      feePerUnitGas > reviewedFeePerUnitGas ||
+      !/^[a-zA-Z0-9:_-]{1,160}$/u.test(candidate.tokenFee.feesID) ||
+      !Number.isFinite(candidate.tokenFee.expiration) ||
+      candidate.tokenFee.expiration <
+        now + RAILGUN_BROADCASTER_SEND_MINIMUM_TTL_MS ||
+      !Number.isFinite(candidate.tokenFee.availableWallets) ||
+      candidate.tokenFee.availableWallets <= 0 ||
+      !Number.isFinite(candidate.tokenFee.reliability) ||
+      candidate.tokenFee.reliability < 0 ||
+      (reviewed.useRelayAdapt &&
+        (candidate.tokenFee.relayAdapt.toLowerCase() !== expectedRelayAdapt ||
+          candidate.tokenFee.relayAdapt.toLowerCase() !==
+            RAILGUN_ETHEREUM_RELAY_ADAPT_ADDRESS.toLowerCase()))
+    ) {
+      return []
+    }
+    return [{ candidate, feePerUnitGas }]
+  })
+  viable.sort((left, right) => {
+    if (
+      left.candidate.tokenFee.expiration !==
+      right.candidate.tokenFee.expiration
+    ) {
+      return (
+        right.candidate.tokenFee.expiration -
+        left.candidate.tokenFee.expiration
+      )
+    }
+    if (left.feePerUnitGas > right.feePerUnitGas) return -1
+    if (left.feePerUnitGas < right.feePerUnitGas) return 1
     return right.candidate.tokenFee.reliability -
       left.candidate.tokenFee.reliability
   })

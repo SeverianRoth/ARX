@@ -14,12 +14,12 @@ import { createTronAdapter } from '../chains/tron/adapter'
 import { DEFAULT_TRON_NETWORKS } from '../chains/tron/config'
 import type { TronNetworkConfig, TronTokenDefinition } from '../chains/tron/types'
 import {
+  createCustomEvmNetworkAdapterOptions,
   createEvmChainAdapter,
   type CreateEvmChainAdapterOptions
 } from './evmTransactions'
 import {
-  getEvmNetworkConfig,
-  getEvmNetworkConfigByChainId
+  getEvmNetworkConfig
 } from './evmNetworks'
 import {
   createSolanaChainAdapter,
@@ -39,52 +39,52 @@ function evmOptions(
   asset: CustomAssetDefinition,
   customNetwork?: CustomEvmNetworkDefinition
 ): CreateEvmChainAdapterOptions {
-  const contractAddress = getAddress(
-    metadata(asset, 'contractAddress').toLowerCase()
-  )
-  if (asset.decimals < 0 || asset.decimals > 30) {
-    throw new Error('ARX supports custom EVM tokens with 0 to 30 decimals')
+  if (asset.protocol !== 'evm-erc20' && asset.protocol !== 'evm-native') {
+    throw new Error('The custom asset is not an EVM asset')
   }
-  if (
-    asset.adapterAssetId.toLowerCase() !==
-    `evm:erc20:${contractAddress.toLowerCase()}`
-  ) {
-    throw new Error('The custom EVM token contract identity is inconsistent')
-  }
-  const options: CreateEvmChainAdapterOptions = {
-    customToken: {
-      assetId: asset.adapterAssetId,
-      address: contractAddress,
-      symbol: asset.symbol,
-      decimals: asset.decimals
+  let options: CreateEvmChainAdapterOptions = {}
+  if (asset.protocol === 'evm-erc20') {
+    const contractAddress = getAddress(
+      metadata(asset, 'contractAddress').toLowerCase()
+    )
+    if (asset.decimals < 0 || asset.decimals > 30) {
+      throw new Error('ARX supports custom EVM tokens with 0 to 30 decimals')
+    }
+    if (
+      asset.adapterAssetId.toLowerCase() !==
+      `evm:erc20:${contractAddress.toLowerCase()}`
+    ) {
+      throw new Error('The custom EVM token contract identity is inconsistent')
+    }
+    options = {
+      customToken: {
+        assetId: asset.adapterAssetId,
+        address: contractAddress,
+        symbol: asset.symbol,
+        decimals: asset.decimals
+      }
     }
   }
   if (asset.networkId.startsWith('custom-evm-')) {
     if (!customNetwork || customNetwork.id !== asset.networkId) {
       throw new Error('The custom EVM network definition is unavailable')
     }
-    const protectedNetwork = getEvmNetworkConfigByChainId(
-      customNetwork.chainId
-    )
-    if (protectedNetwork) {
-      throw new Error(
-        `Custom EVM chain ID ${customNetwork.chainId} collides with ${protectedNetwork.name}`
-      )
+    if (
+      asset.protocol === 'evm-native' &&
+      (asset.decimals !== 18 ||
+        asset.adapterAssetId !== `evm:native:${customNetwork.chainId}` ||
+        metadata(asset, 'chainId') !== String(customNetwork.chainId) ||
+        asset.symbol !== customNetwork.nativeSymbol)
+    ) {
+      throw new Error('The custom EVM native asset identity is inconsistent')
     }
     return {
       ...options,
-      customNetwork: {
-        networkId: customNetwork.id,
-        name: customNetwork.name,
-        chainId: customNetwork.chainId,
-        nativeSymbol: customNetwork.nativeSymbol,
-        rpcUrl: customNetwork.rpcUrl,
-        supportsEip1559: customNetwork.supportsEip1559,
-        // A custom chain is added through an explicit RPC/chain-ID flow and
-        // still requires the ordinary exact-preview confirmation to broadcast.
-        allowBroadcast: true
-      }
+      ...createCustomEvmNetworkAdapterOptions(customNetwork)
     }
+  }
+  if (asset.protocol === 'evm-native') {
+    throw new Error('A custom EVM native asset requires its saved network')
   }
   return options
 }
@@ -143,6 +143,7 @@ export function createConfiguredCustomAssetAdapter(
   customNetwork?: CustomEvmNetworkDefinition
 ): ChainAdapter | undefined {
   switch (asset.protocol) {
+    case 'evm-native':
     case 'evm-erc20':
       return createEvmChainAdapter(context, evmOptions(asset, customNetwork))
     case 'solana-spl':
@@ -158,6 +159,7 @@ export function createConfiguredCustomAssetAdapter(
 
 export function customAssetChainId(asset: CustomAssetDefinition): string {
   switch (asset.protocol) {
+    case 'evm-native':
     case 'evm-erc20':
       return 'evm'
     case 'solana-spl':
@@ -182,7 +184,7 @@ export function customAssetFeePresentation(
   asset: CustomAssetDefinition,
   customNetwork?: CustomEvmNetworkDefinition
 ): { feeDecimals: number; feeSymbol: string } {
-  if (asset.protocol === 'evm-erc20') {
+  if (asset.protocol === 'evm-native' || asset.protocol === 'evm-erc20') {
     if (asset.networkId.startsWith('custom-evm-')) {
       if (!customNetwork || customNetwork.id !== asset.networkId) {
         throw new Error('The custom EVM network definition is unavailable')
@@ -218,6 +220,7 @@ export function customAssetNativeBalanceId(
     }
     return getEvmNetworkConfig(asset.networkId)?.nativeAssetId
   }
+  if (asset.protocol === 'evm-native') return undefined
   if (asset.protocol === 'tron-trc20') return 'tron:trx'
   return undefined
 }

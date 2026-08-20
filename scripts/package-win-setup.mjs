@@ -1,9 +1,5 @@
 import { spawnSync } from 'node:child_process'
-import { createRequire } from 'node:module'
 import { resolve } from 'node:path'
-
-const require = createRequire(import.meta.url)
-const { resolveUpdateFeedUrl } = require('./update-feed-config.cjs')
 
 if (process.platform !== 'win32') {
   throw new Error(
@@ -11,7 +7,10 @@ if (process.platform !== 'win32') {
   )
 }
 
-const updateFeedUrl = resolveUpdateFeedUrl(process.env.ARX_UPDATE_FEED_URL)
+const updateFeedUrl = process.env.ARX_UPDATE_FEED_URL?.trim()
+if (!updateFeedUrl) {
+  throw new Error('ARX_UPDATE_FEED_URL is required for setup packaging')
+}
 
 const result = spawnSync(
   'powershell.exe',

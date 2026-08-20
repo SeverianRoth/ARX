@@ -4,6 +4,8 @@ import { lstat, readdir, unlink, writeFile } from 'node:fs/promises'
 import { dirname, join, posix, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
+import { applyRailgunRuntimePatches } from './patch-railgun-runtime.mjs'
+
 const projectDirectory = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const runtimeDirectory = join(projectDirectory, 'resources', 'railgun-runtime')
 const manifestPath = join(runtimeDirectory, 'integrity.json')
@@ -13,6 +15,8 @@ const PACKAGING_STRIPPED_METADATA_BASENAMES = new Set([
   '.gitkeep'
 ])
 let strippedMetadataFiles = 0
+
+await applyRailgunRuntimePatches()
 
 async function sha256File(filePath) {
   const hash = createHash('sha256')

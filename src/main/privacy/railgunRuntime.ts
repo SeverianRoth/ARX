@@ -5,7 +5,7 @@ import { lstat, readFile, readdir, realpath } from 'node:fs/promises'
 import { isAbsolute, join, posix, resolve } from 'node:path'
 
 export const RAILGUN_RUNTIME_INTEGRITY_SHA256 =
-  '20882a4f2e97ce00f4f47d46c57249450c16dd73c85d40977f8db08342acc46d'
+  'f2ffc77dd3270eb9fffc32d253e624199b7f8461e77741ef07bdd6140d7e13ae'
 
 const RAILGUN_INTEGRITY_MANIFEST = 'integrity.json'
 const MAX_RAILGUN_INTEGRITY_MANIFEST_BYTES = 8 * 1024 * 1024

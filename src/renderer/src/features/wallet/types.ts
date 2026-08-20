@@ -29,6 +29,8 @@ export interface NetworkBalance {
     symbol: string
     balance: number
   }
+  /** Catalog entry used when this network is a profile-added asset or chain. */
+  customAsset?: CustomAssetDefinition
   transactions: WalletTransaction[]
 }
 

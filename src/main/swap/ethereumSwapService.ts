@@ -254,10 +254,25 @@ export function reviewedQuotedSwapGasLimit(
   inputIsNative: boolean,
   providerId: EthereumSwapProviderId
 ): bigint {
-  const preparedTransactionEstimate =
+  return reviewedSwapGasLimit(
+    preparedQuotedSwapGasEstimate(
+      quotedGasEstimate,
+      inputIsNative,
+      providerId
+    ),
+    1n
+  )
+}
+
+function preparedQuotedSwapGasEstimate(
+  quotedGasEstimate: bigint,
+  inputIsNative: boolean,
+  providerId: EthereumSwapProviderId
+): bigint {
+  return (
     quotedGasEstimate +
     (inputIsNative ? 0n : TOKEN_INPUT_SWAP_GAS_OVERHEAD[providerId])
-  return reviewedSwapGasLimit(preparedTransactionEstimate, 1n)
+  )
 }
 
 export function reviewedSwapFeePerGas(feePerGas: bigint): bigint {
@@ -765,6 +780,8 @@ export class EthereumSwapService {
         : amountIn
       const approvalRequired = !fromAsset.native && allowance !== amountIn
       let resetRequired = false
+      let resetGasEstimate: bigint | undefined
+      let approvalGasEstimate: bigint | undefined
       let resetGas: bigint | undefined
       let approvalGas: bigint | undefined
       if (approvalRequired && venueQuote.approvalSpender) {
@@ -783,33 +800,27 @@ export class EthereumSwapService {
           directApprovalSupported
         })
         if (resetRequired) {
-          resetGas = reviewedSwapGasLimit(
-            await this.#estimateApprovalGas(
-              provider,
-              fromAsset.address,
-              owner,
-              venueQuote.approvalSpender,
-              0n,
-              RESET_APPROVAL_GAS_FALLBACK
-            ),
-            1n
+          resetGasEstimate = await this.#estimateApprovalGas(
+            provider,
+            fromAsset.address,
+            owner,
+            venueQuote.approvalSpender,
+            0n,
+            RESET_APPROVAL_GAS_FALLBACK
           )
-          approvalGas = reviewedSwapGasLimit(
-            EXACT_APPROVAL_GAS_FALLBACK,
-            1n
-          )
+          resetGas = reviewedSwapGasLimit(resetGasEstimate, 1n)
+          approvalGasEstimate = EXACT_APPROVAL_GAS_FALLBACK
+          approvalGas = reviewedSwapGasLimit(approvalGasEstimate, 1n)
         } else {
-          approvalGas = reviewedSwapGasLimit(
-            await this.#estimateApprovalGas(
-              provider,
-              fromAsset.address,
-              owner,
-              venueQuote.approvalSpender,
-              amountIn,
-              EXACT_APPROVAL_GAS_FALLBACK
-            ),
-            1n
+          approvalGasEstimate = await this.#estimateApprovalGas(
+            provider,
+            fromAsset.address,
+            owner,
+            venueQuote.approvalSpender,
+            amountIn,
+            EXACT_APPROVAL_GAS_FALLBACK
           )
+          approvalGas = reviewedSwapGasLimit(approvalGasEstimate, 1n)
         }
       }
 
@@ -839,11 +850,21 @@ export class EthereumSwapService {
             )
           : Promise.resolve(undefined)
       ])
-      const expectedGasPrice = expectedEvmGasPrice(feeData)
+      const expectedGasPrice = expectedEvmGasPrice(
+        feeData,
+        this.#runtime.transactionEnvelope
+      )
       const maximumGasPrice = maximumEvmGasPrice(feeData)
       const gasPrice = maximumGasPrice
         ? reviewedSwapFeePerGas(maximumGasPrice)
         : undefined
+      const swapGasEstimate = nativeSwapGas
+        ? nativeSwapGas.gas
+        : preparedQuotedSwapGasEstimate(
+            venueQuote.swapGasEstimate,
+            fromAsset.native,
+            venueQuote.providerId
+          )
       const swapGas = nativeSwapGas
         ? reviewedSwapGasLimit(nativeSwapGas.gas, 1n)
         : reviewedQuotedSwapGasLimit(
@@ -852,6 +873,10 @@ export class EthereumSwapService {
             venueQuote.providerId
           )
       const totalGas = (resetGas ?? 0n) + (approvalGas ?? 0n) + swapGas
+      const expectedTotalGas =
+        (resetGasEstimate ?? 0n) +
+        (approvalGasEstimate ?? 0n) +
+        swapGasEstimate
       const conditionalRecoveryGas =
         !fromAsset.native && venueQuote.approvalSpender
           ? reviewedSwapGasLimit(RESET_APPROVAL_GAS_FALLBACK, 1n)
@@ -904,9 +929,10 @@ export class EthereumSwapService {
         rollupFees,
         nativeSwapGas?.fallback ?? false
       )
-      const expectedExecutionFeeWei = expectedGasPrice
-        ? totalGas * expectedGasPrice
-        : undefined
+      const expectedExecutionFeeWei =
+        expectedGasPrice && !nativeSwapGas?.fallback
+          ? expectedTotalGas * expectedGasPrice
+          : undefined
       const executionFeeWei = gasPrice ? totalGas * gasPrice : undefined
       const networkFeeWei =
         expectedExecutionFeeWei === undefined

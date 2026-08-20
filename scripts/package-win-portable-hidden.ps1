@@ -54,8 +54,13 @@ if ($runningArx.Count -gt 0) {
   Write-Output "Closing $($runningArx.Count) ARX process(es) before packaging."
   foreach ($candidate in $runningArx) {
     $process = Get-Process -Id $candidate.ProcessId -ErrorAction SilentlyContinue
-    if ($null -ne $process -and $process.MainWindowHandle -ne 0) {
-      [void]$process.CloseMainWindow()
+    try {
+      if ($null -ne $process -and $process.MainWindowHandle -ne 0) {
+        [void]$process.CloseMainWindow()
+      }
+    } catch [InvalidOperationException] {
+      # Electron child processes can exit between WMI discovery and the
+      # graceful-close request. An already-exited process is already closed.
     }
   }
 

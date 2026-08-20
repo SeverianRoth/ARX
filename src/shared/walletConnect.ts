@@ -19,10 +19,20 @@ export interface WalletConnectPeer {
   isScam: boolean
 }
 
+export interface WalletConnectAccount {
+  chainId: string
+  networkId: string
+  networkName: string
+  address: string
+}
+
 export interface WalletConnectProfileBinding {
   profile: OperationalWalletProfileKind
   profileLabel: 'Main' | 'Agent' | 'Anonymous'
+  /** Chain-local account for the row/request being displayed. */
   account: string
+  /** Exact public accounts approved for this proposal/session. */
+  accounts?: WalletConnectAccount[]
 }
 
 export interface WalletConnectProposal extends WalletConnectProfileBinding {
@@ -106,11 +116,35 @@ export interface WalletConnectSwitchChainRequest
   }
 }
 
+export interface WalletConnectChainTransactionRequest
+  extends WalletConnectRequestBase {
+  kind: 'chain-transaction'
+  preview?: WalletTransactionPreview
+  transaction: {
+    summary: string
+    details: string[]
+    payloadHash: string
+  }
+}
+
+export interface WalletConnectChainMessageRequest
+  extends WalletConnectRequestBase {
+  kind: 'chain-message'
+  message: {
+    encoding: 'text' | 'hex' | 'base58' | 'base64'
+    display: string
+    bytes: number
+    payloadHash: string
+  }
+}
+
 export type WalletConnectPendingRequest =
   | WalletConnectTransactionRequest
   | WalletConnectPersonalSignRequest
   | WalletConnectTypedDataRequest
   | WalletConnectSwitchChainRequest
+  | WalletConnectChainTransactionRequest
+  | WalletConnectChainMessageRequest
 
 export interface WalletConnectState {
   runtime: WalletConnectRuntimeState

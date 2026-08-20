@@ -2,7 +2,9 @@ import { describe, expect, it, vi } from 'vitest'
 
 import {
   applyCurrentAssetBranding,
+  createCustomEvmNativeAsset,
   CustomAssetInspector,
+  ensureCustomEvmNativeAssets,
   GRAM_ETHEREUM_WRAPPED_CONTRACT,
   loadTrustWalletAssetLogo,
   trustWalletAssetLogoUrl
@@ -14,7 +16,10 @@ import {
 import { BLOCKED_NETWORK_TRANSPORT } from '../src/main/network/transport'
 import type { NetworkTransport } from '../src/main/network/transport'
 import { XRP_NETWORKS } from '../src/main/chains/xrp/types'
-import type { CustomAssetDefinition } from '../src/shared/assets'
+import type {
+  CustomAssetDefinition,
+  CustomEvmNetworkDefinition
+} from '../src/shared/assets'
 import type { EvmWalletNetworkId } from '../src/shared/wallet'
 
 const ONE_PIXEL_PNG = Buffer.from(
@@ -271,5 +276,86 @@ describe('custom asset inspection', () => {
         expect(logoUrl).toBeUndefined()
       }
     }
+  })
+
+  it('materializes a saved custom EVM network as a deterministic native coin', () => {
+    const network: CustomEvmNetworkDefinition = {
+      id: 'custom-evm-111111111111111111111111',
+      name: 'Gnosis',
+      rpcUrl: 'https://rpc.gnosischain.com',
+      chainId: 100,
+      nativeSymbol: 'xDAI',
+      explorerUrl: 'https://gnosisscan.io',
+      supportsEip1559: true,
+      createdAt: '2030-01-01T00:00:00.000Z'
+    }
+    const native = createCustomEvmNativeAsset(network)
+    expect(native).toMatchObject({
+      protocol: 'evm-native',
+      networkId: network.id,
+      adapterAssetId: 'evm:native:100',
+      name: 'xDAI',
+      symbol: 'xDAI',
+      decimals: 18,
+      createdAt: network.createdAt,
+      metadata: { chainId: '100' }
+    })
+    const repaired = ensureCustomEvmNativeAssets({
+      version: 1,
+      hiddenAssetIds: [],
+      customAssets: [],
+      customEvmNetworks: [network]
+    })
+    expect(repaired.customAssets).toEqual([native])
+    expect(ensureCustomEvmNativeAssets(repaired)).toBe(repaired)
+    expect(customAssetNativeBalanceId(native, network)).toBeUndefined()
+    expect(customAssetFeePresentation(native, network)).toEqual({
+      feeDecimals: 18,
+      feeSymbol: 'xDAI'
+    })
+    expect(trustWalletAssetLogoUrl(native)).toBe(
+      'https://raw.githubusercontent.com/trustwallet/assets/1ff4fcdb33e835bb537db56d9e6f0821918df52f/blockchains/xdai/info/logo.png'
+    )
+  })
+
+  it('loads the pinned Gnosis native logo and rejects unreviewed custom chain logos', async () => {
+    const gnosisNetwork: CustomEvmNetworkDefinition = {
+      id: 'custom-evm-111111111111111111111111',
+      name: 'Gnosis',
+      rpcUrl: 'https://rpc.gnosischain.com',
+      chainId: 100,
+      nativeSymbol: 'xDAI',
+      explorerUrl: 'https://gnosisscan.io',
+      supportsEip1559: true,
+      createdAt: '2030-01-01T00:00:00.000Z'
+    }
+    const response = new Response(ONE_PIXEL_PNG, {
+      status: 200,
+      headers: { 'content-type': 'image/png' }
+    })
+    const { transport, fetchSpy } = logoTransport(response)
+    await expect(
+      loadTrustWalletAssetLogo(
+        transport,
+        createCustomEvmNativeAsset(gnosisNetwork)
+      )
+    ).resolves.toBe(
+      `data:image/png;base64,${ONE_PIXEL_PNG.toString('base64')}`
+    )
+    expect(fetchSpy).toHaveBeenCalledWith(
+      'https://raw.githubusercontent.com/trustwallet/assets/1ff4fcdb33e835bb537db56d9e6f0821918df52f/blockchains/xdai/info/logo.png',
+      expect.objectContaining({ redirect: 'error' })
+    )
+
+    expect(
+      trustWalletAssetLogoUrl(
+        createCustomEvmNativeAsset({
+          ...gnosisNetwork,
+          id: 'custom-evm-222222222222222222222222',
+          chainId: 12_345,
+          nativeSymbol: 'TEST'
+        })
+      )
+    ).toBeUndefined()
   })
 })

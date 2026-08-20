@@ -11,14 +11,75 @@ import {
   isPrivateTransferActive,
   PRIVATE_OPERATION_STAGE_LABELS_MAP,
   PRIVATE_TRANSFER_STAGE_LABELS,
+  privateHistoryCanLoad,
   privateOperationProgress,
+  privateScanLabel,
   privateTransferPoiAvailabilityLabel,
   privateTransferProgress,
   privateUsdtBucketTotals
 } from '../src/renderer/src/features/privacy/privateTransferPresentation'
+import { emptyAnonymousRailgunStatus } from '../src/main/privacy/railgunProtocol'
 import type { AnonymousPrivateOperationStage } from '../src/shared/privacy'
 
 describe('Private Transfer renderer presentation', () => {
+  it('does not queue private history behind a fresh initial scan', () => {
+    const scanning = {
+      ...emptyAnonymousRailgunStatus('scanning'),
+      initialized: true,
+      networkReady: true,
+      scan: {
+        utxoStatus: 'Updated',
+        utxoProgress: 0.1,
+        txidProgress: 0
+      }
+    }
+    expect(privateHistoryCanLoad(scanning)).toBe(false)
+    expect(
+      privateHistoryCanLoad({
+        ...scanning,
+        balancesLoaded: true
+      })
+    ).toBe(false)
+    expect(
+      privateHistoryCanLoad({
+        ...scanning,
+        phase: 'ready',
+        balancesLoaded: true
+      })
+    ).toBe(true)
+  })
+
+  it('does not present the official QuickSync download plateau as a stuck 10%', () => {
+    const scanning = {
+      ...emptyAnonymousRailgunStatus('scanning'),
+      initialized: true,
+      networkReady: true,
+      scan: {
+        utxoStatus: 'Updated',
+        utxoProgress: 0.1,
+        txidProgress: 0
+      }
+    }
+    expect(privateScanLabel(scanning)).toBe('Downloading history…')
+    expect(
+      privateScanLabel({
+        ...scanning,
+        scan: { ...scanning.scan, utxoProgress: 0.25 }
+      })
+    ).toBe('25%')
+    expect(
+      privateScanLabel({
+        ...scanning,
+        scan: {
+          utxoStatus: 'Complete',
+          utxoProgress: 1,
+          txidStatus: 'Updated',
+          txidProgress: 0.93
+        }
+      })
+    ).toBe('Verifying 93%')
+  })
+
   it('formats private balances without floating-point conversion', () => {
     expect(formatAtomicAmount('9975000', 6)).toBe('9.975')
     expect(formatAtomicAmount('123456789012345678901', 6, 4)).toBe(

@@ -15,7 +15,6 @@ const AES_KEY_BYTES = 32
 const AES_NONCE_BYTES = 12
 const AES_TAG_BYTES = 16
 const MAX_ENCRYPTED_JSON_BYTES = 16 * 1024 * 1024
-const ATOMIC_RENAME_RETRY_DELAYS_MS = [5, 10, 25, 50, 100, 200] as const
 
 interface EncryptedRailgunEnvelope {
   readonly version: 1
@@ -138,37 +137,6 @@ function parseEnvelope(value: unknown): EncryptedRailgunEnvelope {
   return value as EncryptedRailgunEnvelope
 }
 
-function isTransientAtomicRenameError(error: unknown): boolean {
-  if (!error || typeof error !== 'object') return false
-  if (Reflect.get(error, 'syscall') !== 'rename') return false
-  return ['EACCES', 'EBUSY', 'EPERM'].includes(
-    String(Reflect.get(error, 'code'))
-  )
-}
-
-async function writeFileAtomicWithRenameRetry(
-  filePath: string,
-  serialized: string
-): Promise<void> {
-  for (let attempt = 0; ; attempt += 1) {
-    try {
-      await writeFileAtomic(filePath, serialized, {
-        encoding: 'utf8',
-        mode: 0o600
-      })
-      return
-    } catch (error) {
-      const delayMs = ATOMIC_RENAME_RETRY_DELAYS_MS[attempt]
-      if (delayMs === undefined || !isTransientAtomicRenameError(error)) {
-        throw error
-      }
-      await new Promise<void>((resolveDelay) => {
-        setTimeout(resolveDelay, delayMs)
-      })
-    }
-  }
-}
-
 export async function writeEncryptedRailgunJSON(
   filePath: string,
   key: Buffer,
@@ -203,10 +171,10 @@ export async function writeEncryptedRailgunJSON(
       tag: tag.toString('base64')
     }
     await mkdir(dirname(filePath), { recursive: true, mode: 0o700 })
-    await writeFileAtomicWithRenameRetry(
-      filePath,
-      `${JSON.stringify(envelope, null, 2)}\n`
-    )
+    await writeFileAtomic(filePath, `${JSON.stringify(envelope, null, 2)}\n`, {
+      encoding: 'utf8',
+      mode: 0o600
+    })
     ciphertext.fill(0)
     tag.fill(0)
   } finally {

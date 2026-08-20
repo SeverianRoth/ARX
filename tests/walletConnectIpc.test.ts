@@ -23,10 +23,6 @@ vi.mock('../src/main/ipcSecurity', () => ({
   assertMainFrameIpcSender: vi.fn()
 }))
 
-vi.mock('../src/main/nativeApproval', () => ({
-  requireNativeApproval: vi.fn()
-}))
-
 import { registerWalletConnectIpc } from '../src/main/walletConnect/walletConnectIpc'
 
 const EVENT = { sender: {} }

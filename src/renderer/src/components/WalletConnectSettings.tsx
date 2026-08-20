@@ -1,10 +1,8 @@
 import { styled } from '@linaria/react'
 import {
   AlertTriangle,
-  Check,
   Link2,
   LoaderCircle,
-  ShieldCheck,
   Unplug,
   X
 } from 'lucide-react'
@@ -280,6 +278,7 @@ const MetaGrid = styled.div`
 
   strong {
     overflow-wrap: anywhere;
+    white-space: pre-line;
     color: #c9c9c9;
     font: 11px/1.45 "Geist Mono Variable", monospace;
     font-weight: 500;
@@ -429,9 +428,30 @@ function monogram(name: string): string {
 
 function requestTitle(request: WalletConnectPendingRequest): string {
   if (request.kind === 'transaction') return request.call.decodedAction
+  if (request.kind === 'chain-transaction') return request.transaction.summary
   if (request.kind === 'personal-sign') return 'Sign personal message'
+  if (request.kind === 'chain-message') return `Sign ${request.networkName} message`
   if (request.kind === 'typed-data') return `Sign ${request.typedData.primaryType}`
   return `Switch to ${request.target.networkName}`
+}
+
+function isTransactionRequest(
+  request: WalletConnectPendingRequest
+): request is Extract<
+  WalletConnectPendingRequest,
+  { kind: 'transaction' | 'chain-transaction' }
+> {
+  return request.kind === 'transaction' || request.kind === 'chain-transaction'
+}
+
+function accountSummary(
+  accounts: WalletConnectProposal['accounts'],
+  fallback: string
+): string {
+  if (!accounts?.length) return fallback
+  return accounts
+    .map((account) => `${account.networkName}: ${account.address}`)
+    .join('\n')
 }
 
 function ProposalCard({
@@ -460,7 +480,7 @@ function ProposalCard({
         <Badge>{proposal.profileLabel}</Badge>
       </CardHeader>
       <MetaGrid>
-        <div><span>Account</span><strong>{proposal.account}</strong></div>
+        <div><span>Accounts</span><strong>{accountSummary(proposal.accounts, proposal.account)}</strong></div>
         <div><span>Expires</span><strong>{new Date(proposal.expiresAt).toLocaleString()}</strong></div>
         <div><span>Chains</span><strong>{proposal.chains.join(', ') || 'None'}</strong></div>
         <div><span>Methods</span><strong>{proposal.methods.join(', ') || 'None'}</strong></div>
@@ -475,7 +495,7 @@ function ProposalCard({
           disabled={busy || !proposal.supported}
           onChange={(event) => onConfirmed(event.target.checked)}
         />
-        Connect this dApp to the displayed public account. The 0zk account and its keys are never exposed.
+        Connect these public accounts
       </Confirmation>
       <Actions>
         <Button type="button" data-danger="true" disabled={busy} onClick={onReject}>Reject</Button>
@@ -532,6 +552,36 @@ function RequestDetails({ request }: { request: WalletConnectPendingRequest }): 
         <Details><strong>Domain</strong><Code>{request.typedData.domain}</Code></Details>
         <Details><strong>Types</strong><Code>{request.typedData.types}</Code></Details>
         <Details><strong>Message</strong><Code>{request.typedData.message}</Code></Details>
+      </>
+    )
+  }
+  if (request.kind === 'chain-transaction') {
+    return (
+      <>
+        <MetaGrid>
+          <div><span>Action</span><strong>{request.transaction.summary}</strong></div>
+          <div><span>Maximum network fee</span><strong>{request.preview ? `${request.preview.feeAmount} ${request.preview.feeSymbol}` : 'Preview unavailable'}</strong></div>
+          <div><span>Payload SHA-256</span><strong>{request.transaction.payloadHash}</strong></div>
+          <div><span>ARX preview</span><strong>{request.preview?.id ?? 'Waiting for unlocked bound profile'}</strong></div>
+        </MetaGrid>
+        <Details>
+          {request.transaction.details.map((detail) => <span key={detail}>{detail}</span>)}
+        </Details>
+        {request.preview?.warnings.map((warning) => (
+          <Notice key={warning}><AlertTriangle size={14} />{warning}</Notice>
+        ))}
+      </>
+    )
+  }
+  if (request.kind === 'chain-message') {
+    return (
+      <>
+        <MetaGrid>
+          <div><span>Encoding</span><strong>{request.message.encoding}</strong></div>
+          <div><span>Bytes</span><strong>{request.message.bytes}</strong></div>
+          <div><span>Payload SHA-256</span><strong>{request.message.payloadHash}</strong></div>
+        </MetaGrid>
+        <Code>{request.message.display}</Code>
       </>
     )
   }
@@ -634,7 +684,6 @@ export function WalletConnectSettings({
           <HeaderIcon><Link2 size={20} strokeWidth={1.7} /></HeaderIcon>
           <HeaderCopy>
             <h2 id="walletconnect-title">WalletConnect</h2>
-            <p>Connect dApps to one selected ARX public wallet profile. Every signature and transaction requires review here.</p>
           </HeaderCopy>
           <CloseButton type="button" aria-label="Close WalletConnect settings" disabled={Boolean(busyKey)} onClick={onClose}>
             <X size={17} strokeWidth={1.7} />
@@ -647,10 +696,6 @@ export function WalletConnectSettings({
             <StatusCell><span>Public account</span><strong title={state?.activeAccount}>{shortAddress(state?.activeAccount)}</strong></StatusCell>
           </StatusBar>
 
-          <Notice>
-            <ShieldCheck size={15} />
-            WalletConnect uses the public EVM address of the profile selected when the session proposal arrives. It never exposes Anonymous 0zk assets, keys, or private history. All relay and verification traffic is blocked unless the configured SOCKS5 proxy is ready.
-          </Notice>
           {(error || state?.error) && <Notice data-error="true"><AlertTriangle size={15} />{error ?? state?.error}</Notice>}
 
           <Section>
@@ -666,7 +711,8 @@ export function WalletConnectSettings({
           <Section>
             <SectionHeader><h3>Requests</h3><span>Newest first · explicit approval required</span></SectionHeader>
             {state?.requests.map((request) => {
-              const key = `request:${request.topic}:${request.id}:${request.kind === 'transaction' ? request.preview?.id ?? 'no-preview' : request.kind}`
+              const transactionRequest = isTransactionRequest(request)
+              const key = `request:${request.topic}:${request.id}:${transactionRequest ? request.preview?.id ?? 'no-preview' : request.kind}`
               return (
                 <Card key={`${request.topic}:${request.id}`}>
                   <CardHeader>
@@ -677,12 +723,12 @@ export function WalletConnectSettings({
                   <RequestDetails request={request} />
                   {request.approvalBlockedReason && <Notice data-error="true"><AlertTriangle size={14} />{request.approvalBlockedReason}</Notice>}
                   <Confirmation>
-                    <input type="checkbox" checked={confirmed.has(key)} disabled={Boolean(busyKey) || !request.approvalEnabled || (request.kind === 'transaction' && !request.preview)} onChange={(event) => setConfirmation(key, event.target.checked)} />
-                    I reviewed the exact account, origin, chain, payload, and {request.kind === 'transaction' ? 'fresh ARX transaction preview and maximum network fee' : 'signing request'}.
+                    <input type="checkbox" checked={confirmed.has(key)} disabled={Boolean(busyKey) || !request.approvalEnabled || (transactionRequest && !request.preview)} onChange={(event) => setConfirmation(key, event.target.checked)} />
+                    Reviewed
                   </Confirmation>
                   <Actions>
                     <Button type="button" data-danger="true" disabled={Boolean(busyKey)} onClick={() => void run(key, () => window.arxWalletConnect.rejectRequest(request.id))}>Reject</Button>
-                    <Button type="button" disabled={Boolean(busyKey) || !confirmed.has(key) || !request.approvalEnabled || (request.kind === 'transaction' && !request.preview)} onClick={() => void run(key, () => window.arxWalletConnect.approveRequest(request.id, request.kind === 'transaction' ? request.preview?.id : undefined))}>
+                    <Button type="button" disabled={Boolean(busyKey) || !confirmed.has(key) || !request.approvalEnabled || (transactionRequest && !request.preview)} onClick={() => void run(key, () => window.arxWalletConnect.approveRequest(request.id, transactionRequest ? request.preview?.id : undefined))}>
                       {busyKey === key && <LoaderCircle size={14} data-spinning="true" />}Approve
                     </Button>
                   </Actions>
@@ -711,7 +757,7 @@ export function WalletConnectSettings({
                   <Badge>{session.profileLabel}</Badge>
                 </CardHeader>
                 <MetaGrid>
-                  <div><span>Account</span><strong>{session.account}</strong></div>
+                  <div><span>Accounts</span><strong>{accountSummary(session.accounts, session.account)}</strong></div>
                   <div><span>Expires</span><strong>{new Date(session.expiresAt).toLocaleString()}</strong></div>
                   <div><span>Chains</span><strong>{session.chains.join(', ')}</strong></div>
                   <div><span>Methods</span><strong>{session.methods.join(', ')}</strong></div>

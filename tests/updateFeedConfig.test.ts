@@ -7,16 +7,10 @@ import { describe, expect, it } from 'vitest'
 import { WINDOWS_APP_USER_MODEL_ID } from '../src/main/applicationIdentity'
 
 const nodeRequire = createRequire(import.meta.url)
-const {
-  DEFAULT_UPDATE_FEED_URL,
-  requireUpdateFeedUrl,
-  resolveUpdateFeedUrl
-} = nodeRequire(
+const { requireUpdateFeedUrl } = nodeRequire(
   '../scripts/update-feed-config.cjs'
 ) as {
-  readonly DEFAULT_UPDATE_FEED_URL: string
   readonly requireUpdateFeedUrl: (value: unknown) => string
-  readonly resolveUpdateFeedUrl: (value: unknown) => string
 }
 
 describe('ARX update feed build configuration', () => {
@@ -59,14 +53,6 @@ describe('ARX update feed build configuration', () => {
     ).toBe('https://updates.example.com/windows')
   })
 
-  it('defaults public setup packages to the GitHub Releases asset feed', () => {
-    expect(DEFAULT_UPDATE_FEED_URL).toBe(
-      'https://github.com/SeverianRoth/ARX/releases/latest/download'
-    )
-    expect(resolveUpdateFeedUrl(undefined)).toBe(DEFAULT_UPDATE_FEED_URL)
-    expect(resolveUpdateFeedUrl('   ')).toBe(DEFAULT_UPDATE_FEED_URL)
-  })
-
   it.each([
     ['http://127.0.0.1:3000/', 'http://127.0.0.1:3000'],
     ['http://localhost:3000/windows/', 'http://localhost:3000/windows'],
@@ -90,7 +76,7 @@ describe('ARX update feed build configuration', () => {
 
   it('stages only an unpacked Electron directory for Velopack', () => {
     const previous = process.env.ARX_UPDATE_FEED_URL
-    delete process.env.ARX_UPDATE_FEED_URL
+    process.env.ARX_UPDATE_FEED_URL = 'https://updates.example.com/windows'
     try {
       const config = nodeRequire('../electron-builder.setup.config.cjs') as {
         readonly win: { readonly target: readonly string[] }
@@ -101,7 +87,7 @@ describe('ARX update feed build configuration', () => {
       expect(config.publish).toEqual([
         {
           provider: 'generic',
-          url: DEFAULT_UPDATE_FEED_URL
+          url: 'https://updates.example.com/windows'
         }
       ])
       expect(config.extraResources).toContainEqual({
@@ -184,7 +170,7 @@ describe('ARX update feed build configuration', () => {
     )
     expect(bootstrap).toContain('.setAutoApplyOnStartup(false)')
     expect(bootstrap).not.toContain('.setAutoApplyOnStartup(true)')
-    expect(updater).toContain('isOfficialUpdateFeedUrl(feedUrl)')
+    expect(updater).toContain('TRUSTED_UPDATE_SIGNATURES_ENFORCED = false')
     expect(service).not.toContain('autoInstallOnAppQuit')
     expect(service).not.toContain('autoDownload')
   })

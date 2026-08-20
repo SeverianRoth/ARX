@@ -1,7 +1,5 @@
 'use strict'
 
-const packageMetadata = require('../package.json')
-
 const LOOPBACK_DEVELOPMENT_HOSTS = new Set([
   '127.0.0.1',
   '::1',
@@ -42,20 +40,4 @@ function requireUpdateFeedUrl(value) {
   return parsed.toString().replace(/\/$/u, '')
 }
 
-const DEFAULT_UPDATE_FEED_URL = requireUpdateFeedUrl(
-  packageMetadata.arx?.updateFeedUrl
-)
-
-function resolveUpdateFeedUrl(value) {
-  return requireUpdateFeedUrl(
-    typeof value === 'string' && value.trim().length > 0
-      ? value
-      : DEFAULT_UPDATE_FEED_URL
-  )
-}
-
-module.exports = {
-  DEFAULT_UPDATE_FEED_URL,
-  requireUpdateFeedUrl,
-  resolveUpdateFeedUrl
-}
+module.exports = { requireUpdateFeedUrl }

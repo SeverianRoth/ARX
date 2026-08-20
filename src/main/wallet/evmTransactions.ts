@@ -17,7 +17,10 @@ import type {
   WalletAssetId,
   WalletNetworkId
 } from '../../shared/wallet'
-import type { CustomEvmNetworkDefinition } from '../../shared/assets'
+import type {
+  CustomEvmNetworkDefinition,
+  CustomEvmNetworkId
+} from '../../shared/assets'
 import type {
   AddressValidation,
   BalanceSnapshot,
@@ -87,7 +90,7 @@ interface EvmSendRequest extends ChainSendRequest<EvmChainAccount> {
 }
 
 export interface EvmWalletConnectTransactionRequest {
-  networkId: WalletIntegratedEvmNetworkId
+  networkId: WalletIntegratedEvmNetworkId | CustomEvmNetworkId
   from: string
   signingKey: SigningKeyReference
   transaction: {
@@ -122,6 +125,31 @@ export interface CustomEvmAdapterToken {
 export interface CreateEvmChainAdapterOptions {
   readonly customNetwork?: CustomEvmAdapterNetwork
   readonly customToken?: CustomEvmAdapterToken
+}
+
+export function createCustomEvmNetworkAdapterOptions(
+  network: CustomEvmNetworkDefinition
+): CreateEvmChainAdapterOptions {
+  const protectedNetwork = getEvmNetworkConfigByChainId(network.chainId)
+  if (protectedNetwork) {
+    throw new Error(
+      `Custom EVM chain ID ${network.chainId} collides with ${protectedNetwork.name}`
+    )
+  }
+  return {
+    customNetwork: {
+      networkId: network.id,
+      name: network.name,
+      chainId: network.chainId,
+      nativeSymbol: network.nativeSymbol,
+      rpcUrl: network.rpcUrl,
+      supportsEip1559: network.supportsEip1559,
+      // The saved custom-network flow validates the endpoint and chain ID
+      // before it enters the profile catalog. Every broadcast still requires
+      // ARX's immutable exact-preview confirmation.
+      allowBroadcast: true
+    }
+  }
 }
 
 interface OperationalEvmNetwork {
@@ -660,9 +688,10 @@ async function prepareEvmSend(
  */
 export async function prepareEvmWalletConnectTransaction(
   context: ChainAdapterContext,
-  request: EvmWalletConnectTransactionRequest
+  request: EvmWalletConnectTransactionRequest,
+  options: CreateEvmChainAdapterOptions = {}
 ): Promise<PreparedTransaction> {
-  const network = getOperationalNetwork(request.networkId)
+  const network = getOperationalNetwork(request.networkId, options)
   const from = getAddress(request.from)
   const to = getAddress(request.transaction.to)
   if (BigInt(to) === 0n) {
@@ -1151,8 +1180,8 @@ function transactionRequestFromSigned(transaction: Transaction): TransactionRequ
 
 /**
  * Builds a same-nonce EVM replacement from the exact durable signed bytes.
- * ARX starts at a ten-percent bump and raises either fee field to the node's
- * current normal estimate when that is higher.
+ * Like OneKey, ARX starts at a ten-percent bump and raises either fee field to
+ * the node's current normal estimate when that is higher.
  */
 export async function prepareEvmPendingTransactionAction(
   transport: NetworkTransport,

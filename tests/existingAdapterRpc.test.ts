@@ -34,7 +34,10 @@ import {
   EVM_NETWORK_IDS,
   EVM_NETWORKS
 } from '../src/main/wallet/evmNetworks'
-import { createEvmChainAdapter } from '../src/main/wallet/evmTransactions'
+import {
+  createEvmChainAdapter,
+  type EvmWalletConnectTransactionRequest
+} from '../src/main/wallet/evmTransactions'
 import {
   SOLANA_RPC_URL,
   SOLANA_TOKENS
@@ -53,6 +56,10 @@ import { TransactionService } from '../src/main/wallet/transactions'
 import { PortfolioService } from '../src/main/wallet/portfolio'
 import { EvmTransactionJournal } from '../src/main/wallet/evmTransactionJournal'
 import { PublicStateStore } from '../src/main/wallet/publicStateStore'
+import {
+  createCustomEvmNativeAsset,
+  CustomAssetInspector
+} from '../src/main/wallet/customAssets'
 import type {
   CustomAssetDefinition,
   CustomEvmNetworkDefinition
@@ -63,6 +70,10 @@ const STANDARD_MNEMONIC =
 const NOW = 1_700_000_000_000
 const ZERO_32 = `0x${'00'.repeat(32)}`
 const ZERO_256 = `0x${'00'.repeat(256)}`
+const ONE_PIXEL_PNG = Buffer.from(
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
+  'base64'
+)
 
 interface RpcCall {
   url: string
@@ -79,16 +90,24 @@ type RpcHandler = (
 class JsonRpcTransport implements NetworkTransport {
   readonly calls: RpcCall[] = []
   readonly #handler: RpcHandler
+  readonly #logoResponse?: Response
   fetchCalls = 0
   ethersCalls = 0
   tlsCalls = 0
 
-  constructor(handler: RpcHandler) {
+  constructor(handler: RpcHandler, logoResponse?: Response) {
     this.#handler = handler
+    this.#logoResponse = logoResponse
   }
 
   async fetch(input: string, init?: RequestInit): Promise<Response> {
     this.fetchCalls += 1
+    if (
+      this.#logoResponse &&
+      input.includes('/blockchains/xdai/info/logo.png')
+    ) {
+      return this.#logoResponse.clone()
+    }
     const payload = JSON.parse(String(init?.body ?? '')) as
       | {
           jsonrpc: '2.0'
@@ -830,6 +849,250 @@ describe('existing adapter deterministic RPC behavior', () => {
           (call) => call.method === 'eth_getTransactionCount'
         )
       ).toHaveLength(3)
+    } finally {
+      service.dispose()
+    }
+  })
+
+  it('verifies, refreshes, previews, and journals a standalone custom EVM native coin', async () => {
+    const transport = new JsonRpcTransport((method) => {
+      if (method === 'eth_chainId') return '0x539'
+      if (method === 'eth_getBlockByNumber') return evmBlock()
+      if (method === 'eth_getBalance') return '0xde0b6b3a7640000'
+      if (method === 'eth_getTransactionCount') return '0x2'
+      if (method === 'eth_estimateGas') return '0x5208'
+      if (method === 'eth_gasPrice') return '0x3b9aca00'
+      if (method === 'eth_maxPriorityFeePerGas') return '0x0'
+      if (method === 'eth_blockNumber') return '0x1'
+      if (method === 'eth_getTransactionReceipt') return null
+      if (method === 'eth_getTransactionByHash') return null
+      if (method === 'eth_sendRawTransaction') {
+        throw new Error('simulated custom RPC outage')
+      }
+      throw new Error(`Unexpected custom EVM method ${method}`)
+    })
+    const inspector = new CustomAssetInspector(transport)
+    const inspected = await inspector.inspectEvmNetwork({
+      name: 'Local Custom EVM',
+      rpcUrl: 'https://custom-evm.invalid',
+      chainId: 1_337,
+      nativeSymbol: 'ETH',
+      explorerUrl: 'https://custom-explorer.invalid'
+    })
+    expect(inspected.network).toMatchObject({
+      name: 'Local Custom EVM',
+      chainId: 1_337,
+      nativeSymbol: 'ETH'
+    })
+    expect(inspected.nativeAsset).toEqual(
+      createCustomEvmNativeAsset(inspected.network)
+    )
+
+    const portfolio = new PortfolioService(transport)
+    await portfolio.initialize()
+    await expect(
+      portfolio.refreshCustomAsset(
+        profile,
+        inspected.nativeAsset,
+        inspected.network
+      )
+    ).resolves.toMatchObject({
+      assetId: inspected.nativeAsset.id,
+      networkId: inspected.network.id,
+      balance: '1.0',
+      activity: [],
+      activityComplete: false
+    })
+    portfolio.dispose()
+
+    const directory = await mkdtemp(join(tmpdir(), 'arx-custom-evm-native-'))
+    const publicState = new PublicStateStore(join(directory, 'public-state.json'))
+    await publicState.setWalletProfile(profile)
+    const service = new TransactionService(
+      transport,
+      () => NOW,
+      undefined,
+      publicState
+    )
+    await service.initialize()
+    try {
+      const preview = await service.previewCustomAssetSend(
+        profile,
+        Buffer.from(seed),
+        inspected.nativeAsset,
+        inspected.network,
+        {
+          assetId: inspected.nativeAsset.id,
+          to: '0x000000000000000000000000000000000000dEaD',
+          amount: '0.1'
+        }
+      )
+      expect(preview).toMatchObject({
+        assetId: inspected.nativeAsset.id,
+        networkId: inspected.network.id,
+        amount: '0.1',
+        feeSymbol: 'ETH'
+      })
+      await expect(service.confirm(preview.id)).rejects.toMatchObject({
+        code: 'broadcast_rejected'
+      })
+      const [checkpoint] = await publicState.getEvmTransactions(profile.id)
+      expect(checkpoint).toMatchObject({
+        networkId: inspected.network.id,
+        assetId: inspected.nativeAsset.id,
+        status: 'signed',
+        customNetwork: {
+          networkId: inspected.network.id,
+          chainId: 1_337,
+          nativeSymbol: 'ETH'
+        }
+      })
+      expect(checkpoint.customToken).toBeUndefined()
+      const signed = Transaction.from(checkpoint.rawTransaction)
+      expect(signed.value).toBe(parseEther('0.1'))
+      expect(signed.to).toBe('0x000000000000000000000000000000000000dEaD')
+      await expect(
+        new EvmTransactionJournal(
+          publicState,
+          transport,
+          () => NOW
+        ).getWalletActivity(
+          profile.id,
+          inspected.nativeAsset.id,
+          inspected.network.id
+        )
+      ).resolves.toEqual([
+        expect.objectContaining({
+          txid: checkpoint.txHash,
+          status: 'pending',
+          replaceable: false
+        })
+      ])
+    } finally {
+      service.dispose()
+    }
+  })
+
+  it('returns the Gnosis native asset with its logo on initial chain enrollment', async () => {
+    const transport = new JsonRpcTransport(
+      (method) => {
+        if (method === 'eth_chainId') return '0x64'
+        if (method === 'eth_getBlockByNumber') return evmBlock()
+        throw new Error(`Unexpected Gnosis enrollment method ${method}`)
+      },
+      new Response(ONE_PIXEL_PNG, {
+        status: 200,
+        headers: { 'content-type': 'image/png' }
+      })
+    )
+    const inspected = await new CustomAssetInspector(
+      transport
+    ).inspectEvmNetwork({
+      name: 'Gnosis',
+      rpcUrl: 'https://rpc.gnosischain.com',
+      chainId: 100,
+      nativeSymbol: 'xDAI',
+      explorerUrl: 'https://gnosisscan.io'
+    })
+
+    expect(inspected.nativeAsset).toMatchObject({
+      protocol: 'evm-native',
+      adapterAssetId: 'evm:native:100',
+      symbol: 'xDAI',
+      logoDataUrl: `data:image/png;base64,${ONE_PIXEL_PNG.toString('base64')}`
+    })
+    expect(transport.fetchCalls).toBe(1)
+  })
+
+  it('previews, signs, and journals WalletConnect calldata on a saved custom EVM chain', async () => {
+    const network = Object.freeze({
+      id: 'custom-evm-111111111111111111111111',
+      name: 'Gnosis',
+      rpcUrl: 'https://rpc.gnosischain.com',
+      chainId: 100,
+      nativeSymbol: 'xDAI',
+      explorerUrl: 'https://gnosisscan.io',
+      supportsEip1559: false,
+      createdAt: '2026-08-19T00:00:00.000Z'
+    }) satisfies CustomEvmNetworkDefinition
+    const nativeAsset = createCustomEvmNativeAsset(network)
+    const transport = new JsonRpcTransport((method) => {
+      if (method === 'eth_chainId') return '0x64'
+      if (method === 'eth_getBlockByNumber') return evmBlock()
+      if (method === 'eth_getBalance') return '0xde0b6b3a7640000'
+      if (method === 'eth_getTransactionCount') return '0x3'
+      if (method === 'eth_call') return '0x'
+      if (method === 'eth_estimateGas') return '0x15f90'
+      if (method === 'eth_gasPrice') return '0x3b9aca00'
+      if (method === 'eth_sendRawTransaction') {
+        throw new Error('simulated Gnosis RPC outage')
+      }
+      throw new Error(`Unexpected Gnosis WalletConnect method ${method}`)
+    })
+    const directory = await mkdtemp(join(tmpdir(), 'arx-wc-custom-evm-'))
+    const publicState = new PublicStateStore(join(directory, 'public-state.json'))
+    await publicState.setWalletProfile(profile)
+    const service = new TransactionService(
+      transport,
+      () => NOW,
+      undefined,
+      publicState
+    )
+    await service.initialize()
+    const request: Omit<EvmWalletConnectTransactionRequest, 'signingKey'> = {
+      networkId: network.id,
+      from: profile.evmAddress,
+      transaction: {
+        chainId: network.chainId,
+        to: '0x2222222222222222222222222222222222222222',
+        value: 0n,
+        data: '0x1234'
+      },
+      metadata: { source: 'walletconnect-test' },
+      warnings: ['Requested by a WalletConnect dApp on Gnosis.']
+    }
+    try {
+      await expect(
+        service.previewWalletConnectTransaction(
+          profile,
+          Buffer.from(seed),
+          request
+        )
+      ).rejects.toThrow(/definition is unavailable/u)
+
+      const preview = await service.previewWalletConnectTransaction(
+        profile,
+        Buffer.from(seed),
+        request,
+        network
+      )
+      expect(preview).toMatchObject({
+        assetId: nativeAsset.id,
+        networkId: network.id,
+        feeSymbol: 'xDAI'
+      })
+      await expect(service.confirm(preview.id)).rejects.toMatchObject({
+        code: 'broadcast_rejected'
+      })
+
+      const [checkpoint] = await publicState.getEvmTransactions(profile.id)
+      expect(checkpoint).toMatchObject({
+        networkId: network.id,
+        assetId: nativeAsset.id,
+        status: 'signed',
+        customNetwork: {
+          networkId: network.id,
+          chainId: network.chainId,
+          nativeSymbol: 'xDAI'
+        }
+      })
+      const signed = Transaction.from(checkpoint.rawTransaction)
+      expect(signed.chainId).toBe(100n)
+      expect(signed.data).toBe('0x1234')
+      expect(signed.to).toBe(request.transaction.to)
+      expect(
+        transport.calls.find((call) => call.method === 'eth_call')?.url
+      ).toBe(network.rpcUrl)
     } finally {
       service.dispose()
     }

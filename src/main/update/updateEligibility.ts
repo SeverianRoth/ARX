@@ -3,7 +3,7 @@ export interface InstalledUpdateEligibility {
   readonly platform: NodeJS.Platform
   readonly portableExecutableFile?: string
   readonly hasUpdateConfiguration: boolean
-  readonly hasTrustedReleaseSource: boolean
+  readonly hasTrustedReleaseVerifier: boolean
 }
 
 export function isInstalledUpdateBuild(
@@ -14,6 +14,6 @@ export function isInstalledUpdateBuild(
     eligibility.platform === 'win32' &&
     !eligibility.portableExecutableFile &&
     eligibility.hasUpdateConfiguration &&
-    eligibility.hasTrustedReleaseSource
+    eligibility.hasTrustedReleaseVerifier
   )
 }

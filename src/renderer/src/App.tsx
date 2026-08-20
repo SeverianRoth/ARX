@@ -56,8 +56,10 @@ import {
 import { walletSwapAssets } from './features/swap/swapData'
 import {
   findSwapHistoryTransaction,
+  newlyTerminalSwapHistory,
   POST_SWAP_BALANCE_REFRESH_DELAYS_MS,
   resolveSwapBalanceTargets,
+  snapshotSwapHistoryStatuses,
   SWAP_SETTLEMENT_POLL_INTERVAL_MS,
   type SwapBalanceRefreshNotice,
   type SwapBalanceTarget
@@ -158,16 +160,19 @@ export default function App(): React.JSX.Element {
     )
     .map((asset) => asset.id)
     .join(',')
-  const visibleCustomAssetIdsKey = assets
-    .filter(
-      (asset) => asset.custom && !hiddenAssetIds.includes(asset.id)
-    )
-    .map((asset) => asset.id)
-    .join(',')
-  const hiddenCustomAssetIdsKey = assets
-    .filter((asset) => asset.custom && hiddenAssetIds.includes(asset.id))
-    .map((asset) => asset.id)
-    .join(',')
+  const visibleCustomAssetIds = new Set<CustomAssetId>()
+  const hiddenCustomAssetIds = new Set<CustomAssetId>()
+  for (const asset of assets) {
+    const target = hiddenAssetIds.includes(asset.id)
+      ? hiddenCustomAssetIds
+      : visibleCustomAssetIds
+    if (asset.custom) target.add(asset.custom.id)
+    for (const network of asset.networks) {
+      if (network.customAsset) target.add(network.customAsset.id)
+    }
+  }
+  const visibleCustomAssetIdsKey = [...visibleCustomAssetIds].join(',')
+  const hiddenCustomAssetIdsKey = [...hiddenCustomAssetIds].join(',')
   const [windowControlsVisible, setWindowControlsVisible] = useState(false)
   const [activeTab, setActiveTab] = useState<PrimaryTab>('wallet')
   const [swapInitialFromAssetOptionId, setSwapInitialFromAssetOptionId] =
@@ -200,7 +205,12 @@ export default function App(): React.JSX.Element {
   const activeProfileIdRef = useRef<string | null>(null)
   const appDisposedRef = useRef(false)
   const swapSettlementWatchersRef = useRef(new Set<string>())
+  const swapHistoryStatusesRef = useRef<{
+    profileId: string
+    statuses: ReturnType<typeof snapshotSwapHistoryStatuses>
+  } | null>(null)
   const postSwapRefreshTimersRef = useRef(new Set<number>())
+  const scheduledPostSwapRefreshesRef = useRef(new Set<string>())
   const startupRefreshProfileRef = useRef<string | null>(null)
   const customRefreshSignatureRef = useRef('')
   const cachedPortfolioRef = useRef<WalletPortfolioSnapshot | null>(null)
@@ -478,12 +488,25 @@ export default function App(): React.JSX.Element {
   const schedulePostSwapBalanceRefresh = useCallback(
     (
       profileId: string,
+      txHash: string,
       targets: readonly SwapBalanceTarget[]
     ): void => {
+      if (targets.length === 0) return
+      const key = `${profileId}:${txHash.toLowerCase()}`
+      if (scheduledPostSwapRefreshesRef.current.has(key)) return
+      scheduledPostSwapRefreshesRef.current.add(key)
       const generation = portfolioGenerationRef.current
       for (const delay of POST_SWAP_BALANCE_REFRESH_DELAYS_MS) {
         const timer = window.setTimeout(() => {
           postSwapRefreshTimersRef.current.delete(timer)
+          if (
+            delay ===
+            POST_SWAP_BALANCE_REFRESH_DELAYS_MS[
+              POST_SWAP_BALANCE_REFRESH_DELAYS_MS.length - 1
+            ]
+          ) {
+            scheduledPostSwapRefreshesRef.current.delete(key)
+          }
           if (
             appDisposedRef.current ||
             generation !== portfolioGenerationRef.current ||
@@ -524,6 +547,7 @@ export default function App(): React.JSX.Element {
               if (transaction && transaction.status !== 'pending') {
                 schedulePostSwapBalanceRefresh(
                   notice.profileId,
+                  notice.txHash,
                   notice.targets
                 )
                 return
@@ -551,7 +575,11 @@ export default function App(): React.JSX.Element {
     (notice: SwapBalanceRefreshNotice): void => {
       if (activeProfileIdRef.current !== notice.profileId) return
       if (notice.status === 'confirmed') {
-        schedulePostSwapBalanceRefresh(notice.profileId, notice.targets)
+        schedulePostSwapBalanceRefresh(
+          notice.profileId,
+          notice.txHash,
+          notice.targets
+        )
         return
       }
 
@@ -659,6 +687,8 @@ export default function App(): React.JSX.Element {
       }
       postSwapRefreshTimersRef.current.clear()
       swapSettlementWatchersRef.current.clear()
+      swapHistoryStatusesRef.current = null
+      scheduledPostSwapRefreshesRef.current.clear()
       startupRefreshProfileRef.current = null
       customRefreshSignatureRef.current = ''
       cachedPortfolioRef.current = null
@@ -845,6 +875,8 @@ export default function App(): React.JSX.Element {
       }
       postSwapRefreshTimersRef.current.clear()
       swapSettlementWatchersRef.current.clear()
+      swapHistoryStatusesRef.current = null
+      scheduledPostSwapRefreshesRef.current.clear()
     }
   }, [])
 
@@ -904,6 +936,11 @@ export default function App(): React.JSX.Element {
       .getSwapHistory()
       .then((history) => {
         if (!active || activeProfileIdRef.current !== profileId) return
+        const previousSnapshot = swapHistoryStatusesRef.current
+        const previousStatuses =
+          previousSnapshot?.profileId === profileId
+            ? previousSnapshot.statuses
+            : null
         const options = walletSwapAssets(walletAssetsRef.current)
         for (const item of history) {
           if (item.status !== 'pending') continue
@@ -920,6 +957,21 @@ export default function App(): React.JSX.Element {
             targets
           })
         }
+        for (const item of newlyTerminalSwapHistory(
+          history,
+          previousStatuses
+        )) {
+          const targets = resolveSwapBalanceTargets(
+            options,
+            item.fromAssetOptionId,
+            item.toAssetOptionId
+          )
+          schedulePostSwapBalanceRefresh(profileId, item.txHash, targets)
+        }
+        swapHistoryStatusesRef.current = {
+          profileId,
+          statuses: snapshotSwapHistoryStatuses(history)
+        }
       })
       .catch(() => undefined)
     return () => {
@@ -932,7 +984,9 @@ export default function App(): React.JSX.Element {
     proxyStatus?.ready,
     runtimeStatus?.profile?.id,
     runtimeStatus?.unlocked,
-    startSwapSettlementWatch
+    schedulePostSwapBalanceRefresh,
+    startSwapSettlementWatch,
+    transactionFlowActive
   ])
 
   useEffect(() => {

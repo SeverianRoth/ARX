@@ -48,6 +48,8 @@ export const ARX_IPC = {
   walletExportBitcoinXpub: 'arx:wallet:export-bitcoin-xpub',
   walletSaveTransactionExport: 'arx:wallet:save-transaction-export',
   walletGetAssetCatalog: 'arx:wallet:get-asset-catalog',
+  walletAddCustomEvmNetwork: 'arx:wallet:add-custom-evm-network',
+  walletRemoveCustomEvmNetwork: 'arx:wallet:remove-custom-evm-network',
   walletAddCustomAsset: 'arx:wallet:add-custom-asset',
   walletRemoveCustomAsset: 'arx:wallet:remove-custom-asset',
   walletSetAssetVisibility: 'arx:wallet:set-asset-visibility',

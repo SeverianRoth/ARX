@@ -1,8 +1,9 @@
 import { createHash } from 'node:crypto'
 import { existsSync } from 'node:fs'
-import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
+import { pathToFileURL } from 'node:url'
 
 import { afterAll, describe, expect, it } from 'vitest'
 
@@ -149,6 +150,44 @@ describe('isolated official RAILGUN runtime', () => {
     expect(fee.getShieldedAmountAfterFee(network, 10_000_000n)).toBe(
       9_975_000n
     )
+  })
+
+  it('loads the pinned trusted broadcaster-fee reference cache', async () => {
+    const runtime = await validateRailgunRuntimeDirectory(
+      resolve('resources', 'railgun-runtime')
+    )
+    const modulePath = join(
+      runtime.directory,
+      'node_modules',
+      '@railgun-community',
+      'waku-broadcaster-client-node',
+      'dist',
+      'fees',
+      'broadcaster-fee-cache.js'
+    )
+    const loaded = await import(pathToFileURL(modulePath).href)
+
+    expect(loaded.BroadcasterFeeCache?.getAuthorizedFee).toBeTypeOf('function')
+  })
+
+  it('keeps the exact Wallet QuickSync timeout compatible with proxy latency', async () => {
+    const graphQuery = await readFile(
+      resolve(
+        'resources',
+        'railgun-runtime',
+        'node_modules',
+        '@railgun-community',
+        'wallet',
+        'dist',
+        'services',
+        'railgun',
+        'quick-sync',
+        'graph-query.js'
+      ),
+      'utf8'
+    )
+    expect(graphQuery).toContain('(query(blockNumber), 75000,')
+    expect(graphQuery).not.toContain('(query(blockNumber), 20000,')
   })
 
   it('loads the native database and proving implementation on Windows', async () => {

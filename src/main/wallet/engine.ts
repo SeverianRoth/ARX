@@ -1,4 +1,5 @@
 import bs58 from 'bs58'
+import nacl from 'tweetnacl'
 import {
   getAddress,
   getBytes,
@@ -10,16 +11,19 @@ import {
 } from 'ethers'
 
 import type {
+  AddCustomEvmNetworkRequest,
   AddCustomAssetRequest,
   CustomAssetId,
   CustomAssetDefinition,
   CustomEvmNetworkDefinition,
   RemoveCustomAssetRequest,
+  RemoveCustomEvmNetworkRequest,
   SetAssetVisibilityRequest,
   WalletAssetCatalog,
   WalletAssetKey,
   WalletNetworkKey
 } from '../../shared/assets'
+import { customEvmNativeHostAssetId } from '../../shared/assets'
 import {
   type BtcPublicAccount,
   BTC_ADDRESS_TYPE_NETWORK_IDS,
@@ -90,7 +94,8 @@ import {
   TransactionService,
   type PrivacyProductAccountLease,
   type TronWalletSendDraft,
-  type UtxoProductAccountLease
+  type UtxoProductAccountLease,
+  type WalletSignedTransactionResult
 } from './transactions'
 import type { EvmWalletConnectTransactionRequest } from './evmTransactions'
 import type { PreparedTransactionPreview } from '../chains/foundation/preparedTransaction'
@@ -112,7 +117,9 @@ import { utxoProductNetworksForAsset } from './utxoProductNetworks'
 import { privacyProductNetworksForAsset } from './privacyProductNetworks'
 import {
   applyCurrentAssetBranding,
-  CustomAssetInspector
+  CustomAssetInspector,
+  ensureCustomEvmNativeAssets,
+  trustWalletAssetLogoUrl
 } from './customAssets'
 import {
   formatDecimalUnits,
@@ -1232,13 +1239,22 @@ export class WalletEngine {
 
   async getAssetCatalog(): Promise<WalletAssetCatalog> {
     const profile = await this.#requireProfile()
-    const catalog = await this.#store.getAssetCatalog(profile.id)
+    const storedCatalog = await this.#store.getAssetCatalog(profile.id)
+    const normalizedCatalog = ensureCustomEvmNativeAssets(storedCatalog)
+    const catalog =
+      normalizedCatalog === storedCatalog
+        ? storedCatalog
+        : await this.#store.mutateAssetCatalog(profile.id, (current) =>
+            ensureCustomEvmNativeAssets(current)
+          )
     const brandedAssets = catalog.customAssets.map(applyCurrentAssetBranding)
     const brandingChanged = brandedAssets.some(
       (asset, index) => asset !== catalog.customAssets[index]
     )
     const candidates = brandedAssets
-      .filter((asset) => !asset.logoDataUrl)
+      .filter(
+        (asset) => !asset.logoDataUrl && trustWalletAssetLogoUrl(asset)
+      )
       .slice(0, 16)
     if (candidates.length === 0 && !brandingChanged) return catalog
 
@@ -1262,6 +1278,19 @@ export class WalletEngine {
           : branded
       })
     }))
+  }
+
+  /**
+   * Returns only profile-owned, previously validated custom EVM definitions.
+   * WalletConnect consumes this narrow view so a dApp can never supply or
+   * replace the RPC endpoint used by ARX.
+   */
+  async getCustomEvmNetworks(): Promise<CustomEvmNetworkDefinition[]> {
+    const profile = await this.#requireProfile()
+    const catalog = ensureCustomEvmNativeAssets(
+      await this.#store.getAssetCatalog(profile.id)
+    )
+    return structuredClone(catalog.customEvmNetworks)
   }
 
   /**
@@ -1337,7 +1366,7 @@ export class WalletEngine {
           asset.networkId as WalletCoreProductNetworkId
         )
     }
-    if (asset.protocol === 'evm-erc20') {
+    if (asset.protocol === 'evm-native' || asset.protocol === 'evm-erc20') {
       await this.#transactions.reconcileEvmTransactions(profile.id)
     }
     const snapshot = await this.#portfolio.refreshCustomAsset(
@@ -1347,7 +1376,7 @@ export class WalletEngine {
       accountOverride
     )
     const resolved =
-      asset.protocol !== 'evm-erc20'
+      asset.protocol !== 'evm-native' && asset.protocol !== 'evm-erc20'
         ? snapshot
         : mergeJournalActivity(
             snapshot,
@@ -1426,7 +1455,9 @@ export class WalletEngine {
       draft.assetId
     )
     const usesSeed =
-      asset.protocol === 'evm-erc20' || asset.protocol === 'solana-spl'
+      asset.protocol === 'evm-native' ||
+      asset.protocol === 'evm-erc20' ||
+      asset.protocol === 'solana-spl'
     return this.#rememberTransactionAuthorization(
       this.#transactions.previewCustomAssetSend(
         profile,
@@ -1443,7 +1474,8 @@ export class WalletEngine {
   ): Promise<WalletAssetCatalog> {
     const profile = await this.#requireProfile()
     const inspected = await this.#customAssets.inspect(request)
-    return this.#store.mutateAssetCatalog(profile.id, (catalog) => {
+    return this.#store.mutateAssetCatalog(profile.id, (storedCatalog) => {
+      const catalog = ensureCustomEvmNativeAssets(storedCatalog)
       const duplicate = catalog.customAssets.find(
         (asset) =>
           asset.networkId === inspected.asset.networkId &&
@@ -1463,6 +1495,8 @@ export class WalletEngine {
         if (
           existing &&
           (existing.chainId !== inspected.customEvmNetwork.chainId ||
+            existing.name !== inspected.customEvmNetwork.name ||
+            existing.nativeSymbol !== inspected.customEvmNetwork.nativeSymbol ||
             existing.rpcUrl !== inspected.customEvmNetwork.rpcUrl ||
             existing.explorerUrl !== inspected.customEvmNetwork.explorerUrl)
         ) {
@@ -1478,13 +1512,90 @@ export class WalletEngine {
         }
       }
 
-      return {
+      return ensureCustomEvmNativeAssets({
         ...catalog,
         hiddenAssetIds: catalog.hiddenAssetIds.filter(
           (assetId) => assetId !== inspected.asset.id
         ),
         customAssets: [...catalog.customAssets, inspected.asset],
         customEvmNetworks
+      })
+    })
+  }
+
+  async addCustomEvmNetwork(
+    request: AddCustomEvmNetworkRequest
+  ): Promise<WalletAssetCatalog> {
+    const profile = await this.#requireProfile()
+    const inspected = await this.#customAssets.inspectEvmNetwork(request)
+    return this.#store.mutateAssetCatalog(profile.id, (storedCatalog) => {
+      const catalog = ensureCustomEvmNativeAssets(storedCatalog)
+      const existing = catalog.customEvmNetworks.find(
+        (network) =>
+          network.id === inspected.network.id ||
+          network.chainId === inspected.network.chainId
+      )
+      if (existing) {
+        throw new Error(
+          `${existing.name} (chain ID ${existing.chainId}) is already added`
+        )
+      }
+      const hostAssetId = customEvmNativeHostAssetId(
+        inspected.network.nativeSymbol
+      )
+      return {
+        ...catalog,
+        hiddenAssetIds: catalog.hiddenAssetIds.filter(
+          (assetId) =>
+            assetId !== inspected.nativeAsset.id && assetId !== hostAssetId
+        ),
+        customAssets: [...catalog.customAssets, inspected.nativeAsset],
+        customEvmNetworks: [
+          ...catalog.customEvmNetworks,
+          inspected.network
+        ]
+      }
+    })
+  }
+
+  async removeCustomEvmNetwork(
+    request: RemoveCustomEvmNetworkRequest
+  ): Promise<WalletAssetCatalog> {
+    const profile = await this.#requireProfile()
+    return this.#store.mutateAssetCatalog(profile.id, (storedCatalog) => {
+      const catalog = ensureCustomEvmNativeAssets(storedCatalog)
+      const network = catalog.customEvmNetworks.find(
+        (candidate) => candidate.id === request.networkId
+      )
+      if (!network) throw new Error('Custom EVM chain is not in this wallet')
+      const attachedTokens = catalog.customAssets.filter(
+        (asset) =>
+          asset.networkId === network.id && asset.protocol !== 'evm-native'
+      )
+      if (attachedTokens.length > 0) {
+        throw new Error(
+          `Remove ${attachedTokens.length === 1 ? attachedTokens[0].symbol : `${attachedTokens.length} custom tokens`} from ${network.name} before deleting the chain`
+        )
+      }
+      const removedAssetIds = new Set(
+        catalog.customAssets
+          .filter(
+            (asset) =>
+              asset.networkId === network.id && asset.protocol === 'evm-native'
+          )
+          .map((asset) => asset.id)
+      )
+      return {
+        ...catalog,
+        hiddenAssetIds: catalog.hiddenAssetIds.filter(
+          (assetId) => !removedAssetIds.has(assetId as CustomAssetId)
+        ),
+        customAssets: catalog.customAssets.filter(
+          (asset) => asset.networkId !== network.id
+        ),
+        customEvmNetworks: catalog.customEvmNetworks.filter(
+          (candidate) => candidate.id !== network.id
+        )
       }
     })
   }
@@ -1498,21 +1609,18 @@ export class WalletEngine {
         (asset) => asset.id === request.assetId
       )
       if (!removed) throw new Error('Custom asset is not in this wallet')
+      if (removed.protocol === 'evm-native') {
+        throw new Error('Delete the custom EVM chain instead of its native coin')
+      }
       const customAssets = catalog.customAssets.filter(
         (asset) => asset.id !== request.assetId
-      )
-      const customEvmNetworks = catalog.customEvmNetworks.filter(
-        (network) =>
-          network.id !== removed.networkId ||
-          customAssets.some((asset) => asset.networkId === network.id)
       )
       return {
         ...catalog,
         hiddenAssetIds: catalog.hiddenAssetIds.filter(
           (assetId) => assetId !== request.assetId
         ),
-        customAssets,
-        customEvmNetworks
+        customAssets
       }
     })
   }
@@ -1774,16 +1882,58 @@ export class WalletEngine {
   }
 
   async previewWalletConnectTransaction(
-    request: Omit<EvmWalletConnectTransactionRequest, 'signingKey'>
+    request: Omit<EvmWalletConnectTransactionRequest, 'signingKey'>,
+    customNetwork?: CustomEvmNetworkDefinition
   ): Promise<WalletTransactionPreview> {
     return this.#rememberTransactionAuthorization(
       this.#transactions.previewWalletConnectTransaction(
+        await this.#requireProfile(),
+        this.getSessionSeed(),
+        request,
+        customNetwork
+      ),
+      'walletconnect'
+    )
+  }
+
+  async previewWalletConnectSend(
+    draft: WalletSendDraft
+  ): Promise<WalletTransactionPreview> {
+    const preview = await this.previewSend(draft)
+    const authorization = this.#transactionAuthorizations.get(preview.id)
+    if (!authorization || authorization.owner !== 'direct') {
+      this.#transactions.cancel(preview.id)
+      throw new Error('WalletConnect send preview lost its authorization binding')
+    }
+    authorization.owner = 'walletconnect'
+    return preview
+  }
+
+  async previewWalletConnectSolanaTransaction(request: {
+    serializedTransaction: Uint8Array
+    expectedSigner: string
+    broadcast: boolean
+  }): Promise<WalletTransactionPreview> {
+    return this.#rememberTransactionAuthorization(
+      this.#transactions.previewWalletConnectSolanaTransaction(
         await this.#requireProfile(),
         this.getSessionSeed(),
         request
       ),
       'walletconnect'
     )
+  }
+
+  async signWalletConnectTransaction(
+    previewId: string
+  ): Promise<WalletSignedTransactionResult> {
+    this.#requireSeed()
+    this.getTransactionAuthorization(previewId, 'walletconnect')
+    try {
+      return await this.#transactions.signOnly(previewId)
+    } finally {
+      this.#transactionAuthorizations.delete(previewId)
+    }
   }
 
   async signWalletConnectPersonalMessage(request: {
@@ -1817,6 +1967,40 @@ export class WalletEngine {
       return await signer.signMessage(message)
     } finally {
       privateKey.fill(0)
+    }
+  }
+
+  async signWalletConnectSolanaMessage(request: {
+    address: string
+    payload: Uint8Array
+  }): Promise<string> {
+    const profile = await this.#requireProfile()
+    if (request.address !== profile.solanaAddress) {
+      throw new Error(
+        'WalletConnect Solana signer does not match the bound wallet profile'
+      )
+    }
+    if (
+      !(request.payload instanceof Uint8Array) ||
+      request.payload.byteLength === 0 ||
+      request.payload.byteLength > 64 * 1024
+    ) {
+      throw new Error('WalletConnect Solana message exceeds the 64 KiB signing limit')
+    }
+    const seed = this.getSessionSeed()
+    const keypair = deriveSolanaKeypair(seed, profile.accountIndex)
+    seed.fill(0)
+    try {
+      if (keypair.publicKey.toBase58() !== profile.solanaAddress) {
+        throw new Error(
+          'WalletConnect Solana signing key did not match the wallet profile'
+        )
+      }
+      return bs58.encode(
+        nacl.sign.detached(request.payload, keypair.secretKey)
+      )
+    } finally {
+      keypair.secretKey.fill(0)
     }
   }
 

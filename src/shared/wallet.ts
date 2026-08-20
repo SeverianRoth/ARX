@@ -1,8 +1,10 @@
 import type {
+  AddCustomEvmNetworkRequest,
   AddCustomAssetRequest,
   CustomAssetId,
   CustomEvmNetworkId,
   RemoveCustomAssetRequest,
+  RemoveCustomEvmNetworkRequest,
   SetAssetVisibilityRequest,
   WalletAssetKey,
   WalletNetworkKey,
@@ -1336,6 +1338,12 @@ export interface ARXWalletApi {
     csv: string
   }) => Promise<boolean>
   getAssetCatalog: () => Promise<WalletAssetCatalog>
+  addCustomEvmNetwork: (
+    request: AddCustomEvmNetworkRequest
+  ) => Promise<WalletAssetCatalog>
+  removeCustomEvmNetwork: (
+    request: RemoveCustomEvmNetworkRequest
+  ) => Promise<WalletAssetCatalog>
   addCustomAsset: (
     request: AddCustomAssetRequest
   ) => Promise<WalletAssetCatalog>

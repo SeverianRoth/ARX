@@ -1,11 +1,19 @@
-import type { CustomAssetDefinition } from '../../../../shared/assets'
+import {
+  customEvmNativeHostAssetId,
+  type CustomAssetDefinition
+} from '../../../../shared/assets'
 import type { NetworkBalance, NetworkId, WalletAsset } from './types'
 
-function network(id: NetworkId, name: string): NetworkBalance {
+function network(
+  id: NetworkId,
+  name: string,
+  customAsset?: CustomAssetDefinition
+): NetworkBalance {
   return {
     id,
     name,
     balance: 0,
+    ...(customAsset ? { customAsset } : {}),
     transactions: []
   }
 }
@@ -346,8 +354,32 @@ export function customAssetToWalletAsset(
     dayChange: 0,
     accent: custom.accent,
     defaultNetwork: custom.networkId,
-    networks: [network(custom.networkId, custom.networkName)],
+    networks: [network(custom.networkId, custom.networkName, custom)],
     chart: [],
     custom
   }
+}
+
+export function customAssetHostId(
+  custom: CustomAssetDefinition
+): WalletAsset['id'] | undefined {
+  return custom.protocol === 'evm-native'
+    ? customEvmNativeHostAssetId(custom.symbol)
+    : undefined
+}
+
+export function customAssetNetwork(
+  custom: CustomAssetDefinition
+): NetworkBalance {
+  return network(custom.networkId, custom.networkName, custom)
+}
+
+export function selectedCustomAsset(
+  asset: WalletAsset,
+  networkId: NetworkId
+): CustomAssetDefinition | undefined {
+  return (
+    asset.networks.find((network) => network.id === networkId)?.customAsset ??
+    (asset.custom?.networkId === networkId ? asset.custom : undefined)
+  )
 }

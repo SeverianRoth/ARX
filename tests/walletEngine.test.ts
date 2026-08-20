@@ -18,7 +18,15 @@ import {
 import { getBitcoinAddressForPublicKey } from '../src/main/wallet/bitcoinTransactions'
 import { WalletEngine } from '../src/main/wallet/engine'
 import { PublicStateStore } from '../src/main/wallet/publicStateStore'
+import {
+  createCustomEvmNativeAsset,
+  type CustomAssetInspector
+} from '../src/main/wallet/customAssets'
 import type { TransactionService } from '../src/main/wallet/transactions'
+import type {
+  CustomAssetDefinition,
+  CustomEvmNetworkDefinition
+} from '../src/shared/assets'
 import { WALLET_ASSET_IDS } from '../src/shared/wallet'
 import {
   type DeviceKeyProtector,
@@ -193,6 +201,137 @@ describe('wallet engine encrypted persistence boundary', () => {
     expect(recovered.hiddenAssetIds).toEqual(
       WALLET_ASSET_IDS.filter((assetId) => assetId !== 'btc')
     )
+  })
+
+  it('persists a custom EVM chain independently of its tokens and owns deletion at the chain boundary', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'arx-custom-chain-'))
+    const store = new PublicStateStore(join(directory, 'state.json'))
+    const network: CustomEvmNetworkDefinition = {
+      id: 'custom-evm-0123456789abcdef01234567',
+      name: 'Example Rollup',
+      rpcUrl: 'https://rpc.example.com',
+      chainId: 12_345,
+      nativeSymbol: 'ETH',
+      explorerUrl: 'https://explorer.example.com',
+      supportsEip1559: true,
+      createdAt: '2026-08-19T00:00:00.000Z'
+    }
+    const nativeAsset = createCustomEvmNativeAsset(network)
+    const inspector = {
+      inspectEvmNetwork: vi.fn(async () => ({ network, nativeAsset })),
+      enrichLogo: vi.fn(async (asset: CustomAssetDefinition) => asset)
+    } as unknown as CustomAssetInspector
+    const engine = new WalletEngine(
+      store,
+      createVault(directory),
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      inspector
+    )
+    await engine.restoreWallet(STANDARD_MNEMONIC)
+    await engine.initializeAssetVisibility(['btc'])
+
+    const added = await engine.addCustomEvmNetwork({
+      name: network.name,
+      rpcUrl: network.rpcUrl,
+      chainId: network.chainId,
+      nativeSymbol: network.nativeSymbol,
+      explorerUrl: network.explorerUrl
+    })
+    expect(added.customEvmNetworks).toEqual([network])
+    expect(added.customAssets).toEqual([nativeAsset])
+    expect(added.hiddenAssetIds).not.toContain('eth')
+    await expect(
+      engine.addCustomEvmNetwork({
+        name: network.name,
+        rpcUrl: network.rpcUrl,
+        chainId: network.chainId,
+        nativeSymbol: network.nativeSymbol,
+        explorerUrl: network.explorerUrl
+      })
+    ).rejects.toThrow(/already added/iu)
+
+    const token: CustomAssetDefinition = {
+      id: 'custom-fedcba987654321001234567',
+      protocol: 'evm-erc20',
+      networkId: network.id,
+      networkName: network.name,
+      environment: 'custom',
+      adapterAssetId:
+        'evm:erc20:0x0000000000000000000000000000000000000001',
+      name: 'Example USD',
+      symbol: 'xUSD',
+      decimals: 6,
+      accent: '#006efe',
+      createdAt: '2026-08-19T00:00:00.000Z',
+      metadata: {
+        contractAddress: '0x0000000000000000000000000000000000000001'
+      }
+    }
+    const profileId = (await engine.getStatus()).profile!.id
+    await store.mutateAssetCatalog(profileId, (catalog) => ({
+      ...catalog,
+      customAssets: [...catalog.customAssets, token]
+    }))
+    await expect(
+      engine.removeCustomEvmNetwork({ networkId: network.id })
+    ).rejects.toThrow(/before deleting the chain/iu)
+
+    await engine.removeCustomAsset({ assetId: token.id })
+    const removed = await engine.removeCustomEvmNetwork({
+      networkId: network.id
+    })
+    expect(removed.customEvmNetworks).toEqual([])
+    expect(removed.customAssets).toEqual([])
+  })
+
+  it('backfills the pinned Gnosis logo for an existing custom native asset', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'arx-custom-chain-logo-'))
+    const store = new PublicStateStore(join(directory, 'state.json'))
+    const network: CustomEvmNetworkDefinition = {
+      id: 'custom-evm-111111111111111111111111',
+      name: 'Gnosis',
+      rpcUrl: 'https://rpc.gnosischain.com',
+      chainId: 100,
+      nativeSymbol: 'xDAI',
+      explorerUrl: 'https://gnosisscan.io',
+      supportsEip1559: true,
+      createdAt: '2030-01-01T00:00:00.000Z'
+    }
+    const nativeAsset = createCustomEvmNativeAsset(network)
+    const logoDataUrl = 'data:image/png;base64,iVBORw0KGgo='
+    const enrichLogo = vi.fn(async (asset: CustomAssetDefinition) => ({
+      ...asset,
+      logoDataUrl
+    }))
+    const inspector = {
+      enrichLogo
+    } as unknown as CustomAssetInspector
+    const engine = new WalletEngine(
+      store,
+      createVault(directory),
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      inspector
+    )
+    await engine.restoreWallet(STANDARD_MNEMONIC)
+    const profileId = (await engine.getStatus()).profile!.id
+    await store.mutateAssetCatalog(profileId, (catalog) => ({
+      ...catalog,
+      customAssets: [nativeAsset],
+      customEvmNetworks: [network]
+    }))
+
+    const enriched = await engine.getAssetCatalog()
+    expect(enrichLogo).toHaveBeenCalledWith(nativeAsset)
+    expect(enriched.customAssets[0].logoDataUrl).toBe(logoDataUrl)
+    expect(
+      (await store.getAssetCatalog(profileId)).customAssets[0].logoDataUrl
+    ).toBe(logoDataUrl)
   })
 
   it('rotates only the Anonymous public identity and preserves the existing 0zk seed across restart', async () => {

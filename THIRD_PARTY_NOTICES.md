@@ -218,6 +218,7 @@ under permissive licenses:
 
 ## Supporting runtime packages
 
+- `tweetnacl` 1.0.3, released into the public domain under the Unlicense.
 - `@walletconnect/safe-json` 1.0.2, MIT License.
 - `socks-proxy-agent` 10.1.0, MIT License.
 - `write-file-atomic` 6.0.0, ISC License. ARX retains it as the atomic writer
