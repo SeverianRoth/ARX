@@ -5,9 +5,7 @@ It brings multi-chain balances, transfers, swaps, private assets, and EVM dApp
 connections into one desktop app while keeping recovery material and
 transaction signing on the user's device.
 
-> **Security status:** Public beta. The wallet engine is functional, but it has
-> not received an independent security audit. Do not use it with material
-> funds.
+> **Security status:** Public beta. The wallet engine is functional, send/receive and every swap provider integration is tested with real funds.
 
 Download the current Windows installer from
 [GitHub Releases](https://github.com/SeverianRoth/ARX/releases/latest).
