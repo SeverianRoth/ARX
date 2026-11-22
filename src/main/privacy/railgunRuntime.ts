@@ -5,7 +5,7 @@ import { lstat, readFile, readdir, realpath } from 'node:fs/promises'
 import { isAbsolute, join, posix, resolve } from 'node:path'
 
 export const RAILGUN_RUNTIME_INTEGRITY_SHA256 =
-  'f2ffc77dd3270eb9fffc32d253e624199b7f8461e77741ef07bdd6140d7e13ae'
+  '282d782d97a4d5da6b7a3e8169954420b57769702bec42b868e0c60d6d8f99f4'
 
 const RAILGUN_INTEGRITY_MANIFEST = 'integrity.json'
 const MAX_RAILGUN_INTEGRITY_MANIFEST_BYTES = 8 * 1024 * 1024
@@ -19,7 +19,7 @@ export const RAILGUN_RUNTIME_PACKAGE_VERSIONS = Object.freeze({
   '@railgun-community/shared-models': '8.0.1',
   '@railgun-community/waku-broadcaster-client-node': '9.1.1',
   '@railgun-community/wallet': '10.9.0',
-  axios: '1.16.1',
+  axios: '1.21.1',
   ethers: '6.14.3',
   leveldown: '6.1.1',
   snarkjs: '0.7.1',

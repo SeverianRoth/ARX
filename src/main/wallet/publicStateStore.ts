@@ -1163,7 +1163,7 @@ const customAssetDefinitionSchema = z
       .regex(/^data:image\/png;base64,[A-Za-z0-9+/]+={0,2}$/u)
       .optional(),
     createdAt: z.string().datetime(),
-    metadata: z.record(z.string().max(1_024)).refine(
+    metadata: z.record(z.string(), z.string().max(1_024)).refine(
       (metadata) => Object.keys(metadata).length <= 24,
       'Custom asset metadata has too many fields'
     )

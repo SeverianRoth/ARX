@@ -13,7 +13,6 @@ import type {
   WalletAssetId,
   WalletPublicProfile
 } from '../../shared/wallet'
-import { arxThorMayaAffiliateBasisPoints } from '../../shared/arxFees'
 import { estimateTransactionVbytes } from '../chains/utxo/planner'
 import type { NetworkTransport } from '../network/transport'
 import { parseDecimalUnits } from '../wallet/amounts'
@@ -23,6 +22,7 @@ import type { CrossChainRouteAdapter } from './crossChainRouteCoordinator'
 import {
   getThorchainAsset,
   getThorchainProductAsset,
+  sameThorchainAddress,
   THORCHAIN_PRODUCT_SOURCE_NETWORKS,
   THORCHAIN_PRODUCT_SOURCE_PAIRS,
   type ThorchainAsset
@@ -51,7 +51,7 @@ type ProductAsset = NonNullable<ReturnType<typeof getThorchainProductAsset>>
 interface ProductFeeEstimate {
   readonly amountAtomic: bigint
   readonly units: number
-  readonly symbol: 'BCH' | 'DOGE' | 'LTC' | 'TRX' | 'XRP'
+  readonly symbol: 'BCH' | 'DOGE' | 'LTC' | 'TRX' | 'XRP' | 'ZEC'
   readonly complete: boolean
   readonly warning?: string
 }
@@ -114,6 +114,8 @@ function walletAssetId(asset: ProductAsset): WalletAssetId {
       return 'usdt'
     case 'xrp-xrp':
       return 'xrp'
+    case 'zec-unshielded-zcash':
+      return 'zec-unshielded'
     default:
       throw new Error(`THORChain product asset ${asset.optionId} is unmapped`)
   }
@@ -149,6 +151,15 @@ function feeEstimate(
       complete: false,
       warning:
         `${network.feeSymbol} fee assumes one source input; exact coin selection is checked before signing`
+    }
+  }
+  if (asset.sourceKind === 'zcash') {
+    return {
+      amountAtomic: 25_000n,
+      units: 1,
+      symbol: 'ZEC',
+      complete: false,
+      warning: 'The exact ZIP-317 fee is checked against confirmed transparent inputs before signing'
     }
   }
   if (asset.sourceKind === 'tron') {
@@ -227,12 +238,12 @@ export class ThorchainProductRouteAdapter implements CrossChainRouteAdapter {
       throw new Error('THORChain does not support this native-chain source route')
     }
     if (!keyMaterial) throw new Error('Unlock ARX to quote this native-chain route')
-    const sourceAddress = await this.#walletAccess.address(
+    const sourceAddress = await this.#walletAccess.thorchainAddress(
       profile,
       sourceAsset.networkId,
       keyMaterial
     )
-    const destinationAddress = await this.#walletAccess.address(
+    const destinationAddress = await this.#walletAccess.thorchainAddress(
       profile,
       destinationAsset.networkId,
       keyMaterial
@@ -248,7 +259,7 @@ export class ThorchainProductRouteAdapter implements CrossChainRouteAdapter {
       amountThorAtomic: amount.thorAtomic,
       destinationAddress,
       refundAddress:
-        sourceAsset.sourceKind === 'utxo-product' ? undefined : sourceAddress,
+        ['utxo-product', 'zcash'].includes(sourceAsset.sourceKind) ? undefined : sourceAddress,
       liquidityToleranceBasisPoints: effectiveSlippageBasisPoints
     }
     const reconciled = await reconcileFreshThresholdQuote({
@@ -260,10 +271,7 @@ export class ThorchainProductRouteAdapter implements CrossChainRouteAdapter {
           destinationAsset,
           amountThorAtomic: amount.thorAtomic,
           destinationAddress,
-          refundAddress: sourceAddress,
-          affiliateBasisPoints: arxThorMayaAffiliateBasisPoints(
-            sourceAsset.sourceKind
-          )
+          refundAddress: sourceAddress
         })
     })
     const estimatedFee = feeEstimate(sourceAsset, reconciled)
@@ -347,12 +355,12 @@ export class ThorchainProductRouteAdapter implements CrossChainRouteAdapter {
         swapFeeNative: formatUnits(estimatedFee.amountAtomic, sourceAsset.decimals),
         networkFeeNative: formatUnits(
           estimatedFee.amountAtomic,
-          sourceAsset.sourceKind === 'utxo-product' ? 8 : 6
+          ['utxo-product', 'zcash'].includes(sourceAsset.sourceKind) ? 8 : 6
         ),
         totalGasLimit: String(estimatedFee.units),
         totalFeeNative: formatUnits(
           estimatedFee.amountAtomic,
-          sourceAsset.sourceKind === 'utxo-product' ? 8 : 6
+          ['utxo-product', 'zcash'].includes(sourceAsset.sourceKind) ? 8 : 6
         ),
         feeEstimateComplete: estimatedFee.complete,
         ...(estimatedFee.warning ? { feeWarning: estimatedFee.warning } : {}),
@@ -441,9 +449,10 @@ export class ThorchainProductRouteAdapter implements CrossChainRouteAdapter {
           }
           const actualFee = parseDecimalUnits(
             preview.feeAmount,
-            internal.sourceAsset.sourceKind === 'utxo-product' ? 8 : 6
+            ['utxo-product', 'zcash'].includes(internal.sourceAsset.sourceKind) ? 8 : 6
           )
-          const tolerance = internal.feeEstimate.amountAtomic * 3n + 2_000_000n
+          const tolerance = internal.feeEstimate.amountAtomic * 3n +
+            (internal.sourceAsset.sourceKind === 'zcash' ? 2_000n : 2_000_000n)
           if (actualFee > tolerance) {
             throw new Error('Native-chain fee changed materially; request a fresh quote')
           }
@@ -539,7 +548,7 @@ export class ThorchainProductRouteAdapter implements CrossChainRouteAdapter {
   }
 
   async #validateLiveVault(internal: InternalThorchainProductQuote): Promise<void> {
-    const responses = await this.#runtime.inboundAddresses()
+    const responses = await this.#runtime.inboundAddresses(internal.sourceAsset.chain)
     const inbounds = responses.map((items) =>
       items.find(
         (item) => item.chain?.toUpperCase() === internal.sourceAsset.chain
@@ -553,7 +562,11 @@ export class ThorchainProductRouteAdapter implements CrossChainRouteAdapter {
           inbound.halted ||
           inbound.global_trading_paused ||
           inbound.chain_trading_paused ||
-          inbound.address !== internal.intent.inboundAddress
+          !sameThorchainAddress(
+            internal.sourceAsset.chain,
+            inbound.address,
+            internal.intent.inboundAddress
+          )
       )
     ) {
       throw new Error(

@@ -9,6 +9,8 @@ import {
   getThorchainAsset,
   getThorchainEvmAsset
 } from '../src/main/swap/thorchainConfig'
+import { reconcileThorchainQuotes } from '../src/main/swap/thorchainValidation'
+import { reconcileMayachainQuotes } from '../src/main/swap/mayachainValidation'
 import { ThorchainRuntime } from '../src/main/swap/thorchainRuntime'
 
 const EVM_ADDRESS = '0x000000000000000000000000000000000000dEaD'
@@ -65,5 +67,52 @@ describe.skipIf(process.env.ARX_THRESHOLD_MINIMUM_LIVE !== '1')(
         /^THORChain input is below the safe refundable minimum of 0\.[0-9]+ ETH$/u
       )
     }, 30_000)
+    it('quotes small transparent THORChain ZEC to BTC with a bounded fee-free memo', async () => {
+      const runtime = new ThorchainRuntime(undefined, directReadOnlyTransport)
+      const input = {
+        sourceAsset: getThorchainAsset('zec-unshielded-zcash')!,
+        destinationAsset: getThorchainAsset('btc-bitcoin')!,
+        amountThorAtomic: 500_000n, destinationAddress: BTC_ADDRESS,
+        liquidityToleranceBasisPoints: 50
+      }
+      const result = reconcileThorchainQuotes({ ...input,
+        snapshots: await runtime.quote(input),
+        refundAddress: 't1Hsc1LR8yKnbbe3twRp88p6vFfC5t7DLbs' })
+      expect(result.arxFee).toBeUndefined()
+      expect(result.affiliateFeeThorAtomic).toBe(0n)
+      expect(Buffer.byteLength(result.memo)).toBeLessThanOrEqual(80)
+      expect(result.expectedOutAtomic).toBeGreaterThan(0n)
+    }, 60_000)
+
+    it('quotes a small shielded Maya ZEC to BTC amount below the affiliate recommendation', async () => {
+      const runtime = new MayachainRuntime(undefined, directReadOnlyTransport)
+      const input = {
+        sourceAsset: resolveMayachainAsset('zec-zcash')!,
+        destinationAsset: resolveMayachainAsset('btc-bitcoin')!,
+        amountThorAtomic: 750_000n, destinationAddress: BTC_ADDRESS,
+        refundAddress: ZEC_SHIELDED_ADDRESS, sourceAddress: ZEC_SHIELDED_ADDRESS,
+        liquidityToleranceBasisPoints: 50
+      }
+      const result = reconcileMayachainQuotes({ ...input, snapshots: await runtime.quote(input) })
+      expect(result.arxFee).toBeUndefined()
+      expect(result.affiliateFeeThorAtomic).toBe(0n)
+      expect(result.expectedOutAtomic).toBeGreaterThan(0n)
+    }, 60_000)
+
+    it('quotes BTC into the transparent THORChain ZEC destination', async () => {
+      const runtime = new ThorchainRuntime(undefined, directReadOnlyTransport)
+      const input = {
+        sourceAsset: getThorchainAsset('btc-bitcoin')!,
+        destinationAsset: getThorchainAsset('zec-unshielded-zcash')!,
+        amountThorAtomic: 1_000_000n,
+        destinationAddress: 't1Hsc1LR8yKnbbe3twRp88p6vFfC5t7DLbs',
+        liquidityToleranceBasisPoints: 50
+      }
+      const result = reconcileThorchainQuotes({ ...input, snapshots: await runtime.quote(input), refundAddress: BTC_ADDRESS })
+      expect(result.arxFee).toBeUndefined()
+      expect(result.expectedOutAtomic).toBeGreaterThan(0n)
+      expect(Buffer.byteLength(result.memo)).toBeLessThanOrEqual(80)
+    }, 60_000)
+
   }
 )

@@ -8,6 +8,7 @@ import { describe, expect, it } from 'vitest'
 import type { ARXProxyStatus } from '../src/shared/proxy'
 import type { PrivacyWalletOpenRequest } from '../src/main/chains/foundation/privacyWallet'
 import { ChainAdapterError } from '../src/main/chains/foundation/errors'
+import { ZcashSidecarRemoteError } from '../src/main/chains/zcash/sidecarClient'
 import {
   deriveZcashStateSecret,
   ZcashStateStore,
@@ -41,6 +42,7 @@ class FakeZcashNativeClient implements ZcashNativeClient {
   disposed = false
   pendingState: Buffer | undefined
   prepared = false
+  prepareError?: Error
   finalized = false
   handshakeOverride: unknown
   syncOverride: Record<string, unknown> | undefined
@@ -201,6 +203,7 @@ class FakeZcashNativeClient implements ZcashNativeClient {
             params.receiver_policy === 'sapling' ? 'sapling' : 'ironwood'
         })
       case 'prepare':
+        if (this.prepareError) throw this.prepareError
         this.prepared = true
         return {
           tokenBase64: TOKEN.toString('base64'),
@@ -236,6 +239,8 @@ class FakeZcashNativeClient implements ZcashNativeClient {
           feeAtomic: '15000',
           warnings: ['Unshield Zcash test warning.']
         }
+      case 'estimate_send':
+        return { feeAtomic: '25000', maximumAmountAtomic: '1037433' }
       case 'finalize':
         if (!this.prepared || params.token_base64 !== TOKEN.toString('base64')) {
           throw new Error('wrong preview token')
@@ -805,6 +810,41 @@ describe('Zcash privacy wallet host', () => {
     await h.host.dispose()
   })
 
+  it('reports insufficient native funding without exposing upstream wallet details', async () => {
+    const h = await harness()
+    const session = await h.host.openSession(openRequest(h.seed))
+    h.clients[1].prepareError = new ZcashSidecarRemoteError({
+      code: 'insufficient_balance',
+      message: 'private native wallet details'
+    })
+    await expect(h.host.prepareSend(session.sessionId, {
+      to: ADDRESS, amountAtomic: '123456789'
+    })).rejects.toMatchObject({
+      code: 'insufficient_balance',
+      message: 'Not enough spendable ZEC to cover the amount and Zcash network fee. Use Max or enter a smaller amount.'
+    })
+    h.seed.fill(0)
+    await h.host.dispose()
+  })
+
+  it('quotes native fees and a funded maximum without creating a prepared transaction', async () => {
+    const h = await harness()
+    const session = await h.host.openSession(openRequest(h.seed))
+    const estimate = await h.host.estimateSend(session.sessionId, {
+      to: TRANSPARENT_RECIPIENT,
+      amountAtomic: '1062433',
+      memo: '=:b:destination:100/1/0',
+      memoRecipient: SAPLING_ADDRESS
+    })
+    expect(estimate).toEqual({ feeAtomic: '25000', maximumAmountAtomic: '1037433' })
+    expect(h.clients[1].calls.at(-1)?.method).toBe('estimate_send')
+    expect(h.clients[1].prepared).toBe(false)
+    expect(h.clients[1].finalized).toBe(false)
+    expect(h.clients[1].calls.some((call) => ['prepare', 'finalize', 'broadcast'].includes(call.method))).toBe(false)
+    h.seed.fill(0)
+    await h.host.dispose()
+  })
+
   it('binds MayaChain value and shielded memo outputs in one native preview', async () => {
     const h = await harness()
     const session = await h.host.openSession(openRequest(h.seed))
@@ -864,13 +904,14 @@ describe('Zcash privacy wallet host', () => {
       })
       const preview = await transparentHarness.host.prepareTransparentSend(
         transparentSession.sessionId,
-        { to: TRANSPARENT_RECIPIENT, amountAtomic: '123000' }
+        { to: TRANSPARENT_RECIPIENT, amountAtomic: '123000', memo: '=:b:1BoatSLRHtKNngkdXEeobR76b53LETtpyT:100/1/0' }
       )
       expect(transparentHarness.clients[1].calls.at(-1)).toEqual({
         method: 'prepare_transparent',
         params: {
           to: TRANSPARENT_RECIPIENT,
-          amount_atomic: '123000'
+          amount_atomic: '123000',
+          memo: '=:b:1BoatSLRHtKNngkdXEeobR76b53LETtpyT:100/1/0'
         }
       })
       expect(preview).toMatchObject({

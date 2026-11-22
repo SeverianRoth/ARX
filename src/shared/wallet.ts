@@ -298,6 +298,7 @@ export type WalletPasswordAuthorization =
   | {
       method: 'recovery'
       recoveryPhrase: string
+      privacyRecoveryPhrase?: string
     }
 
 export interface ChangeWalletPasswordRequest {
@@ -618,7 +619,8 @@ export const SWAP_ASSET_OPTION_IDS = [
   'ltc-litecoin',
   'bch-bitcoin-cash',
   'xmr-monero',
-  'zec-zcash'
+  'zec-zcash',
+  'zec-unshielded-zcash'
 ] as const
 
 export const CROSS_CHAIN_SWAP_PROVIDER_IDS = [
@@ -859,6 +861,8 @@ export interface SwapQuote {
   fromAssetOptionId: SwapAssetOptionId
   toAssetOptionId: SwapAssetOptionId
   amountIn: string
+  /** Wallet-admitted input after reserving the source network fee. */
+  maximumAmountIn?: string
   amountOut: string
   amountOutMinimum: string
   rate: string

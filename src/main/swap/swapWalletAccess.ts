@@ -128,6 +128,16 @@ export class SwapWalletAccess {
     throw new Error(`ARX cannot derive a ${networkId} swap address`)
   }
 
+  async thorchainAddress(
+    profile: WalletPublicProfile,
+    networkId: WalletNetworkId,
+    material?: SwapWalletKeyMaterial
+  ): Promise<string> {
+    return networkId === 'zcash-mainnet'
+      ? this.zcashTransparentFallbackAddress(profile, material)
+      : this.address(profile, networkId, material)
+  }
+
   async zcashTransparentFallbackAddress(
     profile: WalletPublicProfile,
     material?: SwapWalletKeyMaterial
@@ -156,6 +166,28 @@ export class SwapWalletAccess {
       throw new Error('ARX did not derive a native Sapling swap receiver')
     }
     return address
+  }
+
+  async estimateZcashSend(input: {
+    profile: WalletPublicProfile
+    material?: SwapWalletKeyMaterial
+    to: string
+    amount: string
+    memo?: string
+    memoRecipient?: string
+  }): Promise<{ feeAtomic: string; maximumAmountAtomic: string }> {
+    if (!this.#transactions || !input.material) {
+      throw new Error('Unlock ARX to calculate the Zcash network fee')
+    }
+    return this.#transactions.estimateZcashSend(
+      input.profile,
+      Buffer.from(input.material.seed),
+      {
+        to: input.to, amount: input.amount,
+        ...(input.memo !== undefined ? { memo: input.memo } : {}),
+        ...(input.memoRecipient !== undefined ? { memoRecipient: input.memoRecipient } : {})
+      }
+    )
   }
 
   async zcashTransactionStatus(
@@ -238,7 +270,7 @@ export class SwapWalletAccess {
     }
     let preview
     if (input.networkId === 'zcash-mainnet') {
-      if (input.assetId !== 'zec') {
+      if (input.assetId !== 'zec' && input.assetId !== 'zec-unshielded') {
         throw new Error('Only native ZEC can fund this swap')
       }
       preview = await this.#transactions.previewPrivacyProductSend(

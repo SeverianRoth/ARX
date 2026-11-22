@@ -2,10 +2,11 @@ import {
   createHash,
   createCipheriv,
   createDecipheriv,
+  hkdfSync,
   randomBytes
 } from 'node:crypto'
 import { mkdir, readFile, stat } from 'node:fs/promises'
-import { dirname } from 'node:path'
+import { dirname, join } from 'node:path'
 
 import { argon2idAsync } from '@noble/hashes/argon2.js'
 import writeFileAtomic from 'write-file-atomic'
@@ -17,7 +18,9 @@ import {
   WALLET_PASSWORD_MINIMUM_CHARACTERS,
   type WalletPublicProfile
 } from '../../shared/wallet'
-import { normalizeMnemonic, validateMnemonic } from './derivation'
+import { parseAnonymousRailgunWalletState } from '../privacy/railgunIdentity'
+import { deriveRailgunKeys, readEncryptedRailgunJSON } from '../privacy/railgunStorage'
+import { mnemonicToEntropyBytes, normalizeMnemonic, validateMnemonic } from './derivation'
 import { walletPublicProfileSchema } from './publicStateStore'
 
 const VAULT_VERSION = 1
@@ -84,6 +87,7 @@ interface DeviceVault extends WalletVaultMetadata {
 
 interface PasswordVault extends WalletVaultMetadata {
   mode: 'password'
+  recoveryBox?: EncryptedBox
   payload: EncryptedBox
   wrappedKey: PasswordWrappedKey
 }
@@ -137,6 +141,7 @@ const deviceVaultSchema = commonVaultSchema
 const passwordVaultSchema = commonVaultSchema
   .extend({
     mode: z.literal('password'),
+    recoveryBox: encryptedBoxSchema.optional(),
     wrappedKey: encryptedBoxSchema
       .extend({
         kind: z.literal('argon2id'),
@@ -201,6 +206,38 @@ function canonicalMnemonic(mnemonic: string): string {
     throw new Error('Wallet vault contains an invalid BIP39 recovery phrase')
   }
   return normalized
+}
+
+function anonymousRecoveryKey(
+  mnemonic: string,
+  privacyMnemonic: string,
+  profileId: string
+): Buffer {
+  const publicEntropy = mnemonicToEntropyBytes(mnemonic)
+  const privacyEntropy = mnemonicToEntropyBytes(privacyMnemonic)
+  try {
+    return Buffer.from(hkdfSync(
+      'sha256', privacyEntropy, publicEntropy,
+      'arx:anonymous-password-recovery:v1:' + profileId, AES_KEY_BYTES
+    ))
+  } finally {
+    publicEntropy.fill(0)
+    privacyEntropy.fill(0)
+  }
+}
+
+function wrapAnonymousRecoveryKey(
+  secrets: WalletVaultSecrets,
+  profile: WalletPublicProfile,
+  key: Buffer
+): EncryptedBox | undefined {
+  if (!secrets.privacyMnemonic) return undefined
+  const recoveryKey = anonymousRecoveryKey(secrets.mnemonic, secrets.privacyMnemonic, profile.id)
+  try {
+    return encryptBox(key, recoveryKey, payloadAssociatedData(profile))
+  } finally {
+    recoveryKey.fill(0)
+  }
 }
 
 function payloadAssociatedData(profile: WalletPublicProfile): Buffer {
@@ -465,7 +502,14 @@ export class WalletVaultStore {
       let key: Buffer | null = null
       try {
         key = await this.#unwrapPasswordKey(vault, password)
-        return this.#decryptSecrets(vault, key)
+        const secrets = this.#decryptSecrets(vault, key)
+        if (!vault.recoveryBox && secrets.privacyMnemonic) {
+          await this.#write({
+            ...vault,
+            recoveryBox: wrapAnonymousRecoveryKey(secrets, vault.profile, key)
+          })
+        }
+        return secrets
       } catch (error) {
         throw new Error('Incorrect password or damaged wallet vault', {
           cause: error
@@ -506,7 +550,7 @@ export class WalletVaultStore {
       let key: Buffer | null = null
       try {
         key = (await this.#deviceProtector.unwrapKey(vault.wrappedKey.ciphertext)).key
-        this.#authenticatePayload(vault, key)
+        const secrets = this.#decryptSecrets(vault, key)
         const wrappedKey = await this.#wrapPasswordKey(
           key,
           password,
@@ -515,6 +559,7 @@ export class WalletVaultStore {
         await this.#write({
           ...vault,
           mode: 'password',
+          recoveryBox: wrapAnonymousRecoveryKey(secrets, vault.profile, key),
           updatedAt: new Date().toISOString(),
           wrappedKey
         })
@@ -551,6 +596,9 @@ export class WalletVaultStore {
         )
         await this.#write({
           ...vault,
+          recoveryBox: vault.recoveryBox ?? wrapAnonymousRecoveryKey(
+            this.#decryptSecrets(vault, key), vault.profile, key
+          ),
           updatedAt: new Date().toISOString(),
           wrappedKey
         })
@@ -577,8 +625,9 @@ export class WalletVaultStore {
       }
       try {
         const ciphertext = await this.#deviceProtector.wrapKey(key)
+        const { recoveryBox: _recoveryBox, ...deviceVault } = vault
         await this.#write({
-          ...vault,
+          ...deviceVault,
           mode: 'device',
           updatedAt: new Date().toISOString(),
           wrappedKey: {
@@ -595,23 +644,84 @@ export class WalletVaultStore {
   async recoverWithMnemonic(
     mnemonic: string,
     profile: WalletPublicProfile,
-    password?: string,
-    privacyMnemonic?: string
+    password?: string
   ): Promise<void> {
     if (password !== undefined) validateNewWalletPassword(password)
     await this.#withExclusive(() =>
       this.#replaceVault(
-        {
-          mnemonic,
-          ...(privacyMnemonic
-            ? { privacyMnemonic, privacyProfileId: profile.id }
-            : {})
-        },
-        profile,
-        password === undefined ? 'device' : 'password',
-        password
+        { mnemonic }, profile, password === undefined ? 'device' : 'password', password
       )
     )
+  }
+
+  async recoverAnonymousPassword(
+    mnemonic: string,
+    privacyMnemonic: string,
+    profile: WalletPublicProfile,
+    derivedPrivacyProfileId: string,
+    verifiedSessionPrivacyId: string | undefined,
+    password?: string
+  ): Promise<string> {
+    if (password !== undefined) validateNewWalletPassword(password)
+    return this.#withExclusive(async () => {
+      const vault = await this.#readRequired()
+      if (vault.mode !== 'password' || vault.profile.id !== profile.id) {
+        throw new Error('Anonymous wallet changed during recovery')
+      }
+      let privacyProfileId: string
+      if (vault.recoveryBox) {
+        const recoveryKey = anonymousRecoveryKey(mnemonic, privacyMnemonic, vault.profile.id)
+        let key: Buffer | undefined
+        try {
+          key = decryptBox(vault.recoveryBox, recoveryKey, payloadAssociatedData(vault.profile))
+          const secrets = this.#decryptSecrets(vault, key)
+          if (
+            secrets.mnemonic !== mnemonic ||
+            secrets.privacyMnemonic !== privacyMnemonic ||
+            !secrets.privacyProfileId
+          ) {
+            throw new Error('Recovery identity mismatch')
+          }
+          privacyProfileId = secrets.privacyProfileId
+        } catch {
+          throw new Error('The backup phrases do not match this Anonymous wallet')
+        } finally {
+          recoveryKey.fill(0)
+          key?.fill(0)
+        }
+      } else if (verifiedSessionPrivacyId) {
+        privacyProfileId = verifiedSessionPrivacyId
+      } else if (mnemonic === privacyMnemonic &&
+        Buffer.byteLength(vault.payload.ciphertext, 'base64') ===
+          Buffer.byteLength(JSON.stringify({ version: 1, mnemonic }))) {
+        // Pre-split vaults have exactly one phrase. A split payload with the
+        // verified public phrase is always longer, even before a public rotation.
+        privacyProfileId = vault.profile.id
+      } else {
+        const entropy = mnemonicToEntropyBytes(privacyMnemonic)
+        const keys = deriveRailgunKeys(entropy, derivedPrivacyProfileId)
+        entropy.fill(0)
+        try {
+          const value = await readEncryptedRailgunJSON<unknown>(
+            join(dirname(this.#filePath), 'railgun', 'state.json.enc'), keys.stateKey, 'wallet-state'
+          )
+          if (!value) {
+            throw new Error('This older vault needs one password unlock or its original 0zk wallet state to verify the backup phrases')
+          }
+          privacyProfileId = parseAnonymousRailgunWalletState(value, derivedPrivacyProfileId).profileId
+        } finally {
+          keys.wipe()
+        }
+      }
+      await this.#replaceVault(
+        { mnemonic, privacyMnemonic, privacyProfileId },
+        vault.profile,
+        password === undefined ? 'device' : 'password',
+        password,
+        vault.createdAt
+      )
+      return privacyProfileId
+    })
   }
 
   async replaceDeviceVaultWithCommit(
@@ -674,7 +784,7 @@ export class WalletVaultStore {
         }
 
         const previousSecrets = this.#decryptSecrets(previousVault, key)
-        await this.#replaceVaultWithKey(
+        await this.#replaceVault(
           {
             mnemonic,
             privacyMnemonic:
@@ -684,9 +794,8 @@ export class WalletVaultStore {
           },
           profile,
           previousVault.mode,
-          key,
-          previousVault.createdAt,
-          password
+          password,
+          previousVault.createdAt
         )
         try {
           await commit()
@@ -711,7 +820,8 @@ export class WalletVaultStore {
     secrets: WalletVaultSecrets,
     profile: WalletPublicProfile,
     mode: 'device' | 'password',
-    password?: string
+    password?: string,
+    createdAt?: string
   ): Promise<void> {
     const key = randomBytes(AES_KEY_BYTES)
     try {
@@ -720,7 +830,7 @@ export class WalletVaultStore {
         profile,
         mode,
         key,
-        undefined,
+        createdAt,
         password
       )
     } finally {
@@ -786,6 +896,7 @@ export class WalletVaultStore {
           : {
               ...common,
               mode,
+              recoveryBox: wrapAnonymousRecoveryKey(secrets, profile, key),
               wrappedKey: await this.#wrapPasswordKey(
                 key,
                 password ?? '',

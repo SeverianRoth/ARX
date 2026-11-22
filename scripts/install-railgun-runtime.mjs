@@ -32,6 +32,7 @@ const result = spawnSync(
     npmCliPath,
     'ci',
     '--legacy-peer-deps',
+    '--ignore-scripts',
     '--prefer-offline',
     '--no-audit',
     '--no-fund'

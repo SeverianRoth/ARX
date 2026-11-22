@@ -1,3 +1,4 @@
+import { resolve } from 'node:path'
 import { PassThrough, type Duplex } from 'node:stream'
 import type { TLSSocket } from 'node:tls'
 
@@ -372,7 +373,7 @@ describe('RAILGUN Waku SOCKS-only transport', () => {
     'patches official Waku to WebSocket-only direct peers with discovery off',
     async () => {
       const runtime = await validateRailgunRuntimeDirectory(
-        'D:\\projects\\arx\\resources\\railgun-runtime'
+        resolve('resources', 'railgun-runtime')
       )
       const configured = await configureRailgunWakuProxy(
         runtime.directory,

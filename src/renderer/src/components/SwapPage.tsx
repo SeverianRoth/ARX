@@ -46,6 +46,7 @@ import {
   expectedNetFiatScore,
   expectedReceivedFiatScore,
   longSwapRouteWarningLabel,
+  maximumSwapInputAmount,
   roundedSwapFractionAmount,
   routeAccountRentLabel,
   swapErrorMessage,
@@ -1766,6 +1767,7 @@ export function SwapPage({
       liveSwapAssets[1]
   )
   const [amount, setAmount] = useState(DEFAULT_SWAP_AMOUNT)
+  const [useMaximum, setUseMaximum] = useState(false)
   const [pickerSide, setPickerSide] = useState<PickerSide | null>(null)
   const [providersOpen, setProvidersOpen] = useState(false)
   const [detailsOpen, setDetailsOpen] = useState(false)
@@ -1825,12 +1827,25 @@ export function SwapPage({
   }, [actionBusy, onTransactionFlowChange])
 
   const numericAmount = Number.parseFloat(amount) || 0
+  const maximumInputAmount = maximumSwapInputAmount({
+    balance: fromAsset.balance,
+    assetDecimals: fromAsset.decimals,
+    assetId: fromAsset.assetId,
+    optionId: fromAsset.id,
+    quote
+  })
+  const exceedsFundedMaximum =
+    quote?.fromAssetOptionId === fromAsset.id &&
+    (scaledDecimal(amount, fromAsset.decimals) ?? 0n) >
+      (scaledDecimal(maximumInputAmount, fromAsset.decimals) ?? 0n)
   const amountError =
     numericAmount <= 0
       ? 'Enter an amount'
       : numericAmount > fromAsset.balance
         ? `Insufficient ${fromAsset.symbol} balance`
-        : null
+        : exceedsFundedMaximum
+          ? 'Leave ' + quote!.gas.nativeSymbol + ' for the network fee · use Max'
+          : null
   const pendingSwapIds = useMemo(
     () =>
       swapHistory
@@ -1878,7 +1893,7 @@ export function SwapPage({
       )
       const nativePrice = (providerQuote: SwapQuote): number => {
         const nativeFeeAsset = swapNativeFeeAsset(
-          providerQuote.gas.nativeSymbol
+          providerQuote.gas.nativeSymbol, providerQuote.fromAssetOptionId
         )
         return (
           walletAssets.find((asset) => asset.id === nativeFeeAsset.assetId)
@@ -1889,7 +1904,7 @@ export function SwapPage({
         const providerQuote = providerQuotes.get(providerId)
         if (!providerQuote) return null
         const nativeFeeAsset = swapNativeFeeAsset(
-          providerQuote.gas.nativeSymbol
+          providerQuote.gas.nativeSymbol, providerQuote.fromAssetOptionId
         )
         return scaledDecimal(
           providerQuote.gas.networkFeeNative,
@@ -1905,7 +1920,7 @@ export function SwapPage({
         const providerQuote = providerQuotes.get(providerId)
         if (!providerQuote) return null
         const nativeFeeAsset = swapNativeFeeAsset(
-          providerQuote.gas.nativeSymbol
+          providerQuote.gas.nativeSymbol, providerQuote.fromAssetOptionId
         )
         return expectedNetScore(
           providerQuote,
@@ -2232,6 +2247,12 @@ export function SwapPage({
   }, [fromAsset.id, toAsset.id])
 
   useEffect(() => {
+    if (useMaximum && quote && actionBusy === null && amount !== maximumInputAmount) {
+      setAmount(maximumInputAmount)
+    }
+  }, [useMaximum, quote, actionBusy, amount, maximumInputAmount])
+
+  useEffect(() => {
     if (!quote || actionBusy === 'swap' || longRouteConfirmation) return
 
     const timer = window.setTimeout(() => {
@@ -2383,6 +2404,11 @@ export function SwapPage({
   }, [manageProvidersOpen])
 
   const setFraction = (fraction: number): void => {
+    setUseMaximum(fraction === 1)
+    if (fraction === 1) {
+      setAmount(maximumInputAmount)
+      return
+    }
     setAmount(
       roundedSwapFractionAmount({
         balance: fromAsset.balance,
@@ -2393,6 +2419,7 @@ export function SwapPage({
   }
 
   const reverseAssets = (): void => {
+    setUseMaximum(false)
     pairSelectionRevision.current += 1
     persistedFromAssetOptionId.current = null
     persistedToAssetOptionId.current = null
@@ -2405,6 +2432,7 @@ export function SwapPage({
   }
 
   const chooseAsset = (asset: SwapAssetOption): void => {
+    setUseMaximum(false)
     pairSelectionRevision.current += 1
     if (pickerSide === 'from') {
       persistedFromAssetOptionId.current = null
@@ -2421,7 +2449,10 @@ export function SwapPage({
   const handleAmountChange = (value: string): void => {
     const normalized = value.replace(',', '.')
     const pattern = new RegExp(`^\\d*(?:\\.\\d{0,${fromAsset.decimals}})?$`, 'u')
-    if (pattern.test(normalized)) setAmount(normalized)
+    if (pattern.test(normalized)) {
+      setUseMaximum(false)
+      setAmount(normalized)
+    }
   }
 
   const toggleProvider = (providerId: SwapProviderId): void => {
@@ -2622,7 +2653,7 @@ export function SwapPage({
   const nativeAssetPrice = quote
     ? (walletAssets.find(
         (asset) =>
-          asset.id === swapNativeFeeAsset(quote.gas.nativeSymbol).assetId
+          asset.id === swapNativeFeeAsset(quote.gas.nativeSymbol, quote.fromAssetOptionId).assetId
       )?.price ?? 0)
     : 0
   const totalNetworkFeeNative = quote?.gas.networkFeeNative
@@ -2676,7 +2707,7 @@ export function SwapPage({
   const recommendationScores = recommendationCandidates.map((provider) => {
     const providerQuote = providerQuotes.get(provider.id)!
     const nativeFeeAsset = swapNativeFeeAsset(
-      providerQuote.gas.nativeSymbol
+      providerQuote.gas.nativeSymbol, providerQuote.fromAssetOptionId
     )
     const providerNativePrice =
       walletAssets.find((asset) => asset.id === nativeFeeAsset.assetId)?.price ??
@@ -3313,7 +3344,7 @@ export function SwapPage({
                         ? (walletAssets.find(
                             (asset) =>
                               asset.id ===
-                              swapNativeFeeAsset(providerQuote.gas.nativeSymbol)
+                              swapNativeFeeAsset(providerQuote.gas.nativeSymbol, providerQuote.fromAssetOptionId)
                                 .assetId
                           )?.price ?? 0)
                         : 0

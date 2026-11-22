@@ -52,7 +52,7 @@ function mayaClient(
       ? 'ETH.ETH'
       : 'BTC.BTC'
   return {
-    getSwapQuote: vi.fn().mockResolvedValue({
+    getSwapQuote: vi.fn().mockImplementation(async (_from, _to, _amount, _destination, _refund, _tolerance, affiliateBps) => ({
       ...(nativeSource ? {} : { inbound_address: VAULT }),
       inbound_confirmation_blocks: 2,
       inbound_confirmation_seconds: 24,
@@ -60,10 +60,10 @@ function mayaClient(
       outbound_delay_seconds: 0,
       fees: {
         asset: destinationAsset,
-        affiliate: '50',
+        affiliate: !affiliateBps ? '0' : '50',
         outbound: '993',
         liquidity: '58',
-        total: '1101',
+        total: !affiliateBps ? '1051' : '1101',
         slippage_bps: 19
       },
       ...(nativeSource ? {} : { router: ROUTER }),
@@ -77,13 +77,13 @@ function mayaClient(
         ? nativeRecommendedMinimum
         : '200000',
       recommended_gas_rate: '30',
-      memo: `=:${nativeCacao ? 'c' : destination === 'ethereum' ? 'e' : 'BTC.BTC'}:${destinationAddress}/${refundAddress}:27969/1/0:${ARX_PUBLIC_TREASURY_ADDRESSES.mayachain}:${ARX_SWAP_FEE_BASIS_POINTS}`,
+      memo: `=:${nativeCacao ? 'c' : destination === 'ethereum' ? 'e' : 'BTC.BTC'}:${destinationAddress}/${refundAddress}:27969/1/0${!affiliateBps ? '' : `:${ARX_PUBLIC_TREASURY_ADDRESSES.mayachain}:${affiliateBps}`}`,
       expected_amount_out: expected,
       max_streaming_quantity: 1,
       streaming_swap_blocks: 1,
       streaming_swap_seconds: 6,
       total_swap_seconds: 30
-    }),
+    })),
     getInboundAddresses: vi.fn().mockResolvedValue([
       {
         chain: 'ETH',
@@ -378,7 +378,7 @@ describe('MayaChain foundation', () => {
     )
   })
 
-  it('formats the native CACAO refundable minimum with 10 decimals', async () => {
+  it('waives the fee below the native CACAO recommendation while retaining exact 10-decimal input', async () => {
     const minimum = '2000000000000'
     const runtime = new MayachainRuntime([
       {
@@ -402,20 +402,17 @@ describe('MayaChain foundation', () => {
       sourceAddress: refundAddress,
       liquidityToleranceBasisPoints: 50
     })
-    expect(() =>
-      reconcileMayachainQuotes({
-        snapshots,
-        sourceAsset: source,
-        destinationAsset: destination,
-        amountThorAtomic: 1_000_000_000_000n,
-        destinationAddress: SOURCE,
-        refundAddress,
-        nowMs: NOW
-      })
-    ).toThrow(/200\.0 CACAO/u)
+    const result = reconcileMayachainQuotes({
+      snapshots, sourceAsset: source, destinationAsset: destination,
+      amountThorAtomic: 1_000_000_000_000n, destinationAddress: SOURCE,
+      refundAddress, nowMs: NOW
+    })
+    expect(result.affiliateFeeThorAtomic).toBe(0n)
+    expect(result.arxFee).toBeUndefined()
+    expect(result.memo.split(':')).toHaveLength(4)
   })
 
-  it('reports the exact safe refundable minimum in source-asset units', async () => {
+  it('re-quotes below the fee recommendation at the exact amount with no affiliate fields', async () => {
     const runtime = new MayachainRuntime([
       { endpoint: 'https://one.example', client: mayaClient() },
       { endpoint: 'https://two.example', client: mayaClient() }
@@ -430,19 +427,14 @@ describe('MayaChain foundation', () => {
       refundAddress: SOURCE,
       liquidityToleranceBasisPoints: 50
     })
-    expect(() =>
-      reconcileMayachainQuotes({
-        snapshots,
-        sourceAsset,
-        destinationAsset,
-        amountThorAtomic: 100_000n,
-        destinationAddress: BTC_DESTINATION,
-        refundAddress: SOURCE,
-        nowMs: NOW
-      })
-    ).toThrow(
-      'MayaChain input is below the safe refundable minimum of 0.002 ETH'
-    )
+    const result = reconcileMayachainQuotes({
+      snapshots, sourceAsset, destinationAsset,
+      amountThorAtomic: 100_000n, destinationAddress: BTC_DESTINATION,
+      refundAddress: SOURCE, nowMs: NOW
+    })
+    expect(result.arxFee).toBeUndefined()
+    expect(result.affiliateFeeThorAtomic).toBe(0n)
+    expect(result.memo.split(':')).toHaveLength(4)
   })
 
   it('discovers the exact ZEC to ETH minimum after generic MAYANode rejections', async () => {
@@ -483,8 +475,8 @@ describe('MayaChain foundation', () => {
       'MayaChain input is below the safe refundable minimum of 0.04656787 ZEC'
     )
     for (const client of clients) {
-      expect(client.getSwapQuote).toHaveBeenCalledTimes(2)
-      expect(vi.mocked(client.getSwapQuote).mock.calls[1]?.[2]).toBe(
+      expect(client.getSwapQuote).toHaveBeenCalledTimes(6)
+      expect(vi.mocked(client.getSwapQuote).mock.calls[2]?.[2]).toBe(
         100_000_000
       )
     }

@@ -376,6 +376,40 @@ describe('ARX notification service', () => {
     )
   })
 
+  it('notifies a Maya ZEC-to-BTC completion once across restart and stays silent while Bitcoin is pending', async () => {
+    const first = await createService()
+    const pending: SwapHistoryItem = {
+      ...swap('maya-zec-to-btc', 'pending'),
+      providerId: 'mayachain',
+      networkId: 'zcash-mainnet',
+      destinationNetworkId: 'bitcoin-taproot',
+      fromAssetOptionId: 'zec-zcash',
+      txHash: 'ab'.repeat(32),
+      destinationTxHash: 'cd'.repeat(32),
+      statusMessage: 'MayaChain broadcast the Bitcoin payout; waiting for confirmation'
+    }
+    await first.service.observeSwapHistory(PROFILE, [])
+    await first.service.observeSwapHistory(PROFILE, [pending])
+    await first.service.observeSwapHistory(PROFILE, [pending])
+    expect((await first.service.getState()).items).toHaveLength(0)
+    expect(first.presenter.items).toHaveLength(0)
+
+    const restarted = await createService(first.statePath)
+    await restarted.service.observeSwapHistory(PROFILE, [pending])
+    const completed = { ...pending, status: 'confirmed' as const }
+    await restarted.service.observeSwapHistory(PROFILE, [completed])
+    await restarted.service.observeSwapHistory(PROFILE, [completed])
+    expect((await restarted.service.getState()).items).toMatchObject([
+      { kind: 'swap-confirmed', title: 'Swap confirmed' }
+    ])
+    expect(restarted.presenter.items).toHaveLength(1)
+
+    const again = await createService(first.statePath)
+    await again.service.observeSwapHistory(PROFILE, [completed])
+    expect((await again.service.getState()).items).toHaveLength(1)
+    expect(again.presenter.items).toHaveLength(0)
+  })
+
   it('persists preferences, inbox state, and dedup checkpoints across restarts', async () => {
     const first = await createService()
     await first.service.observeWalletSnapshot(PROFILE, portfolio([]), {

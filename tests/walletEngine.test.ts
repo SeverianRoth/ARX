@@ -16,6 +16,11 @@ import {
   mnemonicToSeed
 } from '../src/main/wallet/derivation'
 import { getBitcoinAddressForPublicKey } from '../src/main/wallet/bitcoinTransactions'
+import { CrossChainRouteCoordinator } from '../src/main/swap/crossChainRouteCoordinator'
+import { SwapService } from '../src/main/swap/swapService'
+import { deriveRailgunKeys, writeEncryptedRailgunJSON } from '../src/main/privacy/railgunStorage'
+import { RAILGUN_ETHEREUM_DEPLOYMENT_BLOCK } from '../src/main/privacy/railgunIdentity'
+import type { SwapQuote, SwapQuoteRequest } from '../src/shared/wallet'
 import { WalletEngine } from '../src/main/wallet/engine'
 import { PublicStateStore } from '../src/main/wallet/publicStateStore'
 import {
@@ -396,6 +401,124 @@ describe('wallet engine encrypted persistence boundary', () => {
     expect(
       await engine.backupPrivacySeed(TEST_PASSWORD)
     ).toEqual({ mnemonic: STANDARD_MNEMONIC })
+  })
+
+  it('recovers a rotated Anonymous password with both backups and keeps the original 0zk identity', async () => {
+    const { engine, directory } = await createEngine(undefined, undefined, true)
+    await engine.restoreWallet(STANDARD_MNEMONIC)
+    const privacyId = engine.getPrivacyProfileId()
+    await engine.setUpPassword(TEST_PASSWORD)
+    await engine.replacePublicWalletPreservingPrivacy(OTHER_MNEMONIC, TEST_PASSWORD)
+    engine.dispose()
+    const restarted = (await createEngine(directory, undefined, true)).engine
+    const authorization = {
+      method: 'recovery', recoveryPhrase: OTHER_MNEMONIC, privacyRecoveryPhrase: STANDARD_MNEMONIC
+    } as const
+    const vaultPath = join(directory, 'wallet-vault.json')
+    const before = await readFile(vaultPath)
+    try {
+      await expect(restarted.changePassword({ authorization: {
+        ...authorization, privacyRecoveryPhrase: OTHER_MNEMONIC
+      }, newPassword: NEXT_PASSWORD })).rejects.toThrow(/backup phrases/)
+      expect(await readFile(vaultPath)).toEqual(before)
+      await expect(restarted.changePassword({ authorization, newPassword: NEXT_PASSWORD }))
+        .resolves.toMatchObject({ unlocked: true, passwordEnabled: true })
+      expect(restarted.getPrivacyProfileId()).toBe(privacyId)
+      await restarted.lockWallet()
+      await expect(restarted.unlockWallet({ method: 'password', password: TEST_PASSWORD })).rejects.toThrow()
+      await restarted.unlockWallet({ method: 'password', password: NEXT_PASSWORD })
+      await restarted.lockWallet()
+      await expect(restarted.disablePassword({ authorization }))
+        .resolves.toMatchObject({ unlocked: true, passwordEnabled: false })
+      expect(restarted.getPrivacyProfileId()).toBe(privacyId)
+      expect((await restarted.backupSeed()).mnemonic === OTHER_MNEMONIC).toBe(true)
+      expect((await restarted.backupPrivacySeed()).mnemonic === STANDARD_MNEMONIC).toBe(true)
+    } finally { restarted.dispose() }
+  })
+
+  it('authenticates an older locked Anonymous vault against its original encrypted RAILGUN state', async () => {
+    const { engine, directory } = await createEngine(undefined, undefined, true)
+    await engine.restoreWallet(STANDARD_MNEMONIC)
+    const id = engine.getPrivacyProfileId()
+    const entropy = engine.getPrivacySessionEntropy()
+    const keys = deriveRailgunKeys(entropy, id)
+    entropy.fill(0)
+    try {
+      await writeEncryptedRailgunJSON(join(directory, 'railgun', 'state.json.enc'), keys.stateKey, 'wallet-state', {
+        version: 1, profileId: id, walletId: 'a'.repeat(64), railgunAddress: '0zk1' + 'a'.repeat(110),
+        createdAt: new Date().toISOString(), creationBlockNumbers: { Ethereum: RAILGUN_ETHEREUM_DEPLOYMENT_BLOCK }
+      })
+    } finally { keys.wipe() }
+    await engine.setUpPassword(TEST_PASSWORD)
+    await engine.replacePublicWalletPreservingPrivacy(OTHER_MNEMONIC, TEST_PASSWORD)
+    engine.dispose()
+    const path = join(directory, 'wallet-vault.json')
+    const legacy = JSON.parse(await readFile(path, 'utf8'))
+    delete legacy.recoveryBox
+    const original = JSON.stringify(legacy)
+    await writeFile(path, original)
+    const restarted = (await createEngine(directory, undefined, true)).engine
+    try {
+      const authorization = { method: 'recovery', recoveryPhrase: OTHER_MNEMONIC } as const
+      await expect(restarted.disablePassword({ authorization: {
+        ...authorization, privacyRecoveryPhrase: OTHER_MNEMONIC
+      }})).rejects.toThrow()
+      expect((await readFile(path, 'utf8')) === original).toBe(true)
+      await restarted.disablePassword({ authorization: { ...authorization, privacyRecoveryPhrase: STANDARD_MNEMONIC } })
+      expect(restarted.getPrivacyProfileId()).toBe(id)
+    } finally { restarted.dispose() }
+  })
+
+  it('resumes durable cross-chain history polling after a wallet locks and unlocks', async () => {
+    const { engine } = await createEngine()
+    const poll = vi.spyOn(CrossChainRouteCoordinator.prototype, 'getHistory').mockResolvedValue([])
+    try {
+      await engine.restoreWallet(STANDARD_MNEMONIC)
+      await engine.getSwapHistory()
+      await vi.waitFor(() => expect(poll).toHaveBeenCalled())
+      await engine.lockWallet()
+      const before = poll.mock.calls.length
+      await engine.getSwapHistory()
+      expect(poll).toHaveBeenCalledTimes(before)
+      await engine.unlockWallet({ method: 'device' })
+      await engine.getSwapHistory()
+      await vi.waitFor(() => expect(poll.mock.calls.length).toBeGreaterThan(before))
+    } finally {
+      engine.dispose()
+      poll.mockRestore()
+    }
+  })
+
+  it('consumes a reviewed swap once and revokes both issued and in-flight quotes on profile change', async () => {
+    const { engine } = await createEngine()
+    const request: SwapQuoteRequest = { fromAssetOptionId: 'eth-ethereum', toAssetOptionId: 'usdt-ethereum', amount: '1', slippage: { mode: 'auto', basisPoints: 50 } }
+    const quote = { id: 'review-test', expiresAt: new Date(Date.now() + 60_000).toISOString() } as SwapQuote
+    const review = vi.spyOn(SwapService.prototype, 'quote').mockResolvedValue(quote)
+    const execute = vi.spyOn(SwapService.prototype, 'execute').mockResolvedValue({} as never)
+    try {
+      await engine.restoreWallet(STANDARD_MNEMONIC)
+      await engine.getSwapQuote(request)
+      engine.cancelPendingAuthorizations()
+      await expect(engine.executeSwap(quote.id)).rejects.toThrow(/fresh quote/)
+      let finish!: (value: SwapQuote) => void
+      const pending = new Promise<SwapQuote>((resolve) => { finish = resolve })
+      review.mockReturnValueOnce(pending)
+      const started = engine.getSwapQuote(request)
+      await vi.waitFor(() => expect(review).toHaveBeenCalledTimes(2))
+      engine.cancelPendingAuthorizations()
+      finish(quote)
+      await expect(started).rejects.toThrow(/fresh quote/)
+      await expect(engine.executeSwap(quote.id)).rejects.toThrow(/fresh quote/)
+      expect(execute).not.toHaveBeenCalled()
+      await engine.getSwapQuote(request)
+      const results = await Promise.allSettled([engine.executeSwap(quote.id), engine.executeSwap(quote.id)])
+      expect(results.filter((result) => result.status === 'fulfilled')).toHaveLength(1)
+      expect(execute).toHaveBeenCalledTimes(1)
+    } finally {
+      engine.dispose()
+      review.mockRestore()
+      execute.mockRestore()
+    }
   })
 
   it('creates, persists, and automatically reopens a wallet without exposing its seed', async () => {

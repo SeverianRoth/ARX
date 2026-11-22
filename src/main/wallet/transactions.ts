@@ -1808,6 +1808,28 @@ export class TransactionService {
     }
   }
 
+  async estimateZcashSend(
+    profile: PrivacyProductProfile,
+    seed: Buffer,
+    draft: { to: string; amount: string; memo?: string; memoRecipient?: string }
+  ): Promise<{ feeAtomic: string; maximumAmountAtomic: string }> {
+    if (!this.#privacyWallet) {
+      seed.fill(0)
+      throw new ChainAdapterError('signer_unavailable', 'The privacy wallet signer is unavailable')
+    }
+    const lease = await this.acquirePrivacyProductAccountLease(profile, seed, 'zcash-mainnet')
+    try {
+      return await this.#privacyWallet.estimateSend(lease.key.id, {
+        to: draft.to,
+        amountAtomic: parseDecimalUnits(draft.amount, 8).toString(),
+        ...(draft.memo !== undefined ? { memo: draft.memo } : {}),
+        ...(draft.memoRecipient !== undefined ? { memoRecipient: draft.memoRecipient } : {})
+      })
+    } finally {
+      this.releasePrivacyProductAccountLease(lease)
+    }
+  }
+
   async previewPrivacyProductSend(
     profile: PrivacyProductProfile,
     seed: Buffer,

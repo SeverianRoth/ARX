@@ -25,7 +25,8 @@ import { EVM_NETWORKS } from '../wallet/networkConfig'
 import type { ProxyService } from '../network/proxyService'
 import {
   AnonymousPrivateOperationJournal,
-  type AnonymousPrivateOperationRecord
+  type AnonymousPrivateOperationRecord,
+  type PrivateReviewOrigin
 } from './anonymousPrivateOperationJournal'
 import type { AnonymousRailgunService } from './anonymousRailgunService'
 import {
@@ -354,14 +355,14 @@ export class AnonymousPrivateOperationCoordinator {
     readonly amount?: string
     readonly inputAsset?: '0zk-usdt' | '0zk-weth'
     readonly walletContextProfile?: OperationalWalletProfileKind
-  }): Promise<AnonymousPrivateOperationPreview> {
+  }, origin: PrivateReviewOrigin = 'desktop'): Promise<AnonymousPrivateOperationPreview> {
     const walletContextProfile = request.walletContextProfile ?? 'anonymous'
     const inputAsset = request.inputAsset ?? '0zk-usdt'
     if (inputAsset !== '0zk-usdt') {
       return this.#previewPrivateWethSwap({
         amount: request.amount ?? request.amountUsdt ?? '',
         walletContextProfile
-      })
+      }, origin)
     }
     const totalSpend = parseDecimalUnits(
       request.amount ?? request.amountUsdt ?? '',
@@ -381,6 +382,7 @@ export class AnonymousPrivateOperationCoordinator {
     const now = new Date().toISOString()
     await this.#withJournal(async (journal, entropy) => {
       await journal.create(entropy, {
+        reviewOrigin: origin,
         version: 1,
         operation: {
           version: 1,
@@ -465,7 +467,7 @@ export class AnonymousPrivateOperationCoordinator {
   async #previewPrivateWethSwap(request: {
     readonly amount: string
     readonly walletContextProfile: OperationalWalletProfileKind
-  }): Promise<AnonymousPrivateOperationPreview> {
+  }, origin: PrivateReviewOrigin = 'desktop'): Promise<AnonymousPrivateOperationPreview> {
     const gross = parseDecimalUnits(request.amount, 18)
     if (gross <= 0n) throw new Error('Private swap amount must be positive')
     const id = randomUUID()
@@ -498,6 +500,7 @@ export class AnonymousPrivateOperationCoordinator {
     const now = new Date().toISOString()
     await this.#withJournal(async (journal, entropy) => {
       await journal.create(entropy, {
+        reviewOrigin: origin,
         version: 1,
         operation: {
           version: 1,
@@ -526,7 +529,7 @@ export class AnonymousPrivateOperationCoordinator {
     readonly amount?: string
     readonly asset?: '0zk-usdt' | '0zk-weth'
     readonly walletContextProfile?: OperationalWalletProfileKind
-  }): Promise<AnonymousPrivateOperationPreview> {
+  }, origin: PrivateReviewOrigin = 'desktop'): Promise<AnonymousPrivateOperationPreview> {
     const walletContextProfile = request.walletContextProfile ?? 'anonymous'
     const asset = request.asset ?? '0zk-usdt'
     const decimals = asset === '0zk-usdt' ? 6 : 18
@@ -549,6 +552,7 @@ export class AnonymousPrivateOperationCoordinator {
     const now = new Date().toISOString()
     await this.#withJournal(async (journal, entropy) => {
       await journal.create(entropy, {
+        reviewOrigin: origin,
         version: 1,
         operation: {
           version: 1,
@@ -577,7 +581,7 @@ export class AnonymousPrivateOperationCoordinator {
   async #previewUsdtToNativeEth(request: {
     readonly amount: string
     readonly destinationProfile: OperationalWalletProfileKind
-  }): Promise<AnonymousPrivateOperationPreview> {
+  }, origin: PrivateReviewOrigin = 'desktop'): Promise<AnonymousPrivateOperationPreview> {
     const totalSpend = parseDecimalUnits(request.amount, 6)
     if (totalSpend <= 0n) {
       throw new Error('0zk USDT shield-out amount must be positive')
@@ -616,6 +620,7 @@ export class AnonymousPrivateOperationCoordinator {
     const now = new Date().toISOString()
     await this.#withJournal(async (journal, entropy) => {
       await journal.create(entropy, {
+        reviewOrigin: origin,
         version: 1,
         operation: {
           version: 1,
@@ -712,7 +717,7 @@ export class AnonymousPrivateOperationCoordinator {
     readonly netOutput?: string
     readonly amount?: string
     readonly destinationProfile?: OperationalWalletProfileKind
-  }): Promise<AnonymousPrivateOperationPreview> {
+  }, origin: PrivateReviewOrigin = 'desktop'): Promise<AnonymousPrivateOperationPreview> {
     if (!['usdt', 'weth-to-native-eth', 'usdt-to-native-eth'].includes(request.kind)) {
       throw new Error('Unshield kind is invalid')
     }
@@ -721,7 +726,7 @@ export class AnonymousPrivateOperationCoordinator {
       return this.#previewUsdtToNativeEth({
         amount: request.amount ?? '',
         destinationProfile
-      })
+      }, origin)
     }
     const kind: RailgunUnshieldKind = request.kind
     const decimals = kind === 'usdt' ? 6 : 18
@@ -831,6 +836,7 @@ export class AnonymousPrivateOperationCoordinator {
     const now = new Date().toISOString()
     await this.#withJournal(async (journal, entropy) => {
       await journal.create(entropy, {
+        reviewOrigin: origin,
         version: 1,
         operation: {
           version: 1,
@@ -855,7 +861,8 @@ export class AnonymousPrivateOperationCoordinator {
 
   async authorize(
     operationId: string,
-    expectedWalletContextProfile?: OperationalWalletProfileKind
+    expectedWalletContextProfile: OperationalWalletProfileKind = 'anonymous',
+    origin: PrivateReviewOrigin = 'desktop'
   ): Promise<AnonymousPrivateOperation> {
     if (!/^[a-zA-Z0-9:_-]{8,160}$/u.test(operationId)) {
       throw new Error('Private operation identity is invalid')
@@ -866,25 +873,14 @@ export class AnonymousPrivateOperationCoordinator {
       if (!current || current.operation.stage !== 'reviewed') {
         throw new Error('Private operation is not awaiting authorization')
       }
-      if (
-        expectedWalletContextProfile &&
-        current.operation.preview.walletContextProfile !==
-          expectedWalletContextProfile
-      ) {
+      if (current.reviewOrigin !== origin) {
+        throw new Error('Private review belongs to a different approval channel; request a fresh review')
+      }
+      if (current.operation.preview.walletContextProfile !== expectedWalletContextProfile) {
         throw new Error('Active wallet changed after private review')
       }
       if (Date.parse(current.operation.preview.expiresAt) <= Date.now() + 40_000) {
         throw new Error('Private operation review expired; request a fresh quote')
-      }
-      const all = await journal.list(entropy)
-      if (
-        all.some(
-          (candidate) =>
-            candidate.operation.id !== operationId &&
-            !['reviewed', 'confirmed', 'failed'].includes(candidate.operation.stage)
-        )
-      ) {
-        throw new Error('Another Anonymous private operation is still active')
       }
       await this.#assertBalance(current)
       authorized = await journal.transition(entropy, operationId, 'authorized')
@@ -893,12 +889,19 @@ export class AnonymousPrivateOperationCoordinator {
     return structuredClone(authorized!.operation)
   }
 
-  async listOperations(): Promise<readonly AnonymousPrivateOperation[]> {
-    await this.initialize()
+  async listOperations(
+    profile: OperationalWalletProfileKind = 'anonymous',
+    origin: PrivateReviewOrigin = 'desktop'
+  ): Promise<readonly AnonymousPrivateOperation[]> {
+    if (origin === 'desktop') await this.initialize()
     return this.#withJournal(async (journal, entropy) =>
-      (await journal.list(entropy)).map((record) =>
-        structuredClone(record.operation)
-      )
+      (await journal.list(entropy))
+        .filter((record) =>
+          (record.operation.preview.walletContextProfile ?? 'anonymous') === profile &&
+          (record.reviewOrigin === origin ||
+            (origin === 'desktop' && !record.reviewOrigin && record.operation.stage !== 'reviewed'))
+        )
+        .map((record) => structuredClone(record.operation))
     )
   }
 

@@ -1,6 +1,7 @@
 import { Transaction, ZeroAddress, getAddress } from 'ethers'
 import { Transaction as SolanaTransaction } from '@solana/web3.js'
 import {
+  address as bitcoinAddress,
   payments as bitcoinPayments,
   Transaction as BitcoinTransaction
 } from 'bitcoinjs-lib'
@@ -40,6 +41,42 @@ const BITCOIN_ESPLORA_APIS = Object.freeze([
   'https://mempool.space/api'
 ] as const)
 const BITCOIN_EXPLORER_TIMEOUT_MS = 8_000
+
+/** Verify the actual received output when a confirmed payout misses review. */
+export async function verifyBitcoinPayout(
+  transport: NetworkTransport,
+  txHash: string,
+  destination: string,
+  amountSats: bigint
+): Promise<boolean> {
+  const hash = normalizedHash(txHash)
+  if (!/^[a-f0-9]{64}$/u.test(hash) || amountSats <= 0n) {
+    throw new Error('Bitcoin payout verification received an invalid identity')
+  }
+  const script = bitcoinAddress.toOutputScript(destination)
+  let lastError: unknown
+  for (const api of BITCOIN_ESPLORA_APIS) {
+    try {
+      const response = await transport.fetch(`${api}/tx/${hash}/hex`, {
+        redirect: 'error', credentials: 'omit',
+        signal: AbortSignal.timeout(BITCOIN_EXPLORER_TIMEOUT_MS),
+        headers: { Accept: 'text/plain' }
+      })
+      if (!response.ok) throw new Error(`Bitcoin explorer returned ${response.status}`)
+      const raw = (await response.text()).trim()
+      if (!/^(?:[a-fA-F0-9]{2})+$/u.test(raw)) throw new Error('Bitcoin explorer returned invalid transaction bytes')
+      const transaction = BitcoinTransaction.fromHex(raw)
+      if (transaction.getId() !== hash) throw new Error('Bitcoin explorer returned the wrong payout transaction')
+      return transaction.outs.reduce(
+        (sum, output) => Buffer.from(output.script).equals(Buffer.from(script)) ? sum + output.value : sum,
+        0n
+      ) === amountSats
+    } catch (error) {
+      lastError = error
+    }
+  }
+  throw new Error('Bitcoin payout bytes are unavailable through the configured proxy', { cause: lastError })
+}
 
 export type BitcoinTransactionStatus =
   | { readonly state: 'not-found' }
@@ -375,7 +412,7 @@ function outcome(
   if (candidates.length > 1) {
     throw new Error(`${snapshot.endpoint} returned duplicate ${context.label} outbounds`)
   }
-  if (!reverted && candidates[0]) {
+  if (!reverted && candidates[0] && destinationAsset.sourceKind !== 'bitcoin') {
     const minimum = operation.protocolAmountOutMinimumAtomic
       ? BigInt(operation.protocolAmountOutMinimumAtomic)
       : parseDecimalUnits(operation.amountOutMinimum, 8)
@@ -552,7 +589,7 @@ export class ThorchainSettlementTracker {
       await this.persist(pending)
       return pending
     }
-    const completed: UnifiedCrossChainSwapOperation = {
+    let completed: UnifiedCrossChainSwapOperation = {
       ...initial,
       status: 'completed',
       sourceBlockNumber: source.blockNumber,
@@ -572,6 +609,18 @@ export class ThorchainSettlementTracker {
       statusMessage: `${this.#context.label} swap completed on the destination chain`,
       updatedAt: new Date().toISOString(),
       completedAt: new Date().toISOString()
+    }
+    const reviewedMinimum = initial.protocolAmountOutMinimumAtomic
+      ? BigInt(initial.protocolAmountOutMinimumAtomic)
+      : parseDecimalUnits(initial.amountOutMinimum, 8)
+    if (destinationAsset.sourceKind === 'bitcoin' && result.outbound.amountThorAtomic < reviewedMinimum) {
+      // This is a received payment, not authorization for a new transaction.
+      // Verify its exact bytes, recipient and amount, then retain the shortfall
+      // visibly instead of leaving an irreversible payout pending forever.
+      if (!(await verifyBitcoinPayout(this.#transport, destinationTxHash, initial.destinationAddress, result.outbound.amountThorAtomic))) {
+        throw new Error('Bitcoin payout does not match the observed recipient and amount')
+      }
+      completed = { ...completed, statusMessage: `${this.#context.label} swap completed; received ${completed.amountOutActual} BTC, below the reviewed minimum of ${initial.amountOutMinimum} BTC` }
     }
     await this.persist(completed)
     return completed

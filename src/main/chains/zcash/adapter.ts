@@ -313,7 +313,11 @@ export class ZcashAdapter implements ChainAdapter<ZcashAdapterTypeMap> {
     const prepared = transparentSource
       ? await this.#context.privacyWallet!.prepareTransparentSend(
           request.account.signingKey.id,
-          { to: request.to, amountAtomic: request.amountAtomic }
+          {
+            to: request.to,
+            amountAtomic: request.amountAtomic,
+            ...(request.memo !== undefined ? { memo: request.memo } : {})
+          }
         )
       : await this.#context.privacyWallet!.prepareSend(
           request.account.signingKey.id,

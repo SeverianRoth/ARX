@@ -18,7 +18,6 @@ import type { PublicStateStore } from '../wallet/publicStateStore'
 import type { CrossChainRouteAdapter } from './crossChainRouteCoordinator'
 import {
   MAYACHAIN_SUPPORTED_NETWORKS,
-  MAYACHAIN_ZCASH_SOURCE_FEE_ESTIMATE_ATOMIC,
   MAYACHAIN_ZCASH_SOURCE_NETWORKS,
   MAYACHAIN_ZCASH_SOURCE_PAIRS,
   resolveMayachainAsset,
@@ -232,10 +231,17 @@ export class MayachainZcashRouteAdapter implements CrossChainRouteAdapter {
     if (reconciled.inboundAddress !== deposit.vaultAddress) {
       throw new Error('MayaChain quote used a different Zcash vault')
     }
-    // Proof construction belongs to execution, not route discovery. ZIP-317
-    // depends on selected notes, so the quote carries a conservative common-
-    // case estimate and execution revalidates the exact native proposal.
-    const quotedFeeAtomic = MAYACHAIN_ZCASH_SOURCE_FEE_ESTIMATE_ATOMIC
+    // Reuse Zingo's unsigned proposal and ZIP-317 note selection. No proof,
+    // prepared token, signature or broadcast is created while quoting.
+    const funding = await this.#walletAccess.estimateZcashSend({
+      profile,
+      material: keyMaterial,
+      to: deposit.vaultAddress,
+      amount: formatUnits(amount.sourceAtomic, 8),
+      memo: reconciled.memo,
+      memoRecipient: deposit.memoAddress
+    })
+    const quotedFeeAtomic = BigInt(funding.feeAtomic)
     const quotedFee = formatUnits(quotedFeeAtomic, 8)
     const quoteDeadline = new Date(reconciled.expirySeconds * 1_000).toISOString()
     const intent: MayachainZcashIntent = {
@@ -279,6 +285,7 @@ export class MayachainZcashRouteAdapter implements CrossChainRouteAdapter {
       fromAssetOptionId: sourceAsset.optionId,
       toAssetOptionId: destinationAsset.optionId,
       amountIn: formatUnits(amount.sourceAtomic, 8),
+      maximumAmountIn: formatUnits(BigInt(funding.maximumAmountAtomic), 8),
       amountOut: formatUnits(
         reconciled.expectedOutAtomic,
         destinationAsset.decimals
@@ -321,9 +328,7 @@ export class MayachainZcashRouteAdapter implements CrossChainRouteAdapter {
         networkFeeNative: quotedFee,
         totalGasLimit: '1',
         totalFeeNative: quotedFee,
-        feeEstimateComplete: false,
-        feeWarning:
-          'Zcash fee is a ZIP-317 one-note estimate; exact note selection is checked before signing',
+        feeEstimateComplete: true,
         nativeSymbol: 'ZEC'
       },
       estimatedDurationSeconds: mayachainDurationEstimate(

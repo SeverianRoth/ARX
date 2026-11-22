@@ -51,7 +51,7 @@ const cursorValueSchema = z.union([
   z.number().safe()
 ])
 const pageCursorSchema = z
-  .record(cursorValueSchema)
+  .record(z.string(), cursorValueSchema)
   .refine(
     (value) =>
       Object.keys(value).length <= 12 &&
@@ -518,7 +518,7 @@ export class EvmHistoryClient {
     indexer: EvmHistoryIndexerConfig,
     path: string,
     staticParameters: Readonly<Record<string, string>>,
-    itemSchema: z.ZodType<T, z.ZodTypeDef, unknown>,
+    itemSchema: z.ZodType<T>,
     enough: (items: readonly T[]) => boolean
   ): Promise<FetchedStream<T>> {
     const items: T[] = []
@@ -568,7 +568,7 @@ export class EvmHistoryClient {
   async #fetchPage<T>(
     indexer: EvmHistoryIndexerConfig,
     url: URL,
-    itemSchema: z.ZodType<T, z.ZodTypeDef, unknown>
+    itemSchema: z.ZodType<T>
   ): Promise<{ items: T[]; nextCursor: z.infer<typeof pageCursorSchema> | null }> {
     const body = await this.#schedule(indexer.url, async () => {
       const controller = new AbortController()

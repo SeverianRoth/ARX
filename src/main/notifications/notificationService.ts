@@ -460,11 +460,14 @@ export class NotificationService {
         const provider = item.providerId
         const wallet = profileLabel(profile.kind)
         if (item.status === 'confirmed') {
+          const belowMinimum = /below the reviewed minimum/iu.test(item.statusMessage ?? '')
           this.#recordEvent(
             `swap:${stateKey}:confirmed`,
             'swap-confirmed',
-            'Swap confirmed',
-            `Your ${provider} swap in the ${wallet} wallet completed successfully.`,
+            belowMinimum ? 'Swap confirmed below minimum' : 'Swap confirmed',
+            belowMinimum
+              ? `Your ${provider} swap in the ${wallet} wallet completed below the reviewed minimum. Open swap history for the received amount.`
+              : `Your ${provider} swap in the ${wallet} wallet completed successfully.`,
             nativeItems
           )
         } else if (item.status === 'refunded') {

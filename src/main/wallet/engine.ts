@@ -172,8 +172,9 @@ function mergeJournalActivity(
 /**
  * Maya has already finalized these payouts on Zcash before ARX begins the
  * local transparent-to-Ironwood step. Keep that independently reconciled
- * value visible while Zingo catches up instead of replacing it with a
- * temporary zero or calling the completed cross-chain swap pending.
+ * value visible while Zingo catches up. Once the native wallet observes the
+ * receipt or a later spend, its balance is authoritative; a past payout must
+ * never become a permanent balance floor.
  */
 export function mergeKnownMayachainZcashPayouts(
   snapshot: WalletPortfolioSnapshot,
@@ -212,6 +213,9 @@ export function mergeKnownMayachainZcashPayouts(
           transactionId: shieldingVisible
             ? shielding!.transactionId!
             : operation.destinationTxHash,
+          receivedAt: shieldingVisible
+            ? shielding!.updatedAt
+            : operation.completedAt ?? operation.updatedAt,
           status:
             shielding?.status === 'confirmed'
               ? ('confirmed' as const)
@@ -236,10 +240,36 @@ export function mergeKnownMayachainZcashPayouts(
       const activityIds = new Set(
         network.activity.map((item) => item.txid.toLowerCase())
       )
-      const unobserved = networkPayouts.filter(
-        ({ transactionId }) =>
-          !activityIds.has(transactionId.toLowerCase())
+      // The SDK can omit an old receipt after its notes have been spent.
+      // Keep synthetic history separate from native evidence, and retire the
+      // temporary credit after a later native spend or acknowledged swap.
+      const nativeActivity = network.activity.filter(
+        (item) => !item.id.startsWith('maya-zec:')
       )
+      const nativeActivityIds = new Set(
+        nativeActivity.map((item) => item.txid.toLowerCase())
+      )
+      const laterSwapSpends = operations.filter(
+        (operation) =>
+          operation.version === 2 &&
+          operation.sourceNetworkId === 'zcash-mainnet' &&
+          operation.status !== 'source-signed' &&
+          (operation.status !== 'failed' || operation.sourceBlockNumber !== undefined)
+      )
+      const unobserved = networkPayouts.filter(({ transactionId, receivedAt }) => {
+        if (nativeActivityIds.has(transactionId.toLowerCase())) return false
+        const receivedAtMs = Date.parse(receivedAt)
+        const hasLaterNativeSpend = nativeActivity.some(
+          (item) =>
+            (item.direction === 'sent' || item.direction === 'self') &&
+            (item.status === 'pending' || item.status === 'confirmed') &&
+            Date.parse(item.timestamp ?? '') > receivedAtMs
+        )
+        const hasLaterSwapSpend = laterSwapSpends.some(
+          (operation) => Date.parse(operation.createdAt) > receivedAtMs
+        )
+        return !hasLaterNativeSpend && !hasLaterSwapSpend
+      })
       const nativeAtomic = (() => {
         try {
           return parseNonnegativeDecimalUnits(network.balance, 8)
@@ -247,10 +277,6 @@ export function mergeKnownMayachainZcashPayouts(
           return 0n
         }
       })()
-      const knownTotal = networkPayouts.reduce(
-        (total, payout) => total + payout.amountAtomic,
-        0n
-      )
       const unobservedTotal = unobserved.reduce(
         (total, payout) => total + payout.amountAtomic,
         0n
@@ -258,9 +284,9 @@ export function mergeKnownMayachainZcashPayouts(
       const balanceAtomic =
         includeHistory && network.activityComplete
           ? nativeAtomic + unobservedTotal
-          : nativeAtomic > knownTotal
+          : nativeAtomic > unobservedTotal
             ? nativeAtomic
-            : knownTotal
+            : unobservedTotal
       const syntheticActivity: WalletActivityItem[] = networkPayouts.flatMap(
         ({ operation, amountAtomic, transactionId, status }) =>
           activityIds.has(transactionId.toLowerCase())
@@ -282,7 +308,7 @@ export function mergeKnownMayachainZcashPayouts(
               ]
       )
       const verifiedNetwork = { ...network }
-      delete verifiedNetwork.error
+      if (unobservedTotal > 0n) delete verifiedNetwork.error
       return {
         ...verifiedNetwork,
         balance: formatDecimalUnits(balanceAtomic, 8),
@@ -460,6 +486,7 @@ export class WalletEngine {
       owner: 'direct' | 'walletconnect'
     }
   >()
+  #authorizationGeneration = 0
   readonly #swapAuthorizations = new Map<string, SwapQuote>()
   readonly #sessionDisposers = new Set<() => void | Promise<void>>()
   #seed: Buffer | null = null
@@ -694,6 +721,7 @@ export class WalletEngine {
       await this.#portfolioCache?.clear().catch(() => undefined)
       await this.#disposeSessionExtensions()
       await this.#transactions.disposeAndWaitForPrivacyWallet()
+      this.cancelPendingAuthorizations()
       this.#swaps.dispose()
       this.#automaticUnlockError = undefined
       this.#replaceSessionSecrets(secrets)
@@ -758,9 +786,8 @@ export class WalletEngine {
       await this.#portfolioCache?.clear().catch(() => undefined)
       await this.#disposeSessionExtensions()
       await this.#transactions.disposeAndWaitForPrivacyWallet()
+      this.cancelPendingAuthorizations()
       this.#swaps.dispose()
-      this.#transactionAuthorizations.clear()
-      this.#swapAuthorizations.clear()
       this.#automaticUnlockError = undefined
       // No privacy secret is passed here: the existing in-memory 0zk identity
       // remains live and the vault atomically preserved the same phrase.
@@ -971,29 +998,7 @@ export class WalletEngine {
         throw error
       }
     } else {
-      if (this.#preservePrivacyIdentity) {
-        throw new Error(
-          'Anonymous password recovery requires both the Anonymous public and 0zk backup phrases'
-        )
-      }
-      const mnemonic = normalizeMnemonic(request.authorization.recoveryPhrase)
-      const secrets = this.#assertMnemonicMatchesProfile(mnemonic, profile)
-      try {
-        await this.#vault.recoverWithMnemonic(
-          mnemonic,
-          profile,
-          request.newPassword
-        )
-        await this.#reconcileAuthenticatedVaultProfile(
-          profile,
-          secrets.seed,
-          true
-        )
-        this.#replaceSessionSecrets(secrets)
-      } catch (error) {
-        if (this.#seed !== secrets.seed) wipeSessionSecrets(secrets)
-        throw error
-      }
+      await this.#recoverPasswordWithBackups(profile, request.authorization, request.newPassword)
     }
     return this.getStatus()
   }
@@ -1033,30 +1038,49 @@ export class WalletEngine {
         throw error
       }
     } else {
-      if (this.#preservePrivacyIdentity) {
-        throw new Error(
-          'Anonymous password recovery requires both the Anonymous public and 0zk backup phrases'
-        )
-      }
-      const mnemonic = normalizeMnemonic(request.authorization.recoveryPhrase)
-      const secrets = this.#assertMnemonicMatchesProfile(mnemonic, profile)
-      try {
-        await this.#vault.recoverWithMnemonic(mnemonic, profile)
-        await this.#reconcileAuthenticatedVaultProfile(
-          profile,
-          secrets.seed,
-          true
-        )
-        this.#replaceSessionSecrets(secrets)
-      } catch (error) {
-        if (this.#seed !== secrets.seed) wipeSessionSecrets(secrets)
-        throw error
-      }
+      await this.#recoverPasswordWithBackups(profile, request.authorization)
     }
     return this.getStatus()
   }
 
+  async #recoverPasswordWithBackups(
+    profile: WalletPublicProfile,
+    authorization: Extract<ChangeWalletPasswordRequest['authorization'], { method: 'recovery' }>,
+    password?: string
+  ): Promise<void> {
+    const mnemonic = normalizeMnemonic(authorization.recoveryPhrase)
+    const secrets = this.#assertMnemonicMatchesProfile(mnemonic, profile)
+    let privacySecrets: SessionSecrets | undefined
+    try {
+      let privacyProfileId: string | undefined
+      if (this.#preservePrivacyIdentity) {
+        if (!authorization.privacyRecoveryPhrase) {
+          throw new Error('Anonymous password recovery requires both the Anonymous public and 0zk backup phrases')
+        }
+        const privatePhrase = normalizeMnemonic(authorization.privacyRecoveryPhrase)
+        privacySecrets = deriveSessionSecrets(privatePhrase)
+        if (this.#privacyEntropy && !this.#privacyEntropy.equals(privacySecrets.entropy)) {
+          throw new Error('The 0zk backup phrase does not match this Anonymous wallet')
+        }
+        privacyProfileId = await this.#vault.recoverAnonymousPassword(
+          mnemonic, privatePhrase, profile,
+          derivePublicProfile(privacySecrets.seed, { accountIndex: profile.accountIndex }).id,
+          this.#privacyEntropy ? this.#privacyProfileId ?? undefined : undefined, password
+        )
+      } else {
+        await this.#vault.recoverWithMnemonic(mnemonic, profile, password)
+      }
+      await this.#reconcileAuthenticatedVaultProfile(profile, secrets.seed, true)
+      this.#replaceSessionSecrets(secrets, privacySecrets, privacyProfileId)
+    } catch (error) {
+      if (this.#seed !== secrets.seed) wipeSessionSecrets(secrets)
+      if (privacySecrets && this.#privacySeed !== privacySecrets.seed) wipeSessionSecrets(privacySecrets)
+      throw error
+    }
+  }
+
   async lockWallet(): Promise<WalletRuntimeStatus> {
+    this.cancelPendingAuthorizations()
     await this.#disposeSessionExtensions()
     await this.#transactions.disposeAndWaitForPrivacyWallet()
     this.#swaps.dispose()
@@ -1449,6 +1473,7 @@ export class WalletEngine {
   async previewCustomAssetSend(
     draft: CustomAssetSendDraft
   ): Promise<WalletTransactionPreview> {
+    const generation = this.#authorizationGeneration
     const profile = await this.#requireProfile()
     const { asset, customNetwork } = await this.#resolveCustomAsset(
       profile.id,
@@ -1459,6 +1484,7 @@ export class WalletEngine {
       asset.protocol === 'evm-erc20' ||
       asset.protocol === 'solana-spl'
     return this.#rememberTransactionAuthorization(
+      generation,
       this.#transactions.previewCustomAssetSend(
         profile,
         usesSeed ? this.getSessionSeed() : this.getSessionEntropy(),
@@ -1821,12 +1847,14 @@ export class WalletEngine {
   }
 
   async previewSend(draft: WalletSendDraft): Promise<WalletTransactionPreview> {
+    const generation = this.#authorizationGeneration
     assertAssetNetwork(draft.assetId, draft.networkId)
     if (isTronWalletNetworkId(draft.networkId)) {
       if (draft.assetId !== 'trx' && draft.assetId !== 'usdt') {
         throw new Error(`${draft.assetId.toUpperCase()} is not configured on TRON`)
       }
       return this.#rememberTransactionAuthorization(
+        generation,
         this.#transactions.previewTronWalletSend(
           await this.#requireProfile(),
           this.getSessionEntropy(),
@@ -1840,6 +1868,7 @@ export class WalletEngine {
     }
     if (isWalletCoreProductNetworkId(draft.networkId)) {
       return this.#rememberTransactionAuthorization(
+        generation,
         this.#transactions.previewWalletCoreProductSend(
           await this.#requireProfile(),
           this.getSessionEntropy(),
@@ -1852,6 +1881,7 @@ export class WalletEngine {
     }
     if (isUtxoProductNetworkId(draft.networkId)) {
       return this.#rememberTransactionAuthorization(
+        generation,
         this.#transactions.previewUtxoProductSend(
           await this.#requireProfile(),
           this.getSessionSeed(),
@@ -1865,6 +1895,7 @@ export class WalletEngine {
     }
     if (isPrivacyWalletNetworkId(draft.networkId)) {
       return this.#rememberTransactionAuthorization(
+        generation,
         this.#transactions.previewPrivacyProductSend(
           await this.#requireProfile(),
           this.getSessionSeed(),
@@ -1873,6 +1904,7 @@ export class WalletEngine {
       )
     }
     return this.#rememberTransactionAuthorization(
+      generation,
       this.#transactions.previewSend(
         await this.#requireProfile(),
         this.getSessionSeed(),
@@ -1885,7 +1917,9 @@ export class WalletEngine {
     request: Omit<EvmWalletConnectTransactionRequest, 'signingKey'>,
     customNetwork?: CustomEvmNetworkDefinition
   ): Promise<WalletTransactionPreview> {
+    const generation = this.#authorizationGeneration
     return this.#rememberTransactionAuthorization(
+      generation,
       this.#transactions.previewWalletConnectTransaction(
         await this.#requireProfile(),
         this.getSessionSeed(),
@@ -1914,7 +1948,9 @@ export class WalletEngine {
     expectedSigner: string
     broadcast: boolean
   }): Promise<WalletTransactionPreview> {
+    const generation = this.#authorizationGeneration
     return this.#rememberTransactionAuthorization(
+      generation,
       this.#transactions.previewWalletConnectSolanaTransaction(
         await this.#requireProfile(),
         this.getSessionSeed(),
@@ -2068,7 +2104,9 @@ export class WalletEngine {
   async previewZcashPoolTransfer(
     direction: ZcashPoolTransferDirection
   ): Promise<WalletTransactionPreview> {
+    const generation = this.#authorizationGeneration
     return this.#rememberTransactionAuthorization(
+      generation,
       this.#transactions.previewZcashPoolTransfer(
         await this.#requireProfile(),
         this.getSessionSeed(),
@@ -2088,6 +2126,7 @@ export class WalletEngine {
   }
 
   async previewSweep(draft: WalletSweepDraft): Promise<WalletTransactionPreview> {
+    const generation = this.#authorizationGeneration
     assertAssetNetwork(draft.assetId, draft.networkId)
     if (isTronWalletNetworkId(draft.networkId)) {
       throw new Error(
@@ -2101,6 +2140,7 @@ export class WalletEngine {
     }
     if (isUtxoProductNetworkId(draft.networkId)) {
       return this.#rememberTransactionAuthorization(
+        generation,
         this.#transactions.previewUtxoProductSweep(
           await this.#requireProfile(),
           this.getSessionSeed(),
@@ -2117,6 +2157,7 @@ export class WalletEngine {
       )
     }
     return this.#rememberTransactionAuthorization(
+      generation,
       this.#transactions.previewSweep(
         await this.#requireProfile(),
         draft
@@ -2168,6 +2209,7 @@ export class WalletEngine {
 
   /** Discard renderer/MCP previews when the visible wallet profile changes. */
   cancelPendingAuthorizations(): void {
+    this.#authorizationGeneration++
     for (const previewId of this.#transactionAuthorizations.keys()) {
       this.#transactions.cancel(previewId)
     }
@@ -2178,7 +2220,9 @@ export class WalletEngine {
   async previewEvmPendingTransactionAction(
     request: EvmPendingTransactionActionRequest
   ): Promise<WalletTransactionPreview> {
+    const generation = this.#authorizationGeneration
     return this.#rememberTransactionAuthorization(
+      generation,
       this.#transactions.previewEvmPendingTransactionAction(
         await this.#requireProfile(),
         this.getSessionSeed(),
@@ -2203,6 +2247,7 @@ export class WalletEngine {
   }
 
   async getSwapQuote(request: SwapQuoteRequest): Promise<SwapQuote> {
+    const generation = this.#authorizationGeneration
     const keyMaterial =
       this.#seed && this.#entropy
         ? { seed: this.getSessionSeed(), entropy: this.getSessionEntropy() }
@@ -2213,6 +2258,12 @@ export class WalletEngine {
         request,
         keyMaterial
       )
+      if (generation !== this.#authorizationGeneration) {
+        throw new Error('Wallet changed while preparing the quote; request a fresh quote')
+      }
+      for (const [id, previous] of this.#swapAuthorizations) {
+        if (Date.parse(previous.expiresAt) <= Date.now()) this.#swapAuthorizations.delete(id)
+      }
       this.#swapAuthorizations.set(quote.id, structuredClone(quote))
       return quote
     } finally {
@@ -2231,24 +2282,22 @@ export class WalletEngine {
   }
 
   async executeSwap(quoteId: string): Promise<SwapTransactionResult> {
-    try {
-      return await this.#swaps.execute(
-        await this.#requireProfile(),
-        this.getSessionSeed(),
-        quoteId,
-        this.getSessionEntropy()
-      )
-    } finally {
-      this.#swapAuthorizations.delete(quoteId)
-    }
+    const profile = await this.#requireProfile()
+    this.getSwapAuthorization(quoteId)
+    this.#swapAuthorizations.delete(quoteId)
+    return this.#swaps.execute(
+      profile,
+      this.getSessionSeed(),
+      quoteId,
+      this.getSessionEntropy()
+    )
   }
 
   async getSwapHistory(): Promise<SwapHistoryItem[]> {
     const profile = await this.#requireProfile()
-    return this.#swaps.getHistory(
-      profile,
-      this.#seed && this.#entropy ? this.getSessionSeed() : undefined
-    )
+    return this.#seed && this.#entropy
+      ? this.#swaps.getHistory(profile, this.getSessionSeed())
+      : this.#swaps.getHistory()
   }
 
   async reconcileEthereumSwap(
@@ -2383,6 +2432,7 @@ export class WalletEngine {
     const previousEntropy = this.#entropy
     const previousPrivacySeed = this.#privacySeed
     const previousPrivacyEntropy = this.#privacyEntropy
+    this.#swaps.resumeSession?.()
     this.#seed = secrets.seed
     this.#entropy = secrets.entropy
     if (this.#preservePrivacyIdentity && privacySecrets) {
@@ -2483,12 +2533,14 @@ export class WalletEngine {
   }
 
   #clearSessionSecrets(): void {
+    // The transaction service has already disposed its previews and leases.
+    this.#authorizationGeneration++
+    this.#transactionAuthorizations.clear()
+    this.#swapAuthorizations.clear()
     if (this.#automaticRecoveryTimer !== undefined) {
       clearTimeout(this.#automaticRecoveryTimer)
       this.#automaticRecoveryTimer = undefined
     }
-    this.#transactionAuthorizations.clear()
-    this.#swapAuthorizations.clear()
     this.#seed?.fill(0)
     this.#entropy?.fill(0)
     this.#privacySeed?.fill(0)
@@ -2501,10 +2553,15 @@ export class WalletEngine {
   }
 
   async #rememberTransactionAuthorization(
+    generation: number,
     pending: Promise<WalletTransactionPreview>,
     owner: 'direct' | 'walletconnect' = 'direct'
   ): Promise<WalletTransactionPreview> {
     const preview = await pending
+    if (generation !== this.#authorizationGeneration) {
+      this.#transactions.cancel(preview.id)
+      throw new Error('Wallet changed while preparing the transaction; request a fresh preview')
+    }
     this.#transactionAuthorizations.set(preview.id, {
       preview: structuredClone(preview),
       owner

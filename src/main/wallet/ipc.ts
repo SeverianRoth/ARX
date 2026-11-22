@@ -92,7 +92,8 @@ const passwordAuthorizationSchema = z.discriminatedUnion('method', [
   z
     .object({
       method: z.literal('recovery'),
-      recoveryPhrase: mnemonicSchema
+      recoveryPhrase: mnemonicSchema,
+      privacyRecoveryPhrase: mnemonicSchema.optional()
     })
     .strict()
 ])
@@ -395,10 +396,11 @@ export function registerWalletIpc(
   ): Promise<NotificationProfileContext | undefined> => {
     if (!notifications) return undefined
     try {
+      const kind = profiles?.getActiveProfileKind() ?? 'main'
       const status = await currentEngine.getStatus()
       if (!status.profile) return undefined
       return {
-        kind: profiles?.getActiveProfileKind() ?? 'main',
+        kind,
         id: status.profile.id
       }
     } catch (error: unknown) {
@@ -532,8 +534,9 @@ export function registerWalletIpc(
         console.log(`[capture] wallet refresh ${JSON.stringify(parsed)}`)
       }
       const currentEngine = activeEngine()
+      const pendingContext = notificationContext(currentEngine)
       const snapshot = await currentEngine.refreshPortfolio(parsed)
-      const context = await notificationContext(currentEngine)
+      const context = await pendingContext
       if (notifications && context) {
         await observeSwapHistory(currentEngine, context)
         await notifications
@@ -557,12 +560,13 @@ export function registerWalletIpc(
     ARX_IPC.walletRefreshCustomAsset,
     async (_event, request: unknown) => {
       const currentEngine = activeEngine()
+      const pendingContext = notificationContext(currentEngine)
       const snapshot = await currentEngine.refreshCustomAsset(
         customAssetRefreshRequestSchema.parse(
           request
         ) as CustomAssetRefreshRequest
       )
-      const context = await notificationContext(currentEngine)
+      const context = await pendingContext
       if (notifications && context) {
         await observeSwapHistory(currentEngine, context)
         await notifications
@@ -736,8 +740,9 @@ export function registerWalletIpc(
   })
   handle(ARX_IPC.swapGetHistory, async () => {
     const currentEngine = activeEngine()
+    const pendingContext = notificationContext(currentEngine)
     const history = await currentEngine.getSwapHistory()
-    const context = await notificationContext(currentEngine)
+    const context = await pendingContext
     if (notifications && context) {
       await notifications.observeSwapHistory(context, history).catch(
         (error: unknown) => {

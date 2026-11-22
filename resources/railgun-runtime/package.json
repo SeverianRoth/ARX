@@ -11,13 +11,43 @@
     "@railgun-community/shared-models": "8.0.1",
     "@railgun-community/waku-broadcaster-client-node": "9.1.1",
     "@railgun-community/wallet": "10.9.0",
-    "axios": "1.16.1",
+    "axios": "1.21.1",
     "ethers": "6.14.3",
     "leveldown": "6.1.1",
     "snarkjs": "0.7.1",
-    "socks": "2.8.9"
+    "socks": "2.8.9",
+    "crypto-browserify": "file:vendor/node-crypto"
   },
   "overrides": {
-    "axios": "$axios"
+    "axios": "$axios",
+    "follow-redirects@^1": "1.16.3",
+    "ip-address@^10": "10.7.6",
+    "@libp2p/crypto@~5.1": "5.1.25",
+    "bn.js@^4": "4.12.5",
+    "body-parser@^1": "1.20.9",
+    "brace-expansion@^2": "2.1.8",
+    "dset": "3.1.4",
+    "js-yaml@^4": "4.3.2",
+    "pbkdf2@^3": "3.1.7",
+    "qs@^6": "6.17.1",
+    "underscore@^1": "1.13.8",
+    "ws@^8": "8.23.0",
+    "@graphql-tools/utils": "12.1.0",
+    "@graphql-tools/executor-legacy-ws": "1.1.39",
+    "@libp2p/peer-store": {
+      ".": "12.0.24",
+      "@libp2p/peer-id": "5.1.9",
+      "@libp2p/peer-record": "8.0.35",
+      "@multiformats/multiaddr": "12.5.1",
+      "interface-datastore": "8.3.2",
+      "@libp2p/interface": "2.11.0",
+      "@libp2p/peer-collections": "6.0.35"
+    },
+    "@railgun-community/circomlibjs": {
+      "web3": "npm:web3-utils@1.10.4"
+    },
+    "uuid": "11.1.1",
+    "zod": "4.6.7",
+    "crypto-browserify": "$crypto-browserify"
   }
 }

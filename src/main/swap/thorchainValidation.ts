@@ -5,7 +5,8 @@ import { formatUnits } from 'ethers'
 import type { SwapQuote } from '../../shared/wallet'
 import {
   ARX_PUBLIC_TREASURY_ADDRESSES,
-  ARX_SWAP_FEE_BASIS_POINTS
+  ARX_SWAP_FEE_BASIS_POINTS,
+  arxThorMayaAffiliateBasisPoints
 } from '../../shared/arxFees'
 import { parseDecimalUnits } from '../wallet/amounts'
 import {
@@ -81,6 +82,7 @@ export interface ReconciledThorchainQuote {
 }
 
 const TRANSIENT_THRESHOLD_IDENTITY_SNAPSHOT_ERRORS = new Set([
+  'Independent THORChain quote verification disagreed',
   'THORChain quote and inbound registry disagree on the vault',
   'THORChain quote and inbound registry disagree on the router',
   'MayaChain quote and inbound registry disagree on the vault',
@@ -88,8 +90,8 @@ const TRANSIENT_THRESHOLD_IDENTITY_SNAPSHOT_ERRORS = new Set([
 ])
 
 /**
- * A vault rotation can land between the quote and inbound-address reads that
- * make up one node snapshot. Discard that entire mixed snapshot and read one
+ * A vault rotation or live quote update can land between the independent reads
+ * that make up one snapshot. Discard that entire mixed snapshot and read one
  * fresh snapshot before failing. The second result is still reconciled from
  * scratch; an identity mismatch is never accepted or patched over locally.
  */
@@ -98,8 +100,8 @@ export async function reconcileFreshThresholdQuote<TResult>(input: {
   readonly reconcile: (snapshots: ThorchainQuoteSources) => TResult
 }): Promise<TResult> {
   for (let attempt = 0; attempt < 2; attempt += 1) {
-    const snapshots = await input.readSnapshots()
     try {
+      const snapshots = await input.readSnapshots()
       return input.reconcile(snapshots)
     } catch (error) {
       if (
@@ -489,10 +491,15 @@ function validateOne(input: {
     refundChain: sourceAsset.chain,
     allowImplicitRefund:
       sourceAsset.sourceKind === 'bitcoin' ||
-      sourceAsset.sourceKind === 'utxo-product',
+      sourceAsset.sourceKind === 'utxo-product' ||
+      sourceAsset.optionId === 'zec-unshielded-zcash',
     affiliateAddress: input.affiliateAddress,
     affiliateBasisPoints: input.affiliateBasisPoints
   })
+  if (sourceAsset.optionId === 'zec-unshielded-zcash' &&
+    Buffer.byteLength(snapshot.quote.memo ?? '', 'utf8') > 80) {
+    throw new Error('THORChain Zcash memo exceeds the protocol OP_RETURN limit')
+  }
   if (memo.limitThorAtomic > expected) {
     throw new Error('THORChain memo minimum exceeds its quoted output')
   }
@@ -535,7 +542,12 @@ function validateOne(input: {
         'recommended minimum input'
       )
     : 0n
-  const safeRefundableMinimum = dust > recommended ? dust : recommended
+  if (dust > 0n && input.amountThorAtomic <= dust) {
+    throw new Error('THORChain input must exceed the protocol dust threshold')
+  }
+  const safeRefundableMinimum = snapshot.useProtocolMinimum
+    ? dust
+    : dust > recommended ? dust : recommended
   if (input.amountThorAtomic < safeRefundableMinimum) {
     const quoteInputDecimals = sourceAsset.protocolSettlement
       ? sourceAsset.decimals
@@ -590,8 +602,21 @@ export function reconcileThorchainQuotes(input: {
   readonly quoteOutputDecimals?: number
 }): ReconciledThorchainQuote {
   const nowMs = input.nowMs ?? Date.now()
+  const policySnapshots: readonly ThorchainNodeSnapshot[] = Array.isArray(input.snapshots)
+    ? input.snapshots as readonly ThorchainNodeSnapshot[]
+    : [(input.snapshots as { primary: ThorchainNodeSnapshot }).primary]
+  const requestedAffiliate = policySnapshots[0]?.affiliateBasisPoints
   const affiliateBasisPoints =
-    input.affiliateBasisPoints ?? ARX_SWAP_FEE_BASIS_POINTS
+    requestedAffiliate ?? input.affiliateBasisPoints ?? ARX_SWAP_FEE_BASIS_POINTS
+  if (policySnapshots.some((snapshot) =>
+    snapshot.affiliateBasisPoints !== requestedAffiliate ||
+    snapshot.useProtocolMinimum !== policySnapshots[0].useProtocolMinimum ||
+    (snapshot.useProtocolMinimum && snapshot.affiliateBasisPoints !== 0)
+  ) || (requestedAffiliate !== undefined &&
+    requestedAffiliate !== 0 &&
+    requestedAffiliate !== arxThorMayaAffiliateBasisPoints(input.sourceAsset.sourceKind))) {
+    throw new Error('THORChain quotes disagree with the requested affiliate policy')
+  }
   if (
     !Number.isInteger(affiliateBasisPoints) ||
     affiliateBasisPoints < 0 ||

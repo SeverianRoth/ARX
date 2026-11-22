@@ -156,7 +156,7 @@ export class ThorchainSolanaRouteAdapter implements CrossChainRouteAdapter {
       throw new Error('THORChain does not support this Solana-source route')
     }
     const sourceAddress = profile.solanaAddress
-    const destinationAddress = await this.#walletAccess.address(
+    const destinationAddress = await this.#walletAccess.thorchainAddress(
       profile,
       destinationAsset.networkId,
       keyMaterial
@@ -485,7 +485,7 @@ export class ThorchainSolanaRouteAdapter implements CrossChainRouteAdapter {
   async #validateLiveVault(
     internal: InternalThorchainSolanaQuote
   ): Promise<void> {
-    const responses = await this.#runtime.inboundAddresses()
+    const responses = await this.#runtime.inboundAddresses('SOL')
     const inbounds = responses.map((items) =>
       items.find((item) => item.chain?.toUpperCase() === 'SOL')
     )

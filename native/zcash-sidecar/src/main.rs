@@ -35,6 +35,7 @@ use zingolib::wallet::summary::data::{
     SelfSendValueTransfer, SentValueTransfer, ValueTransferKind,
 };
 use zingolib::wallet::{TransparentAddressDiscovery, WalletSettings};
+use zingolib::wallet::error::ProposeSendError;
 use zip32::{AccountId, DiversifierIndex};
 
 const ENGINE_COMMIT: &str = "aa7e8e861de76c388f23fcf4acb96a6fc8a5ce5a";
@@ -197,6 +198,7 @@ struct PrepareShieldParams {}
 struct PrepareTransparentParams {
     to: String,
     amount_atomic: String,
+    memo: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -775,6 +777,134 @@ fn commit_state(session: &mut WalletSession, expected_hash: &str) -> Result<(), 
     Ok(())
 }
 
+fn send_request(network: Network, params: &PrepareParams, amount: u64) -> Result<TransactionRequest, SidecarError> {
+        if params.memo_to.is_some() {
+            validate_transparent_address(network, &params.to)?;
+        } else {
+            validate_shielded_address(network, &params.to)?;
+        }
+        let address = ZcashAddress::try_from_encoded(&params.to)
+            .map_err(|_| SidecarError::new("invalid_address", "Invalid Zcash address"))?;
+        let memo = match params.memo.clone() {
+            Some(value) => {
+                if value.len() > MAX_MEMO_BYTES {
+                    return Err(SidecarError::new(
+                        "invalid_request",
+                        "Zcash memo is too long",
+                    ));
+                }
+                Some(
+                    MemoBytes::from_bytes(value.as_bytes())
+                        .map_err(|_| SidecarError::new("invalid_request", "Invalid Zcash memo"))?,
+                )
+            }
+            None => None,
+        };
+        let payment = Payment::new(
+            address,
+            Some(Zatoshis::from_u64(amount).expect("validated Zcash amount")),
+            if params.memo_to.is_some() {
+                None
+            } else {
+                memo.clone()
+            },
+            None,
+            None,
+            vec![],
+        )
+        .map_err(|error| SidecarError::operation("Zcash payment is invalid", error))?;
+        let mut payments = vec![payment];
+        if let Some(memo_to) = params.memo_to.as_deref() {
+            let memo = memo.ok_or_else(|| {
+                SidecarError::new(
+                    "invalid_request",
+                    "MayaChain Zcash deposits require a shielded memo",
+                )
+            })?;
+            validate_shielded_address(network, &memo_to)?;
+            let memo_address = ZcashAddress::try_from_encoded(&memo_to)
+                .map_err(|_| SidecarError::new("invalid_address", "Invalid Zcash memo address"))?;
+            payments.push(
+                Payment::new(
+                    memo_address,
+                    Some(Zatoshis::ZERO),
+                    Some(memo),
+                    None,
+                    None,
+                    vec![],
+                )
+                .map_err(|error| SidecarError::operation("Zcash memo payment is invalid", error))?,
+            );
+        }
+        TransactionRequest::new(payments)
+            .map_err(|error| SidecarError::operation("Zcash request is invalid", error))
+}
+
+fn send_proposal_error(error: ProposeSendError) -> SidecarError {
+    match error {
+        ProposeSendError::Proposal(zcash_client_backend::data_api::error::Error::InsufficientFunds { .. }) =>
+            SidecarError::new("insufficient_balance", "Not enough spendable ZEC including the network fee"),
+        error => SidecarError::operation("Zcash proposal failed", error),
+    }
+}
+
+/// Ask the upstream selector for fees only; never calculate, finalize or relay.
+async fn send_proposal_fee(
+    client: &mut LightClient,
+    request: TransactionRequest,
+    amount: u64,
+) -> Result<(u64, Option<u64>), SidecarError> {
+    let result = client.propose_send(request, AccountId::ZERO).await;
+    client.clear_proposal().await;
+    match result {
+        Ok(proposal) => {
+            if proposal.steps().len() != 1 {
+                return Err(SidecarError::new("unsupported", "ARX currently supports one-step Zcash sends only"));
+            }
+            Ok((total_fee(&proposal)
+                .map_err(|error| SidecarError::operation("Zcash fee calculation failed", error))?
+                .into_u64(), None))
+        }
+        Err(ProposeSendError::Proposal(
+            zcash_client_backend::data_api::error::Error::InsufficientFunds { available, required }
+        )) => {
+            let fee = required.into_u64().checked_sub(amount).filter(|fee| *fee > 0)
+                .ok_or_else(|| SidecarError::new("verification_failed", "Zcash proposal returned an invalid funding requirement"))?;
+            Ok((fee, Some(available.into_u64())))
+        }
+        Err(error) => Err(send_proposal_error(error)),
+    }
+}
+
+async fn estimate_send_funding<F>(
+    client: &mut LightClient,
+    requested: u64,
+    confirmed_balance: u64,
+    request_for: F,
+) -> Result<(u64, u64), SidecarError>
+where F: Fn(u64) -> Result<TransactionRequest, SidecarError> {
+    let (fee, available) = send_proposal_fee(client, request_for(requested)?, requested).await?;
+    let available = available.map_or(confirmed_balance, |value| value.min(confirmed_balance));
+    let mut maximum = available.saturating_sub(fee);
+    for _ in 0..4 {
+        if maximum == 0 { return Ok((fee, 0)); }
+        let (maximum_fee, shortfall) =
+            send_proposal_fee(client, request_for(maximum)?, maximum).await?;
+        if let Some(available) = shortfall {
+            let next = available.min(confirmed_balance).saturating_sub(maximum_fee);
+            if next >= maximum {
+                return Err(SidecarError::new("verification_failed", "Zcash maximum-send proposal did not converge"));
+            }
+            maximum = next;
+        } else {
+            // This amount was admitted by the actual note selector, including
+            // the vault, memo output, change and ZIP-317 fee.
+            return Ok((fee, maximum));
+        }
+    }
+    Err(SidecarError::new("verification_failed", "Zcash maximum-send proposal did not converge"))
+}
+
 impl Sidecar {
     fn new() -> Self {
         Self { session: None }
@@ -811,6 +941,7 @@ impl Sidecar {
             "history" => self.history(parse_params(params)?).await,
             "receive" => self.receive(parse_params(params)?).await,
             "derive_address" => self.derive_address(parse_params(params)?).await,
+            "estimate_send" => self.estimate_send(parse_params(params)?).await,
             "prepare" => self.prepare(parse_params(params)?).await,
             "prepare_shield" => self.prepare_shield(parse_params(params)?).await,
             "prepare_transparent" => self.prepare_transparent(parse_params(params)?).await,
@@ -1263,6 +1394,30 @@ impl Sidecar {
         }))
     }
 
+    async fn estimate_send(&mut self, params: PrepareParams) -> Result<Value, SidecarError> {
+        let amount = parse_amount(&params.amount_atomic)?;
+        let session = self.session_mut()?;
+        ensure_committed(session)?;
+        if session.prepared.is_some() {
+            return Err(SidecarError::new("invalid_request", "Another Zcash transaction is already prepared"));
+        }
+        let balance = session.client.account_balance(AccountId::ZERO).await
+            .map_err(|error| SidecarError::operation("Zcash balance failed", error))?;
+        let confirmed = [
+            balance.confirmed_ironwood_balance,
+            balance.confirmed_orchard_balance,
+            balance.confirmed_sapling_balance,
+        ].into_iter().flatten()
+            .try_fold(0u64, |sum, value| sum.checked_add(value.into_u64()))
+            .ok_or_else(|| SidecarError::new("verification_failed", "Zcash balance overflow"))?;
+        let network = session.network;
+        let (fee, maximum) = estimate_send_funding(
+            &mut session.client, amount, confirmed,
+            |value| send_request(network, &params, value),
+        ).await?;
+        Ok(json!({ "feeAtomic": fee.to_string(), "maximumAmountAtomic": maximum.to_string() }))
+    }
+
     async fn prepare(&mut self, params: PrepareParams) -> Result<Value, SidecarError> {
         let amount = parse_amount(&params.amount_atomic)?;
         let protocol_deposit = params.memo_to.is_some();
@@ -1274,71 +1429,12 @@ impl Sidecar {
                 "Another Zcash transaction is already prepared",
             ));
         }
-        if params.memo_to.is_some() {
-            validate_transparent_address(session.network, &params.to)?;
-        } else {
-            validate_shielded_address(session.network, &params.to)?;
-        }
-        let address = ZcashAddress::try_from_encoded(&params.to)
-            .map_err(|_| SidecarError::new("invalid_address", "Invalid Zcash address"))?;
-        let memo = match params.memo {
-            Some(value) => {
-                if value.len() > MAX_MEMO_BYTES {
-                    return Err(SidecarError::new(
-                        "invalid_request",
-                        "Zcash memo is too long",
-                    ));
-                }
-                Some(
-                    MemoBytes::from_bytes(value.as_bytes())
-                        .map_err(|_| SidecarError::new("invalid_request", "Invalid Zcash memo"))?,
-                )
-            }
-            None => None,
-        };
-        let payment = Payment::new(
-            address,
-            Some(Zatoshis::from_u64(amount).expect("validated Zcash amount")),
-            if params.memo_to.is_some() {
-                None
-            } else {
-                memo.clone()
-            },
-            None,
-            None,
-            vec![],
-        )
-        .map_err(|error| SidecarError::operation("Zcash payment is invalid", error))?;
-        let mut payments = vec![payment];
-        if let Some(memo_to) = params.memo_to {
-            let memo = memo.ok_or_else(|| {
-                SidecarError::new(
-                    "invalid_request",
-                    "MayaChain Zcash deposits require a shielded memo",
-                )
-            })?;
-            validate_shielded_address(session.network, &memo_to)?;
-            let memo_address = ZcashAddress::try_from_encoded(&memo_to)
-                .map_err(|_| SidecarError::new("invalid_address", "Invalid Zcash memo address"))?;
-            payments.push(
-                Payment::new(
-                    memo_address,
-                    Some(Zatoshis::ZERO),
-                    Some(memo),
-                    None,
-                    None,
-                    vec![],
-                )
-                .map_err(|error| SidecarError::operation("Zcash memo payment is invalid", error))?,
-            );
-        }
-        let request = TransactionRequest::new(payments)
-            .map_err(|error| SidecarError::operation("Zcash request is invalid", error))?;
+        let request = send_request(session.network, &params, amount)?;
         let proposal = session
             .client
             .propose_send(request, AccountId::ZERO)
             .await
-            .map_err(|error| SidecarError::operation("Zcash proposal failed", error))?;
+            .map_err(send_proposal_error)?;
         if proposal.steps().len() != 1 {
             session.client.clear_proposal().await;
             return Err(SidecarError::new(
@@ -1484,6 +1580,12 @@ impl Sidecar {
         params: PrepareTransparentParams,
     ) -> Result<Value, SidecarError> {
         let amount = parse_amount(&params.amount_atomic)?;
+        if let Some(memo) = params.memo.as_deref() {
+            if !memo.starts_with("=:") || memo.len() > 80
+                || !memo.bytes().all(|byte| (0x20..=0x7e).contains(&byte)) {
+                return Err(SidecarError::new("invalid_request", "Invalid THORChain Zcash OP_RETURN memo"));
+            }
+        }
         let session = self.session_mut()?;
         ensure_committed(session)?;
         if session.prepared.is_some() {
@@ -1501,7 +1603,9 @@ impl Sidecar {
             None,
             None,
             None,
-            vec![],
+            params.memo.as_ref().map(|memo|
+                vec![("arx-thorchain-memo".to_owned(), memo.clone())]
+            ).unwrap_or_default(),
         )
         .map_err(|error| SidecarError::operation("Zcash payment is invalid", error))?;
         let request = TransactionRequest::new(vec![payment])
@@ -1517,6 +1621,20 @@ impl Sidecar {
                 "unsupported",
                 "ARX currently supports one-step transparent Zcash sends only",
             ));
+        }
+        if params.memo.is_some() {
+            let primary = primary_transparent_address(&session.client).await?;
+            let step = proposal.steps().first();
+            let valid_inputs = !step.transparent_inputs().is_empty()
+                && step.shielded_inputs().is_none()
+                && step.transparent_inputs().iter().all(|input|
+                    input.recipient_address()
+                        .to_zcash_address(session.network.chain_type().network_type()).to_string() == primary);
+            if !valid_inputs || step.balance().proposed_change().iter().any(|change|
+                change.output_pool() != PoolType::Transparent || change.is_ephemeral()) {
+                session.client.clear_proposal().await;
+                return Err(SidecarError::new("verification_failed", "THORChain Zcash inputs or transparent change differ from the reviewed refund address"));
+            }
         }
         let fee = match total_fee(&proposal) {
             Ok(fee) => fee.into_u64(),
@@ -1560,7 +1678,11 @@ impl Sidecar {
             "feeAtomic": fee.to_string(),
             "warnings": [
                 "This transaction spends only transparent ZEC and is publicly linkable on-chain.",
-                "Any change is returned to the wallet's shielded pool instead of creating another public output.",
+                if params.memo.is_some() {
+                    "THORChain deposit: the vault is output zero, the memo is public OP_RETURN, and change returns to the transparent input address."
+                } else {
+                    "Any change is returned to the wallet's shielded pool instead of creating another public output."
+                },
                 "The selected lightwallet indexer remains untrusted."
             ]
         }))
@@ -1905,6 +2027,49 @@ mod tests {
         .expect("mnemonic client config")
     }
 
+    fn maya_test_request(client_wallet: &zingolib::wallet::LightWallet) -> impl Fn(u64) -> Result<TransactionRequest, SidecarError> + use<> {
+        let vault = ZcashAddress::try_from_encoded(
+            client_wallet.transparent_addresses().values().next().unwrap()
+        ).unwrap();
+        let mut recipient = zingolib::testutils::synthetic_wallet::SyntheticWalletBuilder::new(ABANDON_ART_SEED).build();
+        let (_, address) = recipient.generate_unified_address(ReceiverSelection::sapling_only(), AccountId::ZERO).unwrap();
+        let memo_to = ZcashAddress::try_from_encoded(&address.encode(&recipient.chain_type())).unwrap();
+        move |amount| TransactionRequest::new(vec![
+            Payment::without_memo(vault.clone(), Zatoshis::from_u64(amount).unwrap()),
+            Payment::new(memo_to.clone(), Some(Zatoshis::ZERO),
+                Some(MemoBytes::from_bytes(b"=:b:destination:100/1/0").unwrap()), None, None, vec![]).unwrap(),
+        ]).map_err(|error| SidecarError::operation("Test payment failed", error))
+    }
+
+    #[tokio::test]
+    async fn maya_max_reserves_the_upstream_fee_without_building_a_transaction() {
+        let wallet = zingolib::testutils::synthetic_wallet::SyntheticWalletBuilder::new(ABANDON_ART_SEED)
+            .ironwood_note(1_062_433).build();
+        let request_for = maya_test_request(&wallet);
+        let mut client = LightClient::new_for_test(wallet).await;
+        let (fee, maximum) = estimate_send_funding(&mut client, 1_062_433, 1_062_433, &request_for).await.unwrap();
+        assert_eq!(fee, 25_000);
+        assert_eq!(maximum, 1_037_433);
+        let (final_fee, shortfall) = send_proposal_fee(&mut client, request_for(maximum).unwrap(), maximum).await.unwrap();
+        assert!(shortfall.is_none());
+        assert!(maximum + final_fee <= 1_062_433);
+        assert_eq!(client.account_balance(AccountId::ZERO).await.unwrap().total_ironwood_balance.unwrap().into_u64(), 1_062_433);
+    }
+
+    #[tokio::test]
+    async fn maya_max_uses_actual_multiple_note_selection() {
+        let wallet = zingolib::testutils::synthetic_wallet::SyntheticWalletBuilder::new(ABANDON_ART_SEED)
+            .ironwood_note(50_000).ironwood_note(50_000).ironwood_note(50_000)
+            .ironwood_note(50_000).ironwood_note(50_000).build();
+        let request_for = maya_test_request(&wallet);
+        let mut client = LightClient::new_for_test(wallet).await;
+        let (fee, maximum) = estimate_send_funding(&mut client, 250_000, 250_000, &request_for).await.unwrap();
+        assert!(fee > 25_000);
+        let (final_fee, shortfall) = send_proposal_fee(&mut client, request_for(maximum).unwrap(), maximum).await.unwrap();
+        assert!(shortfall.is_none());
+        assert!(maximum + final_fee <= 250_000);
+    }
+
     #[tokio::test]
     async fn raw_bip39_seed_matches_zingo_mnemonic_derivation() {
         let seed = bip39_seed();
@@ -2123,6 +2288,37 @@ mod tests {
                 .expect("body"),
             b"arx"
         );
+    }
+
+    #[test]
+    fn thorchain_vault_change_op_return_layout_and_zip317_fees() {
+        use zcash_primitives::transaction::fees::{FeeRule as _, transparent::InputSize, zip317::FeeRule};
+        use zcash_transparent::{address::TransparentAddress, builder::TransparentBuilder};
+        let vault = TransparentAddress::PublicKeyHash([0x11; 20]);
+        let owner = TransparentAddress::PublicKeyHash([0x22; 20]);
+        let mut builder = TransparentBuilder::empty();
+        builder.add_output(&vault, Zatoshis::const_from_u64(420_000)).unwrap();
+        builder.add_output(&owner, Zatoshis::const_from_u64(1_000_000)).unwrap();
+        let memo = format!("=:{}", "x".repeat(78));
+        builder.add_null_data_output(memo.as_bytes()).unwrap();
+        let outputs = builder.outputs();
+        assert_eq!(outputs.len(), 3);
+        assert_eq!(outputs[0].value().into_u64(), 420_000);
+        assert_eq!(outputs[0].script_pubkey(), &vault.script().into());
+        assert_eq!(outputs[1].script_pubkey(), &owner.script().into());
+        assert_eq!(outputs[2].value(), Zatoshis::ZERO);
+        let mut script = vec![0x6a, 0x4c, 80]; // canonical OP_RETURN PUSHDATA1
+        script.extend_from_slice(memo.as_bytes());
+        assert_eq!(outputs[2].script_pubkey().0.0, script);
+        let output_sizes: Vec<_> = outputs.iter().map(|output| {
+            let mut bytes = vec![];
+            output.write(&mut bytes).unwrap();
+            bytes.len()
+        }).collect();
+        assert!(builder.add_null_data_output(&[b'x'; 81]).is_err());
+        let fee = FeeRule::standard().fee_required(&ChainType::Mainnet, BlockHeight::from(3_411_499),
+            [InputSize::Known(150)], output_sizes, 0, 0, 0, 0).unwrap();
+        assert_eq!(fee.into_u64(), 25_000);
     }
 
     #[test]

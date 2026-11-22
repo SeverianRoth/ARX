@@ -100,13 +100,6 @@ if (packageJson.private !== true) failures.push('package.json: npm publication m
 if (packageJson.license !== 'SEE LICENSE IN LICENSE.md') {
   failures.push('package.json: source-available license pointer is missing')
 }
-if (
-  packageJson.arx?.updateFeedUrl !==
-  'https://github.com/SeverianRoth/ARX/releases/latest/download'
-) {
-  failures.push('package.json: public GitHub Releases update feed is missing')
-}
-
 if (failures.length > 0) {
   console.error('Publication hygiene check failed:')
   for (const failure of failures) console.error(`- ${failure}`)

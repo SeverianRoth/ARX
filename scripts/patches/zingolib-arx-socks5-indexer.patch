@@ -1,3 +1,28 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index ef64cb4..174eb61 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -4556,8 +4556,6 @@ dependencies = [
+ [[package]]
+ name = "zcash_client_backend"
+ version = "0.24.0-rc.1"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "eb0d78dcc345c36086112886223f6f1d6d224802808f15ac4f3ef144677029a1"
+ dependencies = [
+  "base64",
+  "bech32",
+diff --git a/Cargo.toml b/Cargo.toml
+index 549d6d9..18991d4 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -175,6 +175,7 @@ rust-embed = "8"
+ opt-level = 3
+ 
+ [patch.crates-io]
++zcash_client_backend = { path = "arx-zcash-client-backend" }
+ # Ironwood (NU6.3) proto fields (CompactTx.ironwoodActions, TreeState.ironwoodTree,
+ # ShieldedProtocol.ironwood, ChainMetadata.ironwoodCommitmentTreeSize). The rev is
+ # upstream main after PR #5 merged the Ironwood protos; the crate version is still
 diff --git a/zingo-netutils/src/lib.rs b/zingo-netutils/src/lib.rs
 index 468d8a9..0c3b4e4 100644
 --- a/zingo-netutils/src/lib.rs
@@ -54,23 +79,6 @@ index 19bcf48..0e37002 100644
  # Let the wallet open the on-disk indexer diary (indexer-history.tsv beside
  # the wallet). Off by default; even when compiled, recording is a per-session
  # runtime opt-in, the outcome column is a sanitized category token, and the
-diff --git a/zingolib/src/netutils.rs b/zingolib/src/netutils.rs
-index c66a6ce..777b50c 100644
---- a/zingolib/src/netutils.rs
-+++ b/zingolib/src/netutils.rs
-@@ -20,7 +20,12 @@
- //! Widening the set is a deliberate API decision, not a convenience.
- #![forbid(unsafe_code)]
- 
- pub use zingo_netutils::{GrpcIndexer, Indexer, ensure_default_crypto_provider};
-+#[cfg(feature = "arx-socks5-indexer")]
-+pub use zingo_netutils::{
-+    grpc_indexer_via_socks5,
-+    lightwallet_protocol,
-+};
- 
- pub use zingo_netutils::indexers;
- pub use zingo_netutils::time;
 diff --git a/zingolib/src/lightclient.rs b/zingolib/src/lightclient.rs
 index 72cfedb..8273291 100644
 --- a/zingolib/src/lightclient.rs
@@ -158,59 +166,6 @@ index b8c8d02..d7b2733 100644
      /// Creates and stores a proposal for sending all shielded funds from a specified account to a given `address`.
      ///
      /// The pause a proposal holds (see [`Self::propose_send`]) is
-diff --git a/zingolib/src/wallet/propose.rs b/zingolib/src/wallet/propose.rs
-index a8f2722..10f0519 100644
---- a/zingolib/src/wallet/propose.rs
-+++ b/zingolib/src/wallet/propose.rs
-@@ -3,7 +3,7 @@
- use zcash_client_backend::{
-     data_api::wallet::{
-         ConfirmationsPolicy,
--        input_selection::{GreedyInputSelector, SpendPolicy},
-+        input_selection::{GreedyInputSelector, SpendPolicy, TransparentSpendPolicy},
-     },
-     fees::{DustAction, DustOutputPolicy},
-     zip321::TransactionRequest,
-@@ -34,6 +34,30 @@ impl LightWallet {
-         &mut self,
-         request: TransactionRequest,
-         account_id: zip32::AccountId,
-+    ) -> Result<ProportionalFeeProposal, ProposeSendError> {
-+        self.create_send_proposal_with_policy(request, account_id, SpendPolicy::default())
-+    }
-+
-+    /// Creates a transfer proposal that can spend only transparent UTXOs.
-+    /// Change remains shielded under the ordinary ZIP-317 change strategy.
-+    pub(crate) fn create_transparent_send_proposal(
-+        &mut self,
-+        request: TransactionRequest,
-+        account_id: zip32::AccountId,
-+    ) -> Result<ProportionalFeeProposal, ProposeSendError> {
-+        self.create_send_proposal_with_policy(
-+            request,
-+            account_id,
-+            SpendPolicy::shielded_pools([])
-+                .with_transparent(TransparentSpendPolicy::any_account_addr()),
-+        )
-+    }
-+
-+    fn create_send_proposal_with_policy(
-+        &mut self,
-+        request: TransactionRequest,
-+        account_id: zip32::AccountId,
-+        spend_policy: SpendPolicy,
-     ) -> Result<ProportionalFeeProposal, ProposeSendError> {
-         let memo = self.change_memo_from_transaction_request(&request);
-         let input_selector = GreedyInputSelector::new();
-@@ -77,7 +101,7 @@ impl LightWallet {
-             request,
-             // TODO: replace wallet min_confirmations field with confirmation policy to unify for all proposals
-             ConfirmationsPolicy::new_symmetrical(self.wallet_settings.min_confirmations, false),
--            &SpendPolicy::default(),
-+            &spend_policy,
-             None,
-         )
-         .map_err(ProposeSendError::Proposal)
 diff --git a/zingolib/src/lightclient/sync.rs b/zingolib/src/lightclient/sync.rs
 index 8d3711d..b055ca6 100644
 --- a/zingolib/src/lightclient/sync.rs
@@ -256,3 +211,92 @@ index 8d3711d..b055ca6 100644
      /// Launches a task for syncing the wallet to the latest state of the block chain, storing the handle in the
      /// `sync_handle` field.
      // TODO: add realtime sync updates to zingo-cli when it can handle printing during user input
+diff --git a/zingolib/src/netutils.rs b/zingolib/src/netutils.rs
+index 2ebea01..003307b 100644
+--- a/zingolib/src/netutils.rs
++++ b/zingolib/src/netutils.rs
+@@ -21,6 +21,11 @@
+ #![forbid(unsafe_code)]
+ 
+ pub use zingo_netutils::{GrpcIndexer, Indexer, ensure_default_crypto_provider};
++#[cfg(feature = "arx-socks5-indexer")]
++pub use zingo_netutils::{
++    grpc_indexer_via_socks5,
++    lightwallet_protocol,
++};
+ 
+ pub use zingo_netutils::indexers;
+ pub use zingo_netutils::time;
+diff --git a/zingolib/src/wallet/propose.rs b/zingolib/src/wallet/propose.rs
+index a8f2722..14c2cb3 100644
+--- a/zingolib/src/wallet/propose.rs
++++ b/zingolib/src/wallet/propose.rs
+@@ -3,7 +3,7 @@
+ use zcash_client_backend::{
+     data_api::wallet::{
+         ConfirmationsPolicy,
+-        input_selection::{GreedyInputSelector, SpendPolicy},
++        input_selection::{GreedyInputSelector, SpendPolicy, TransparentSpendPolicy},
+     },
+     fees::{DustAction, DustOutputPolicy},
+     zip321::TransactionRequest,
+@@ -34,6 +34,30 @@ impl LightWallet {
+         &mut self,
+         request: TransactionRequest,
+         account_id: zip32::AccountId,
++    ) -> Result<ProportionalFeeProposal, ProposeSendError> {
++        self.create_send_proposal_with_policy(request, account_id, SpendPolicy::default())
++    }
++
++    /// Creates a transfer proposal that can spend only transparent UTXOs.
++    /// Change remains shielded under the ordinary ZIP-317 change strategy.
++    pub(crate) fn create_transparent_send_proposal(
++        &mut self,
++        request: TransactionRequest,
++        account_id: zip32::AccountId,
++    ) -> Result<ProportionalFeeProposal, ProposeSendError> {
++        self.create_send_proposal_with_policy(
++            request,
++            account_id,
++            SpendPolicy::shielded_pools([])
++                .with_transparent(TransparentSpendPolicy::any_account_addr()),
++        )
++    }
++
++    fn create_send_proposal_with_policy(
++        &mut self,
++        request: TransactionRequest,
++        account_id: zip32::AccountId,
++        spend_policy: SpendPolicy,
+     ) -> Result<ProportionalFeeProposal, ProposeSendError> {
+         let memo = self.change_memo_from_transaction_request(&request);
+         let input_selector = GreedyInputSelector::new();
+@@ -43,6 +67,8 @@ impl LightWallet {
+                 .ok_or(ProposeSendError::Proposal(
+                     zcash_client_backend::data_api::error::Error::ScanRequired,
+                 ))?;
++        let thorchain_deposit = request.payments().values().any(|payment|
++            payment.other_params().iter().any(|(key, _)| key == "arx-thorchain-memo"));
+         let change_strategy = zcash_client_backend::fees::zip317::SingleOutputChangeStrategy::new(
+             zcash_primitives::transaction::fees::zip317::FeeRule::standard(),
+             Some(memo),
+@@ -57,6 +83,10 @@ impl LightWallet {
+             },
+             DustOutputPolicy::new(DustAction::AllowDustChange, None),
+         );
++        let change_strategy = if thorchain_deposit {
++            change_strategy.with_transparent_change_policy(
++                zcash_client_backend::fees::TransparentChangePolicy::TransparentChangeAllowed)
++        } else { change_strategy };
+         let chain_type = self.chain_type;
+ 
+         zcash_client_backend::data_api::wallet::propose_transfer::<
+@@ -77,7 +107,7 @@ impl LightWallet {
+             request,
+             // TODO: replace wallet min_confirmations field with confirmation policy to unify for all proposals
+             ConfirmationsPolicy::new_symmetrical(self.wallet_settings.min_confirmations, false),
+-            &SpendPolicy::default(),
++            &spend_policy,
+             None,
+         )
+         .map_err(ProposeSendError::Proposal)

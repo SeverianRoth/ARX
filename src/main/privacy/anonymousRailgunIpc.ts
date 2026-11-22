@@ -170,6 +170,6 @@ export function registerAnonymousRailgunIpc(
 
   ipcMain.handle(ARX_IPC.anonymousPrivateOperations, async (event) => {
     assertMainFrameIpcSender(event)
-    return privateOperations.listOperations()
+    return privateOperations.listOperations(await activeWalletContext(profiles))
   })
 }

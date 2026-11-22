@@ -1,5 +1,59 @@
 # Changelog
 
+## 0.1.81 - 2026-11-22
+
+This Windows release includes all patches since the public 0.1.72 release.
+
+### 0.1.73 — THORChain Zcash and native swap fees
+
+- Added transparent ZEC as a source and destination on supported THORChain routes, with native payment, vault and memo validation.
+- Added a zero-affiliate fallback for THORChain and MAYAChain when the exact reviewed amount qualifies and the normal affiliate quote cannot execute.
+- Kept MAYAChain shielded ZEC available through its Sapling send and receipt flow.
+
+### 0.1.74 — MAYAChain shielded Zcash Max
+
+- Max now reserves the actual source fee from an unsigned Zcash proposal and refreshes the quote for the amount available after fees.
+
+### 0.1.75 — Zcash balance and completion alerts
+
+- Corrected a temporary payout credit that could inflate the displayed ZEC balance after the received funds were spent.
+- Limited swap alerts to verified completion and deduplicated them across restarts.
+
+### 0.1.76 — THORChain quote verification
+
+- Migrated independent quote verification to THORChain’s official MCP endpoint and updated quote parsing. Reused the official MCP SDK through the configured proxy.
+
+### 0.1.77 — THORChain vault revalidation
+
+- Revalidated the vault and router for the source chain of the reviewed swap. A stale response for a different chain no longer blocks a valid route.
+- Applied canonical Bitcoin Cash address comparison to vault checks.
+
+### 0.1.78 — THORChain settlement tracking
+
+- Fixed THORNode lookups for EVM transaction hashes with a `0x` prefix so completed swaps leave the pending state.
+- If an independently verified Bitcoin payout is below the reviewed minimum, ARX records the amount actually received and shows the shortfall in history and the completion alert.
+
+### 0.1.79 — Wallet security and reliability
+
+- Serialized encrypted Anonymous funding and private operation journal writes across processes.
+- Bound Agent funding approvals and retries to their reviewed profile, channel and fixed funding policy.
+- Made swap quotes single-use and canceled outstanding previews when the wallet context changes.
+- Resumed background settlement checks after unlock and attributed delayed notifications to the profile that initiated the request.
+- Added Anonymous password recovery with both backups, preserving the public wallet and permanent 0zk identity after rotation.
+- Updated Bitcoin transaction handling and patched shared HTTP dependencies.
+
+### 0.1.80 — Dependency security
+
+- Updated the Windows runtime to Electron 43.8.12 and patched Bitcoin signing, Solana JSON-RPC, Anchor TOML parsing and schema validation dependencies.
+- Updated private-wallet event sync and Waku peer-record validation. Removed legacy Swarm and browser cryptography packages from the private runtime.
+- Repaired the updater’s delta generation for GraphQL modules that became empty. Verified that the delta reproduced the full Windows package.
+
+### 0.1.81 — Public release build
+
+- Removed the test-only Web3 4 dependency tree from the private runtime. The wallet retains the pinned utilities used by its circuits.
+- Rebuilt the native Zcash sidecar with portable source paths and verified its protocol handshake.
+- Updated the public build instructions and the Windows installer. Existing installations can download the full update from the release feed.
+
 ## 0.1.72 - 2026-08-20
 
 Changes since the previous public version, 0.1.61:

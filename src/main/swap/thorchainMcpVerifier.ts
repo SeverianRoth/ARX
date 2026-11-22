@@ -1,3 +1,5 @@
+import { Client } from '@modelcontextprotocol/sdk/client/index.js'
+import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
 import { z } from 'zod'
 
 import { arxThorMayaAffiliateBasisPoints } from '../../shared/arxFees'
@@ -9,7 +11,7 @@ import {
 } from './thorchainConfig'
 import type { ThorchainNodeSnapshot } from './thorchainRuntime'
 
-export const THORCHAIN_MCP_ENDPOINT = 'https://swap.thorchain.org/mcp'
+export const THORCHAIN_MCP_ENDPOINT = 'https://mcp.thorchain.org/mcp'
 
 const mcpQuoteSchema = z
   .object({
@@ -27,26 +29,23 @@ const mcpQuoteSchema = z
   })
   .passthrough()
 
-const mcpResponseSchema = z
+const mcpQuoteEnvelopeSchema = z.object({ data: mcpQuoteSchema }).passthrough()
+
+const mcpResultSchema = z
   .object({
-    jsonrpc: z.literal('2.0'),
-    id: z.union([z.string(), z.number()]),
-    result: z
-      .object({
-        structuredContent: z.unknown().optional(),
-        content: z
-          .array(
-            z
-              .object({
-                type: z.literal('text'),
-                text: z.string().max(262_144)
-              })
-              .passthrough()
-          )
-          .max(8)
-          .optional()
-      })
-      .passthrough()
+    isError: z.boolean().optional(),
+    structuredContent: z.unknown().optional(),
+    content: z
+      .array(
+        z
+          .object({
+            type: z.literal('text'),
+            text: z.string().max(262_144)
+          })
+          .passthrough()
+      )
+      .max(8)
+      .optional()
   })
   .passthrough()
 
@@ -56,11 +55,14 @@ function divergenceBasisPoints(left: bigint, right: bigint): bigint {
   return high === 0n ? 10_000n : ((high - low) * 10_000n) / high
 }
 
-function quoteFromMcpResponse(input: unknown): z.infer<typeof mcpQuoteSchema> {
-  const response = mcpResponseSchema.parse(input)
-  const structured = mcpQuoteSchema.safeParse(response.result.structuredContent)
-  if (structured.success) return structured.data
-  const text = response.result.content?.find((item) => item.type === 'text')?.text
+function quoteFromMcpResult(input: unknown): z.infer<typeof mcpQuoteSchema> {
+  const result = mcpResultSchema.parse(input)
+  if (result.isError) {
+    throw new Error('THORChain verifier could not quote this route')
+  }
+  const structured = mcpQuoteEnvelopeSchema.safeParse(result.structuredContent)
+  if (structured.success) return structured.data.data
+  const text = result.content?.find((item) => item.type === 'text')?.text
   if (!text) throw new Error('THORChain verifier omitted its quote')
   let parsed: unknown
   try {
@@ -68,7 +70,7 @@ function quoteFromMcpResponse(input: unknown): z.infer<typeof mcpQuoteSchema> {
   } catch {
     throw new Error('THORChain verifier returned malformed JSON')
   }
-  return mcpQuoteSchema.parse(parsed)
+  return mcpQuoteEnvelopeSchema.parse(parsed).data
 }
 
 export interface VerifiedThorchainIdentity {
@@ -97,38 +99,73 @@ export class ThorchainMcpVerifier {
     readonly destinationAddress: string
     readonly primary: ThorchainNodeSnapshot
   }): Promise<VerifiedThorchainIdentity> {
-    const response = await this.#transport.fetch(THORCHAIN_MCP_ENDPOINT, {
-      method: 'POST',
-      headers: {
-        accept: 'application/json',
-        'content-type': 'application/json'
-      },
-      body: JSON.stringify({
-        jsonrpc: '2.0',
-        id: 'arx-thorchain-quote-verification',
-        method: 'tools/call',
-        params: {
-          name: 'get_swap_quote',
+    if (
+      input.amountThorAtomic <= 0n ||
+      input.amountThorAtomic > BigInt(Number.MAX_SAFE_INTEGER)
+    ) {
+      throw new Error(
+        'THORChain verifier amount exceeds the exact SDK integer range'
+      )
+    }
+    const signal = AbortSignal.timeout(15_000)
+    const transport = new StreamableHTTPClientTransport(
+      new URL(THORCHAIN_MCP_ENDPOINT),
+      {
+        // The official SDK owns negotiation and JSON/SSE framing. Every fetch,
+        // including its optional GET stream, retains ARX's proxy boundary.
+        fetch: async (url, init) => {
+          if (String(url) !== THORCHAIN_MCP_ENDPOINT) {
+            throw new Error('THORChain verifier requested an unexpected endpoint')
+          }
+          const response = await this.#transport.fetch(THORCHAIN_MCP_ENDPOINT, {
+            ...init,
+            redirect: 'error',
+            credentials: 'omit',
+            signal: init?.signal
+              ? AbortSignal.any([signal, init.signal])
+              : signal
+          })
+          if (!response.ok && response.status !== 405) {
+            const retryAfter = response.headers.get('retry-after')
+            throw new Error(
+              `THORChain verifier returned ${response.status}${retryAfter ? ` (retry-after ${retryAfter})` : ''}`
+            )
+          }
+          return response
+        },
+        requestInit: { redirect: 'error', credentials: 'omit' },
+        reconnectionOptions: {
+          maxRetries: 0,
+          initialReconnectionDelay: 1_000,
+          maxReconnectionDelay: 1_000,
+          reconnectionDelayGrowFactor: 1
+        }
+      }
+    )
+    const client = new Client({ name: 'arx-thorchain-verifier', version: '1.0.0' })
+    let result: unknown
+    try {
+      await client.connect(transport, { signal, timeout: 15_000 })
+      result = await client.callTool(
+        {
+          name: 'quote_swap',
           arguments: {
             from_asset: input.sourceAsset.poolAsset,
             to_asset: input.destinationAsset.poolAsset,
-            amount: input.amountThorAtomic.toString(),
-            destination: input.destinationAddress,
-            streaming_interval: '1'
+            amount: Number(input.amountThorAtomic)
+            // This independent price/vault check needs no recipient. The MCP
+            // service's optional address validator rejects valid LTC/BCH/ZEC/
+            // SOL/XRP formats. ARX validates the actual recipient and bounded
+            // memo against the executable primary quote separately.
           }
-        }
-      }),
-      redirect: 'error',
-      credentials: 'omit',
-      signal: AbortSignal.timeout(15_000)
-    })
-    if (!response.ok) {
-      const retryAfter = response.headers.get('retry-after')
-      throw new Error(
-        `THORChain verifier returned ${response.status}${retryAfter ? ` (retry-after ${retryAfter})` : ''}`
+        },
+        undefined,
+        { signal, timeout: 15_000 }
       )
+    } finally {
+      await client.close()
     }
-    const verified = quoteFromMcpResponse(await response.json())
+    const verified = quoteFromMcpResult(result)
     const primaryQuote = input.primary.quote
     const primaryExpected = BigInt(primaryQuote.expected_amount_out ?? '0')
     const verifiedExpected = BigInt(verified.expected_amount_out)
@@ -139,9 +176,9 @@ export class ThorchainMcpVerifier {
       throw new Error('THORChain primary quote omitted its affiliate fee')
     }
     const primaryAffiliate = BigInt(primaryAffiliateText)
-    const affiliateBasisPoints = arxThorMayaAffiliateBasisPoints(
-      input.sourceAsset.sourceKind
-    )
+    const affiliateBasisPoints =
+      input.primary.affiliateBasisPoints ??
+      arxThorMayaAffiliateBasisPoints(input.sourceAsset.sourceKind)
     if (
       (affiliateBasisPoints === 0
         ? primaryAffiliate !== 0n

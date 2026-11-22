@@ -88,7 +88,7 @@ describe('Private Transfer IPC boundaries', () => {
       ).resolves.toMatchObject({ id: PREVIEW_ID })
 
       expect(previewUser).toHaveBeenCalledWith(activeProfile, request)
-      expect(authorize).toHaveBeenCalledWith(PREVIEW_ID, activeProfile)
+      expect(authorize).toHaveBeenCalledWith(PREVIEW_ID, activeProfile, 'user')
       expect(ipcSecurity.assertMainFrameIpcSender).toHaveBeenCalledTimes(2)
     }
   )
@@ -116,7 +116,7 @@ describe('Private Transfer IPC boundaries', () => {
     ).resolves.toMatchObject({ id: PREVIEW_ID })
 
     expect(previewUser).toHaveBeenCalledWith('anonymous', request)
-    expect(authorize).toHaveBeenCalledWith(PREVIEW_ID, 'anonymous')
+    expect(authorize).toHaveBeenCalledWith(PREVIEW_ID, 'anonymous', 'user')
   })
 
   it('does not expose the Agent-only funded experiment or any unshield method', () => {

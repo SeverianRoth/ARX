@@ -157,6 +157,17 @@ export const THORCHAIN_ASSETS: readonly ThorchainAsset[] = Object.freeze([
     sourceKind: 'utxo-product',
     destinationAssetForm: 'native'
   }),
+  Object.freeze({
+    optionId: 'zec-unshielded-zcash',
+    networkId: 'zcash-mainnet',
+    chain: 'ZEC',
+    poolAsset: 'ZEC.ZEC',
+    symbol: 'ZEC',
+    decimals: 8,
+    native: true,
+    sourceKind: 'zcash',
+    destinationAssetForm: 'native'
+  }),
   evmAsset('eth-ethereum', 'ETH'),
   evmAsset('usdt-ethereum', 'USDT'),
   evmAsset('usdc-ethereum', 'USDC'),
@@ -257,13 +268,13 @@ export function getThorchainProductAsset(
   optionId: SwapAssetOptionId
 ):
   | (ThorchainAsset & {
-      readonly sourceKind: 'utxo-product' | 'tron' | 'xrp'
+      readonly sourceKind: 'utxo-product' | 'tron' | 'xrp' | 'zcash'
     })
   | undefined {
   const asset = getThorchainAsset(optionId)
-  return asset && ['utxo-product', 'tron', 'xrp'].includes(asset.sourceKind)
+  return asset && ['utxo-product', 'tron', 'xrp', 'zcash'].includes(asset.sourceKind)
     ? (asset as ThorchainAsset & {
-        readonly sourceKind: 'utxo-product' | 'tron' | 'xrp'
+        readonly sourceKind: 'utxo-product' | 'tron' | 'xrp' | 'zcash'
       })
     : undefined
 }
@@ -384,7 +395,7 @@ export const THORCHAIN_NATIVE_SOURCE_NETWORKS: ReadonlySet<WalletNetworkId> =
 
 export const THORCHAIN_PRODUCT_SOURCE_PAIRS: ReadonlySet<string> = new Set(
   THORCHAIN_ASSETS.flatMap((source) =>
-    !['utxo-product', 'tron', 'xrp'].includes(source.sourceKind)
+    !['utxo-product', 'tron', 'xrp', 'zcash'].includes(source.sourceKind)
       ? []
       : THORCHAIN_ASSETS.flatMap((destination) =>
           source.networkId !== destination.networkId
@@ -397,7 +408,7 @@ export const THORCHAIN_PRODUCT_SOURCE_PAIRS: ReadonlySet<string> = new Set(
 export const THORCHAIN_PRODUCT_SOURCE_NETWORKS: ReadonlySet<WalletNetworkId> =
   new Set(
     THORCHAIN_ASSETS.filter((asset) =>
-      ['utxo-product', 'tron', 'xrp'].includes(asset.sourceKind)
+      ['utxo-product', 'tron', 'xrp', 'zcash'].includes(asset.sourceKind)
     ).map((asset) => asset.networkId)
   )
 

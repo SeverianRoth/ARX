@@ -121,7 +121,7 @@ describe('swap asset picker', () => {
     })
   })
 
-  it('binds the Maya ZEC option only to the shielded Wallet pool', () => {
+  it('keeps Maya shielded and THORChain transparent ZEC balances separate', () => {
     const assets = walletAssets.map((asset) => ({
       ...asset,
       networks: asset.networks.map((network) => ({
@@ -139,19 +139,9 @@ describe('swap asset picker', () => {
     )
 
     expect(zcashOptions).toEqual([
-      expect.objectContaining({
-        id: 'zec-zcash',
-        assetId: 'zec',
-        name: 'Zcash Shielded',
-        networkName: 'Zcash Shielded',
-        balance: 1.25
-      })
+      expect.objectContaining({ id: 'zec-zcash', assetId: 'zec', name: 'Zcash Shielded', balance: 1.25 }),
+      expect.objectContaining({ id: 'zec-unshielded-zcash', assetId: 'zec-unshielded', name: 'Zcash Unshielded', balance: 9.5 })
     ])
-    expect(zcashOptions).not.toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({ assetId: 'zec-unshielded' })
-      ])
-    )
   })
 
   it('places the newest successfully submitted assets ahead of defaults', () => {

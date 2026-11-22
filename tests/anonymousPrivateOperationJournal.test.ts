@@ -172,6 +172,24 @@ function prepared(): RailgunPreparedPrivateTransaction {
 }
 
 describe('Anonymous private-operation encrypted journal', () => {
+  it('keeps concurrent writes from independent instances and admits one active operation', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'arx-private-concurrent-'))
+    const journals = Array.from({ length: 5 }, () =>
+      new AnonymousPrivateOperationJournal(directory, 'anonymous:test-profile'))
+    const ids = journals.map((_, index) => 'private-concurrent-test-' + index)
+    await Promise.all(journals.map((journal, index) => {
+      const entry: AnonymousPrivateOperationRecord = JSON.parse(
+        JSON.stringify(record()).replaceAll(operationId, ids[index]))
+      return journal.create(entropy, entry)
+    }))
+    expect((await journals[0].list(entropy)).map(({ operation }) => operation.id).sort())
+      .toEqual(ids)
+    const attempts = await Promise.allSettled(journals.map((journal, index) =>
+      journal.transition(entropy, ids[index], 'authorized')))
+    expect(attempts.filter((attempt) => attempt.status === 'fulfilled')).toHaveLength(1)
+    expect((await journals[0].list(entropy)).filter(({ operation }) => operation.stage === 'authorized')).toHaveLength(1)
+  })
+
   it('checkpoints the exact proof before broadcast and resumes every stage', async () => {
     const directory = await mkdtemp(join(tmpdir(), 'arx-private-journal-'))
     const journal = new AnonymousPrivateOperationJournal(

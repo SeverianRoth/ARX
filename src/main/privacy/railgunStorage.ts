@@ -8,6 +8,7 @@ import {
 import { access, mkdir, readFile } from 'node:fs/promises'
 import { dirname, isAbsolute, relative, resolve } from 'node:path'
 
+import { lock } from 'proper-lockfile'
 import writeFileAtomic from 'write-file-atomic'
 
 const RAILGUN_STORAGE_VERSION = 1
@@ -22,6 +23,38 @@ interface EncryptedRailgunEnvelope {
   readonly nonce: string
   readonly ciphertext: string
   readonly tag: string
+}
+
+const journalWrites = new Map<string, Promise<void>>()
+
+/** Serialize the complete encrypted read/modify/write across instances and processes. */
+export async function withRailgunFileMutation(
+  filePath: string,
+  entropy: Uint8Array,
+  mutate: (entropyCopy: Uint8Array) => Promise<void>
+): Promise<void> {
+  const path = resolve(filePath)
+  const copy = Uint8Array.from(entropy)
+  const previous = journalWrites.get(path) ?? Promise.resolve()
+  const operation = previous.catch(() => undefined).then(async () => {
+    await mkdir(dirname(path), { recursive: true, mode: 0o700 })
+    const release = await lock(path, {
+      realpath: false,
+      retries: { retries: 50, minTimeout: 20, maxTimeout: 300, randomize: true }
+    })
+    try {
+      await mutate(copy)
+    } finally {
+      await release()
+    }
+  })
+  journalWrites.set(path, operation)
+  try {
+    await operation
+  } finally {
+    copy.fill(0)
+    if (journalWrites.get(path) === operation) journalWrites.delete(path)
+  }
 }
 
 export interface RailgunDerivedKeys {

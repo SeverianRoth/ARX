@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -15,6 +16,9 @@ import {
   validateRailgunRuntimeIntegrity
 } from '../src/main/privacy/railgunRuntime'
 
+const capsuleDirectory = resolve('resources', 'railgun-runtime')
+const capsule = createRequire(join(capsuleDirectory, 'package.json'))
+const modulesDirectory = join(capsuleDirectory, 'node_modules')
 const temporaryDirectories: string[] = []
 
 afterAll(async () => {
@@ -93,6 +97,17 @@ describe('isolated official RAILGUN runtime', () => {
     ).toBe(false)
   })
 
+  it('preserves empty GraphQL module exports in a form the Windows delta updater can encode', async () => {
+    const directory = join(modulesDirectory, '@graphql-tools', 'utils')
+    for (const name of ['executor.js', 'loaders.js']) {
+      for (const format of ['cjs', 'esm']) {
+        expect(await readFile(join(directory, format, name), 'utf8')).toBe('\n')
+      }
+      expect(Object.keys(capsule(join(directory, 'cjs', name)))).toEqual([])
+      expect(Object.keys(await import(pathToFileURL(join(directory, 'esm', name)).href))).toEqual([])
+    }
+  })
+
   it('resolves the development and packaged runtime locations explicitly', () => {
     expect(
       resolveRailgunRuntimeDirectory({
@@ -124,6 +139,83 @@ describe('isolated official RAILGUN runtime', () => {
     expect(
       runtime.require.resolve('ethers')
     ).not.toBe(require.resolve('ethers'))
+  }, 20_000)
+
+  it('preserves the RAILGUN hashing and signing results from 0.1.79', () => {
+    const circuits = capsule('@railgun-community/circomlibjs')
+    expect(circuits.poseidon([1n, 2n, 3n]).toString()).toBe(
+      '6542985608222806190361240322586112750744169038454362455181422643027100751666'
+    )
+    expect(circuits.mimcsponge.multiHash([1n, 2n]).toString()).toBe(
+      '19814528709687996974327303300007262407299502847885145507292406548098437687919'
+    )
+    const fixtureSignature = circuits.eddsa.signPoseidon(Buffer.alloc(32, 3), 42n)
+    expect(createHash('sha256').update(circuits.eddsa.packSignature(fixtureSignature)).digest('hex')).toBe(
+      '21a44885d9506517a1ab6105c7a7260aef36c1ffb9d364363ee9c1b3b7a0ea91'
+    )
+    const wallet = createRequire(capsule.resolve('@railgun-community/wallet'))
+    expect(wallet('crypto-browserify')).toBe(wallet('node:crypto'))
+  })
+
+  it('executes the generated RAILGUN QuickSync query against its bundled Ethereum schema', async () => {
+    const graphDirectory = join(modulesDirectory, '@railgun-community', 'wallet', 'dist', 'services', 'railgun', 'quick-sync', 'V2', 'graphql')
+    const client = capsule(graphDirectory)
+    const schema = capsule(join(graphDirectory, '.graphclient', 'sources', 'ethereum', 'introspectionSchema')).default
+    const { graphql } = capsule('graphql')
+    const options = await client.getMeshOptions()
+    const sources = options.sources.filter((source: { name: string }) => source.name === 'ethereum')
+    let nullifierQueries = 0
+    const fetchFn = async (_url: string, init: { body: string }) => {
+      const request = JSON.parse(init.body)
+      const response = await graphql({
+        schema,
+        source: request.query,
+        variableValues: request.variables,
+        operationName: request.operationName,
+        rootValue: { nullifiers: () => { nullifierQueries++; return [] } }
+      })
+      expect(response.errors).toBeUndefined()
+      return Response.json(response)
+    }
+    const mesh = await capsule('@graphql-mesh/runtime').getMesh({ ...options, sources, fetchFn })
+    try {
+      const sdk = client.getSdk(mesh.sdkRequesterFactory())
+      expect(await sdk.Nullifiers({ blockNumber: '1' })).toMatchObject({ nullifiers: [] })
+      expect(nullifierQueries).toBe(1)
+    } finally {
+      await mesh.destroy()
+    }
+  }, 20_000)
+
+  it('reopens a certified peer record through the offline Waku stack', async () => {
+    const load = (path: string) => import(pathToFileURL(join(modulesDirectory, path)).href)
+    const { createLightNode } = await load('@waku/sdk/dist/index.js')
+    const { generateKeyPair } = await load('@libp2p/crypto/dist/src/keys/index.js')
+    const { peerIdFromPrivateKey } = await load('@libp2p/peer-id/dist/src/index.js')
+    const { RecordEnvelope, PeerRecord } = await load('@libp2p/peer-record/dist/src/index.js')
+    const { multiaddr } = await load('@multiformats/multiaddr/dist/src/index.js')
+    const { MemoryDatastore } = await load('datastore-core/dist/src/memory.js')
+    const datastore = new MemoryDatastore()
+    const options = {
+      autoStart: false,
+      defaultBootstrap: false,
+      libp2p: { start: false, datastore, addresses: { listen: [] }, hideWebSocketInfo: true }
+    }
+    const fixtureKey = await generateKeyPair('Ed25519')
+    const peerId = peerIdFromPrivateKey(fixtureKey)
+    const address = multiaddr('/ip4/127.0.0.1/tcp/4100/ws')
+    const record = new PeerRecord({ peerId, multiaddrs: [address], seqNumber: 1n })
+    const bytes = (await RecordEnvelope.seal(record, fixtureKey)).marshal()
+    const first = await createLightNode(options)
+    expect(first.libp2p.status).toBe('stopped')
+    expect(await first.libp2p.peerStore.consumePeerRecord(bytes, peerId)).toBe(true)
+    const reopened = await createLightNode(options)
+    const saved = await reopened.libp2p.peerStore.get(peerId)
+    expect(saved.id.equals(peerId)).toBe(true)
+    expect(saved.addresses.map((entry: { multiaddr: { toString(): string }; isCertified: boolean }) =>
+      [entry.multiaddr.toString(), entry.isCertified]
+    )).toEqual([[address.toString(), true]])
+    expect(Buffer.from(saved.peerRecordEnvelope)).toEqual(Buffer.from(bytes))
   }, 20_000)
 
   it('loads the pinned Cookbook fee utility that its root barrel omits', async () => {

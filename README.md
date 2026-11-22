@@ -58,7 +58,7 @@ security vulnerabilities privately as described in
 
 ## Build from source
 
-On 64-bit Windows with Node.js and npm installed:
+On 64-bit Windows with native Node.js 22.15 or newer and npm installed:
 
 ```text
 npm ci
@@ -68,6 +68,11 @@ npm run build
 
 The root install also installs the separately pinned RAILGUN runtime required
 by the privacy features and their integrity checks.
+
+To package the Windows installer, stage the pinned Zcash sidecar first. Its
+build script supports a Windows GNU cross-build from Linux or WSL. Then set
+ARX_UPDATE_FEED_URL in the Windows environment and run npm run package:win:setup.
+The public Windows binaries use the GitHub Releases feed linked above.
 
 ## License and third-party material
 

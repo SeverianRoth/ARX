@@ -120,6 +120,8 @@ describe('Windows portable packaging foundation', () => {
       filter: [
         'railgun-runtime/package.json',
         'railgun-runtime/package-lock.json',
+        'railgun-runtime/.npmrc',
+        'railgun-runtime/vendor/**/*',
         'railgun-runtime/integrity.json',
         'railgun-runtime/node_modules/**/*'
       ]

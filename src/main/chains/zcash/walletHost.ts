@@ -61,11 +61,11 @@ const UINT64_MAX = 0xffff_ffff_ffff_ffffn
 // conservative Sapling boundary.
 const ZINGO_GENERATED_MAINNET_BIRTHDAY = 3_411_499
 const EXPECTED_PATCH_SHA256 =
-  '795313639f9abbb57368aeebb6132cb47882e88c70e07c007ddc7b19be067931'
+  '4530f3c830f3e68fb3752c105f39bf670760ab9c1a63333cc1bfc20a0976451d'
 const EXPECTED_SOURCE_SHA256 =
-  '241c97b64ae92a9a537d64c7bacdd951082d8d1b618bc5420e72ac176d6cd4a6'
+  '47f1ea42c425e2753138ee88f39b998ab48945815423ddf85a25d119c91047d0'
 const EXPECTED_EXECUTABLE_SHA256 =
-  '6084ae80f0dbaa7f99c30747d051e630f3ab9630186bd29573aea74da8df4763'
+  '74ea70eb025eb6667c9c4a297822074922b53cc7705b0f68a6b2af1ce44f9eeb'
 
 interface ZcashManifest {
   schemaVersion: 2
@@ -402,6 +402,7 @@ function mapNativeError(error: unknown, operation: string): ChainAdapterError {
     const publicMessages: Partial<Record<ChainErrorCode, string>> = {
       invalid_address: 'The Zcash address is invalid for this network',
       invalid_amount: 'The Zcash amount is invalid',
+      insufficient_balance: 'Not enough spendable ZEC to cover the amount and Zcash network fee. Use Max or enter a smaller amount.',
       network_blocked: 'Zcash network access was blocked by the proxy policy',
       unsupported: error.message,
       verification_failed: 'The Zcash native wallet rejected mismatched state',
@@ -1442,6 +1443,34 @@ export class ZcashWalletHost implements PrivacyWalletHost {
     }
   }
 
+  async estimateSend(
+    sessionId: string,
+    request: { to: string; amountAtomic: string; memo?: string; memoRecipient?: string }
+  ): Promise<{ feeAtomic: string; maximumAmountAtomic: string }> {
+    const session = this.#requireSession(sessionId)
+    const amountAtomic = requestedAtomic(request.amountAtomic, 'Zcash amount')
+    try {
+      return await session.runtime.run(async (runtime) => {
+        const result = exactRecord(
+          await runtime.call('estimate_send', {
+            to: request.to,
+            amount_atomic: amountAtomic,
+            memo: request.memo ?? null,
+            memo_to: request.memoRecipient ?? null
+          }, SEND_TIMEOUT_MS),
+          ['feeAtomic', 'maximumAmountAtomic'],
+          'send estimate'
+        )
+        return {
+          feeAtomic: atomic(result.feeAtomic, 'estimated transaction fee'),
+          maximumAmountAtomic: atomic(result.maximumAmountAtomic, 'maximum send amount')
+        }
+      })
+    } catch (error) {
+      throw mapNativeError(error, 'estimate')
+    }
+  }
+
   async prepareSend(
     sessionId: string,
     request: {
@@ -1648,7 +1677,7 @@ export class ZcashWalletHost implements PrivacyWalletHost {
 
   async prepareTransparentSend(
     sessionId: string,
-    request: { to: string; amountAtomic: string }
+    request: { to: string; amountAtomic: string; memo?: string }
   ): Promise<PrivacyWalletPreparedResult> {
     const amountAtomic = requestedAtomic(
       request.amountAtomic,
@@ -1656,7 +1685,7 @@ export class ZcashWalletHost implements PrivacyWalletHost {
     )
     return this.#preparePoolTransaction(sessionId, {
       method: 'prepare_transparent',
-      params: { to: request.to, amount_atomic: amountAtomic },
+      params: { to: request.to, amount_atomic: amountAtomic, ...(request.memo !== undefined ? { memo: request.memo } : {}) },
       label: 'transparent send',
       expectedAmount: amountAtomic,
       metadata: (runtime) => ({

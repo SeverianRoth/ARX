@@ -13,7 +13,7 @@ describe('Zcash pool-aware Swap navigation', () => {
     const swap = source('src/renderer/src/components/SwapPage.tsx')
 
     expect(wallet).toContain(
-      "onOpenSwap(asset.id === 'zec' ? 'zec-zcash' : undefined)"
+      "asset.id === 'zec' ? 'zec-zcash'"
     )
     expect(app).toContain(
       'initialFromAssetOptionId={swapInitialFromAssetOptionId ?? undefined}'
@@ -24,15 +24,9 @@ describe('Zcash pool-aware Swap navigation', () => {
     )
   })
 
-  it('does not advertise the unshielded pool as an executable Maya source', () => {
+  it('opens the transparent THORChain option from the unshielded Wallet pool', () => {
     const wallet = source('src/renderer/src/components/WalletDetail.tsx')
-
-    expect(wallet).toContain("asset.id === 'zec-unshielded'")
-    expect(wallet).toContain(
-      'Shield this ZEC first, then swap it from Zcash Shielded.'
-    )
-    expect(wallet).toContain(
-      'Shield this ZEC before swapping it through MayaChain'
-    )
+    expect(wallet.includes("asset.id === 'zec-unshielded' ? 'zec-unshielded-zcash'")).toBe(true)
+    expect(wallet.includes('Shield this ZEC first, then swap it from Zcash Shielded.')).toBe(false)
   })
 })

@@ -2427,27 +2427,23 @@ export function WalletDetail({
                 type="button"
                 data-wallet-action="swap"
                 aria-disabled={
-                  Boolean(customAsset) || asset.id === 'zec-unshielded'
+                  Boolean(customAsset)
                 }
                 title={
                   customAsset
                     ? 'Custom asset swaps are not connected yet'
-                    : asset.id === 'zec-unshielded'
-                      ? 'Shield this ZEC before swapping it through MayaChain'
-                      : undefined
+                    : undefined
                 }
                 onClick={() => {
                   if (customAsset) {
                     triggerToast('Custom asset swaps are not connected yet')
                     return
                   }
-                  if (asset.id === 'zec-unshielded') {
-                    triggerToast(
-                      'Shield this ZEC first, then swap it from Zcash Shielded.'
-                    )
-                    return
-                  }
-                  onOpenSwap(asset.id === 'zec' ? 'zec-zcash' : undefined)
+                  onOpenSwap(
+                    asset.id === 'zec' ? 'zec-zcash'
+                      : asset.id === 'zec-unshielded' ? 'zec-unshielded-zcash'
+                        : undefined
+                  )
                 }}
               >
                 Swap

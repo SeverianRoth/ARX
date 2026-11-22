@@ -288,6 +288,10 @@ describe('MayaChain Zcash destination handling', () => {
         available: true,
         address,
         zcashShieldedSwapAddress: vi.fn().mockResolvedValue(ZEC_SAPLING),
+        estimateZcashSend: vi.fn().mockResolvedValue({
+          feeAtomic: '25000',
+          maximumAmountAtomic: '1000000000'
+        }),
         zcashTransparentFallbackAddress: fallback
       } as unknown as SwapWalletAccess
       const adapter = new MayachainZcashRouteAdapter(

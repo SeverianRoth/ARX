@@ -73,7 +73,7 @@ const AUTO_LIQUIDITY_TOLERANCE_BPS = 50
 const SOURCE_GAS_FALLBACK = 200_000n
 
 interface ThresholdEvmRuntime {
-  inboundAddresses(): Promise<
+  inboundAddresses(sourceChain?: ThorchainAsset['chain']): Promise<
     readonly (readonly import('@xchainjs/xchain-thornode').InboundAddress[])[]
   >
 }
@@ -330,7 +330,7 @@ export class ThorchainEvmRouteAdapter implements CrossChainRouteAdapter {
           destinationAsset,
           keyMaterial
         })
-      : await this.#walletAccess.address(
+      : await this.#walletAccess.thorchainAddress(
           profile,
           destinationAsset.networkId,
           keyMaterial
@@ -795,7 +795,7 @@ export class ThorchainEvmRouteAdapter implements CrossChainRouteAdapter {
     internal: InternalThorchainQuote,
     provider: JsonRpcProvider
   ): Promise<void> {
-    const responses = await this.#runtime.inboundAddresses()
+    const responses = await this.#runtime.inboundAddresses(internal.sourceAsset.chain)
     const inbounds = responses.map((items) =>
       items.find(
         (item) => item.chain?.toUpperCase() === internal.sourceAsset.chain

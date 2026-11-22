@@ -2,7 +2,7 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-import { beforeAll, describe, expect, it } from 'vitest'
+import { beforeAll, describe, expect, it, vi } from 'vitest'
 
 import {
   THORCHAIN_ASSETS,
@@ -22,6 +22,9 @@ import {
 } from '../src/main/swap/thorchainValidation'
 import { EvmTransactionCoordinator } from '../src/main/wallet/evmTransactionCoordinator'
 import { PublicStateStore } from '../src/main/wallet/publicStateStore'
+import { deriveEvmAddress } from '../src/main/wallet/derivation'
+import type { SwapWalletAccess } from '../src/main/swap/swapWalletAccess'
+import * as evmCrossChainTransactions from '../src/main/swap/crossChainEvmTransactions'
 import type { WalletPublicProfile } from '../src/shared/wallet'
 import {
   ARX_PUBLIC_TREASURY_ADDRESSES,
@@ -141,7 +144,7 @@ describe.skipIf(process.env.ARX_THORCHAIN_LIVE !== '1')(
           destinationAsset: destination,
           amountThorAtomic: route.amountThorAtomic,
           destinationAddress,
-          ...(source.sourceKind === 'bitcoin' || source.sourceKind === 'utxo-product'
+          ...(source.sourceKind === 'bitcoin' || source.sourceKind === 'utxo-product' || source.sourceKind === 'zcash'
             ? {}
             : { refundAddress: sourceAddress }),
           liquidityToleranceBasisPoints: 50
@@ -210,6 +213,47 @@ describe.skipIf(process.env.ARX_THORCHAIN_LIVE !== '1')(
         await rm(directory, { recursive: true, force: true })
       }
     }, 90_000)
+
+    it('revalidates the BSC USDT to BTC product route up to the signing boundary', async () => {
+      const directory = await mkdtemp(join(tmpdir(), 'arx-thor-bsc-live-'))
+      const seed = Buffer.alloc(64, 42)
+      const profile = {
+        id: '222222222222222222222222',
+        evmAddress: deriveEvmAddress(seed)
+      } as WalletPublicProfile
+      const stop = new Error('Read-only test reached the signing boundary')
+      const sign = vi.spyOn(evmCrossChainTransactions, 'signEvmCrossChainBatch')
+        .mockRejectedValue(stop)
+      const submit = vi.spyOn(evmCrossChainTransactions, 'submitSignedEvmCrossChainOperation')
+        .mockRejectedValue(new Error('Read-only test must never submit'))
+      const revalidate = vi.spyOn(runtime, 'inboundAddresses')
+      const store = new PublicStateStore(join(directory, 'state.json'))
+      const persist = vi.spyOn(store, 'upsertCrossChainOperation')
+      const adapter = new ThorchainEvmRouteAdapter(
+        createLiveProxyTransport(), store, new EvmTransactionCoordinator(), runtime,
+        { thorchainAddress: async () => liveAddressForChain('BTC') } as unknown as SwapWalletAccess
+      )
+      try {
+        const quote = await adapter.quote(profile, {
+          fromAssetOptionId: 'usdt-bsc', toAssetOptionId: 'btc-bitcoin', amount: '10',
+          providerId: 'thorchain', slippage: { mode: 'auto', basisPoints: 50 }
+        })
+        expect(Number(quote.amountOut)).toBeGreaterThan(0)
+        expect(quote.preparedCommitment).toMatch(/^0x[a-f0-9]{64}$/u)
+        await expect(adapter.execute(profile, Buffer.from(seed), quote.id)).rejects.toThrow(stop)
+        expect(revalidate).toHaveBeenCalledWith('BSC')
+        // The ordinary RPC fallback can retry our deliberate pre-sign stop.
+        expect(sign).toHaveBeenCalled()
+        expect(revalidate.mock.calls.every(([chain]) => chain === 'BSC')).toBe(true)
+        expect(submit).not.toHaveBeenCalled()
+        expect(persist).not.toHaveBeenCalled()
+      } finally {
+        seed.fill(0)
+        adapter.dispose()
+        vi.restoreAllMocks()
+        await rm(directory, { recursive: true, force: true })
+      }
+    }, 180_000)
 
     it('quotes every currently available native and USDT route', async () => {
       const assets = THORCHAIN_ASSETS.filter(
@@ -299,7 +343,8 @@ describe.skipIf(process.env.ARX_THORCHAIN_LIVE !== '1')(
                   amountThorAtomic,
                   destinationAddress,
                   ...(source.sourceKind === 'bitcoin' ||
-                  source.sourceKind === 'utxo-product'
+                  source.sourceKind === 'utxo-product' ||
+                  source.sourceKind === 'zcash'
                     ? {}
                     : { refundAddress: sourceAddress }),
                   liquidityToleranceBasisPoints: 50
@@ -347,6 +392,7 @@ describe.skipIf(process.env.ARX_THORCHAIN_LIVE !== '1')(
           })
           expect(quote.expectedOutAtomic).toBeGreaterThan(0n)
           expect(quote.minimumOutAtomic).toBeGreaterThan(0n)
+          await runtime.inboundAddresses(source.chain)
           passed += 1
         } catch (error) {
           failures.push({

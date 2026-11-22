@@ -131,9 +131,47 @@ const SWAP_NATIVE_FEE_ASSETS = {
 >
 
 export function swapNativeFeeAsset(
-  nativeSymbol: SwapGasEstimate['nativeSymbol']
+  nativeSymbol: SwapGasEstimate['nativeSymbol'],
+  sourceOptionId?: string
 ): SwapNativeFeeAsset {
+  if (nativeSymbol === 'ZEC' && sourceOptionId === 'zec-unshielded-zcash') {
+    return { assetId: 'zec-unshielded', decimals: 8 }
+  }
   return SWAP_NATIVE_FEE_ASSETS[nativeSymbol]
+}
+
+/** Max reserves fees paid from this asset and honors a wallet-proven limit. */
+export function maximumSwapInputAmount(input: {
+  balance: number
+  assetDecimals: number
+  assetId: string
+  optionId: string
+  quote?: SwapQuote | null
+}): string {
+  const balanceText = roundedSwapFractionAmount({
+    balance: input.balance, fraction: 1, assetDecimals: input.assetDecimals
+  })
+  const balance = decimalToAtomic(balanceText, input.assetDecimals) ?? 0n
+  const quote = input.quote
+  let maximum = balance
+  if (quote?.fromAssetOptionId === input.optionId) {
+    const native = swapNativeFeeAsset(quote.gas.nativeSymbol, input.optionId)
+    const walletMaximum = decimalToAtomic(quote.maximumAmountIn, input.assetDecimals)
+    if (walletMaximum !== null) {
+      maximum = walletMaximum < balance ? walletMaximum : balance
+    } else if (native.assetId === input.assetId) {
+      const fee = decimalToAtomic(
+        quote.gas.totalFeeNative ?? quote.gas.networkFeeNative,
+        input.assetDecimals
+      ) ?? 0n
+      maximum = balance > fee ? balance - fee : 0n
+    }
+  }
+  const scale = 10n ** BigInt(input.assetDecimals)
+  return trimDecimal(
+    String(maximum / scale) + '.' +
+      (maximum % scale).toString().padStart(input.assetDecimals, '0')
+  )
 }
 
 function decimalToAtomic(value: string | undefined, decimals: number): bigint | null {

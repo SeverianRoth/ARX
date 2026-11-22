@@ -1,13 +1,35 @@
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 
+import { createElement } from 'react'
+import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
+
+import { WalletSecurity } from '../src/renderer/src/components/WalletSecurity'
+import { WalletUnlock } from '../src/renderer/src/components/WalletUnlock'
+import type { WalletRuntimeStatus } from '../src/shared/wallet'
 
 const root = process.cwd()
 const source = (path: string): string =>
   readFileSync(join(root, path), 'utf8')
 
 describe('shared 0zk Wallet presentation', () => {
+  it('renders password recovery from the lock screen and requests both backups only for Anonymous', () => {
+    const status: WalletRuntimeStatus = {
+      hasProfile: true, unlocked: false, storageMode: 'password',
+      passwordEnabled: true, requiresRecoveryMigration: false
+    }
+    const onReady = () => undefined
+    const unlock = renderToStaticMarkup(createElement(WalletUnlock, { status, onReady, onRecoverPassword: onReady }))
+    expect(unlock).toContain('Forgot password?')
+    const recovery = (anonymous: boolean) => renderToStaticMarkup(createElement(WalletSecurity, {
+      action: 'change-password', anonymous, status, onStatus: onReady, onClose: onReady
+    }))
+    expect(recovery(true)).toContain('Anonymous public recovery phrase')
+    expect(recovery(true)).toContain('0zk recovery phrase')
+    expect(recovery(false)).not.toContain('0zk recovery phrase')
+  })
+
   it('keeps privacy inside Wallet and removes the top-level Private Transfer tab', () => {
     const app = source('src/renderer/src/App.tsx')
     const navigation = source('src/renderer/src/components/TopNavigation.tsx')

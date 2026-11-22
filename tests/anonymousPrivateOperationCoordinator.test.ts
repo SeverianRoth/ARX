@@ -332,6 +332,29 @@ function harness(options: {
 }
 
 describe('Anonymous private-operation coordinator', () => {
+  it('binds pending reviews and operation history to their creating channel and profile', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'arx-private-origin-'))
+    directories.push(directory)
+    const setup = harness({ directory, kind: 'usdt', broadcast: vi.fn(), receipt: vi.fn() })
+    try {
+      const request = { kind: 'usdt', netOutput: '1' } as const
+      const desktop = await setup.coordinator.previewUnshield(request)
+      const bridge = await setup.coordinator.previewUnshield(request, 'agent-bridge')
+      const operations = (profile: 'main' | 'anonymous', origin: 'desktop' | 'agent-bridge') =>
+        setup.coordinator.listOperations(profile, origin).then((items) => items.map((item) => item.id))
+      expect(await operations('anonymous', 'agent-bridge')).toEqual([bridge.id])
+      expect(await operations('anonymous', 'desktop')).toEqual([desktop.id])
+      expect(await operations('main', 'desktop')).toEqual([])
+      await expect(setup.coordinator.authorize(desktop.id, 'anonymous', 'agent-bridge')).rejects.toThrow()
+      await expect(setup.coordinator.authorize(bridge.id, 'anonymous', 'desktop')).rejects.toThrow()
+      await expect(setup.coordinator.authorize(desktop.id, 'main', 'desktop')).rejects.toThrow()
+      expect(setup.prepareUnshield).not.toHaveBeenCalled()
+    } finally {
+      await setup.coordinator.dispose()
+      setup.entropy.fill(0)
+    }
+  })
+
   it('retries only transient post-broadcast observation failures', () => {
     expect(
       isRetryablePrivateObservationError(

@@ -686,6 +686,19 @@ export const swapAssets: SwapAssetOption[] = [
     decimals: 8,
     balance: 0,
     price: 0
+  },
+  {
+    id: 'zec-unshielded-zcash',
+    assetId: 'zec-unshielded',
+    symbol: 'ZEC',
+    name: 'Zcash Unshielded',
+    networkId: 'zcash-mainnet',
+    networkName: 'Zcash Unshielded',
+    networkTicker: 'ZEC',
+    networkColor: '#f4b728',
+    decimals: 8,
+    balance: 0,
+    price: 0
   }
 ]
 

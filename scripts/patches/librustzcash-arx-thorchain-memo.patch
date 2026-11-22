@@ -1,0 +1,136 @@
+diff --git a/src/data_api/wallet.rs b/src/data_api/wallet.rs
+index f31296e..d0142b1 100644
+--- a/src/data_api/wallet.rs
++++ b/src/data_api/wallet.rs
+@@ -34,6 +34,8 @@ to a wallet-internal shielded address, as described in [ZIP 316](https://zips.z.
+ //! [`TransactionRequest`]: crate::zip321::TransactionRequest
+ //! [`propose_transfer`]: crate::data_api::wallet::propose_transfer
+ 
++mod arx_thorchain;
++
+ use nonempty::NonEmpty;
+ use rand_core::OsRng;
+ use std::{
+@@ -2062,9 +2064,19 @@ where
+             .collect();
+ 
+         if !transparent_change_outputs.is_empty() {
+-            let addresses_and_metadata = wallet_db
+-                .reserve_next_n_internal_addresses(account_id, transparent_change_outputs.len())
+-                .map_err(Error::DataSource)?;
++            let addresses_and_metadata = if arx_thorchain::memo(proposal_step.transaction_request())
++                .map_err(|_| Error::ProposalNotSupported)?.is_some() {
++                // THORChain identifies refunds using VIN0 and requires change
++                // to that same address. Retain upstream's change tracking.
++                let source = proposal_step.transparent_inputs().first()
++                    .ok_or(Error::ProposalNotSupported)?.recipient_address();
++                let metadata = transparent_input_addresses.get(source)
++                    .ok_or(Error::ProposalNotSupported)?.clone();
++                vec![(*source, metadata); transparent_change_outputs.len()]
++            } else {
++                wallet_db.reserve_next_n_internal_addresses(account_id, transparent_change_outputs.len())
++                    .map_err(Error::DataSource)?
++            };
+             assert_eq!(
+                 addresses_and_metadata.len(),
+                 transparent_change_outputs.len()
+@@ -2088,6 +2100,22 @@ where
+         }
+     }
+ 
++    if let Some(memo) = arx_thorchain::memo(proposal_step.transaction_request())
++        .map_err(|_| Error::ProposalNotSupported)? {
++        if proposal_step.transparent_inputs().is_empty()
++            || proposal_step.shielded_inputs().is_some()
++            || !proposal_step.prior_step_inputs().is_empty()
++            || proposal_step.balance().proposed_change().iter().any(|change|
++                change.output_pool() != PoolType::Transparent || change.is_ephemeral())
++            || builder.transparent_outputs().len() > 2
++        {
++            return Err(Error::ProposalNotSupported);
++        }
++        // Append after the vault payment and optional change, preserving all
++        // upstream payment/change indices and ZIP-317's exact fee calculation.
++        builder.add_transparent_null_data_output(memo.as_bytes())?;
++    }
++
+     Ok(BuildState {
+         #[cfg(feature = "transparent-inputs")]
+         step_index,
+diff --git a/src/data_api/wallet/arx_thorchain.rs b/src/data_api/wallet/arx_thorchain.rs
+new file mode 100644
+index 0000000..aeb67bc
+--- /dev/null
++++ b/src/data_api/wallet/arx_thorchain.rs
+@@ -0,0 +1,51 @@
++//! ARX's narrow THORChain deposit adapter. All fee selection, transaction
++//! construction and signing remain with librustzcash.
++use zip321::TransactionRequest;
++
++pub(super) const MEMO_PARAMETER: &str = "arx-thorchain-memo";
++
++pub(super) fn memo(request: &TransactionRequest) -> Result<Option<&str>, ()> {
++    let memos: Vec<_> = request.payments().values().flat_map(|payment|
++        payment.other_params().iter().filter_map(|(key, value)|
++            (key == MEMO_PARAMETER).then_some(value.as_str())
++        )
++    ).collect();
++    match memos.as_slice() {
++        [] => Ok(None),
++        [memo] if request.payments().len() == 1
++            && memo.starts_with("=:") && memo.len() <= 80
++            && memo.bytes().all(|byte| (0x20..=0x7e).contains(&byte)) => Ok(Some(memo)),
++        _ => Err(()),
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use zcash_protocol::value::Zatoshis;
++    use zip321::Payment;
++
++    fn request(memo: &str) -> TransactionRequest {
++        let address = zcash_address::ZcashAddress::try_from_encoded(
++            "t1NykFgYjkSuTRr5hAFs1P27hBrETjHnVeP"
++        ).unwrap();
++        TransactionRequest::new(vec![Payment::new(address,
++            Some(Zatoshis::const_from_u64(500_000)), None, None, None,
++            vec![(MEMO_PARAMETER.to_owned(), memo.to_owned())]).unwrap()]).unwrap()
++    }
++
++    #[test]
++    fn memo_limits_and_canonical_null_output() {
++        let data = "=:b:bc1qexample:1234/1/0";
++        assert_eq!(memo(&request(data)), Ok(Some(data)));
++        assert!(memo(&request(&format!("=:{}", "x".repeat(79)))).is_err());
++        assert!(memo(&request("=:b:recipient:0\n")).is_err());
++        let mut builder = transparent::builder::TransparentBuilder::empty();
++        builder.add_null_data_output(data.as_bytes()).unwrap();
++        let output = &builder.outputs()[0];
++        assert_eq!(output.value(), Zatoshis::ZERO);
++        let mut expected = vec![0x6a, data.len() as u8];
++        expected.extend_from_slice(data.as_bytes());
++        assert_eq!(output.script_pubkey().0.0, expected);
++    }
++}
+diff --git a/src/data_api/wallet/input_selection.rs b/src/data_api/wallet/input_selection.rs
+index 01a5be2..3ef0407 100644
+--- a/src/data_api/wallet/input_selection.rs
++++ b/src/data_api/wallet/input_selection.rs
+@@ -830,6 +830,15 @@ impl<DbT: InputSource> InputSelector for GreedyInputSelector<DbT> {
+         let _ = orchard_supported;
+ 
+         let mut transparent_outputs = vec![];
++        if let Some(memo) = super::arx_thorchain::memo(&transaction_request)
++            .map_err(|_| InputSelectorError::Proposal(ProposalError::PaymentPoolsMismatch))? {
++            let mut builder = transparent::builder::TransparentBuilder::empty();
++            builder.add_null_data_output(memo.as_bytes())
++                .map_err(|_| InputSelectorError::Proposal(ProposalError::PaymentPoolsMismatch))?;
++            // Include the very same official output encoding during upstream
++            // fee and coin selection, rather than guessing an extra fee.
++            transparent_outputs.extend_from_slice(builder.outputs());
++        }
+         let mut sapling_outputs = vec![];
+         #[cfg(feature = "orchard")]
+         let mut orchard_outputs = vec![];

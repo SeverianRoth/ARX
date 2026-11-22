@@ -25,4 +25,7 @@ zip32.workspace = true
 zeroize = "1.8"
 
 [dev-dependencies]
+zingolib = { path = "../zingolib", features = ["arx-socks5-indexer", "testutils"] }
 bip0039.workspace = true
+zcash_primitives.workspace = true
+zcash_transparent.workspace = true

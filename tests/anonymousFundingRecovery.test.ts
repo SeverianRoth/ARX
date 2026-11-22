@@ -260,7 +260,7 @@ describe('Anonymous funding restart recovery', () => {
       sourceAsset: 'usdt',
       sourceAmount: '10'
     })
-    await first.authorize(preview.id)
+    await first.authorize(preview.id, 'agent', 'funded-test')
     await waitForStage(first, 'poi-standby')
     await first.dispose()
 

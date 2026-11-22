@@ -10,6 +10,7 @@ import { mergeKnownMayachainZcashHistory } from '../src/main/wallet/publicStateS
 
 const DESTINATION_TXID = 'ab'.repeat(32)
 const SHIELD_TXID = 'cd'.repeat(32)
+const SPEND_TXID = 'ef'.repeat(32)
 
 function operation(): UnifiedCrossChainSwapOperation {
   return {
@@ -85,6 +86,42 @@ function snapshot(input: {
           }
         ],
     market: [{ assetId: 'zec', priceUsd: 50 }]
+  }
+}
+
+function shieldedPayout(): UnifiedCrossChainSwapOperation {
+  return {
+    ...operation(),
+    zcashDestinationShielding: {
+      kind: 'zcash-ironwood-shield',
+      transparentAddress: operation().destinationAddress,
+      status: 'confirmed',
+      transactionId: SHIELD_TXID,
+      amountAtomic: '1067433',
+      feeAtomic: '15000',
+      updatedAt: '2026-08-08T14:10:00.000Z'
+    }
+  }
+}
+
+function zcashSourceSwap(): UnifiedCrossChainSwapOperation {
+  return {
+    ...operation(),
+    id: '019fc123-2222-7222-8222-222222222222',
+    status: 'settling',
+    sourceNetworkId: 'zcash-mainnet',
+    destinationNetworkId: 'bitcoin-taproot',
+    fromAssetOptionId: 'zec-zcash',
+    toAssetOptionId: 'btc-bitcoin',
+    sourceTransaction: {
+      format: 'chain-native-reference',
+      txHash: SPEND_TXID,
+      rawTransaction: 'e30='
+    },
+    createdAt: '2026-08-08T14:20:00.000Z',
+    updatedAt: '2026-08-08T14:20:00.000Z',
+    completedAt: undefined,
+    destinationTxHash: undefined
   }
 }
 
@@ -199,5 +236,70 @@ describe('MayaChain Zcash payout presentation', () => {
     expect(
       merged.networks.find((network) => network.assetId === 'zec')?.balance
     ).toBe('0.002')
+  })
+
+  it('uses the native balance when a balance-only snapshot already observes the receipt', () => {
+    const merged = mergeKnownMayachainZcashPayouts(
+      snapshot({ balance: '0.002', activityTxid: SHIELD_TXID }),
+      [shieldedPayout()],
+      false
+    )
+    expect(merged.networks.find((network) => network.assetId === 'zec')?.balance)
+      .toBe('0.002')
+  })
+
+  it('does not resurrect a payout when the native SDK reports a later spend but omits the old receipt', () => {
+    const native = snapshot({ balance: '0', complete: true, activityTxid: SPEND_TXID })
+    native.networks[0].activity[0] = {
+      id: `${SPEND_TXID}:shielded`, txid: SPEND_TXID,
+      direction: 'sent', amount: '0.01052433',
+      counterparty: 'MayaChain', timestamp: '2026-08-08T14:20:00.000Z',
+      status: 'confirmed'
+    }
+    const merged = mergeKnownMayachainZcashPayouts(native, [shieldedPayout()], true)
+    const zcash = merged.networks.find((network) => network.assetId === 'zec')!
+    expect(zcash.balance).toBe('0')
+    expect(zcash.activity).toEqual(expect.arrayContaining([
+      expect.objectContaining({ txid: SHIELD_TXID, direction: 'received' }),
+      expect.objectContaining({ txid: SPEND_TXID, direction: 'sent' })
+    ]))
+    expect(zcash.error).toBe('native scan is still catching up')
+  })
+
+  it('retires the old credit for an acknowledged source swap during balance-only refresh', () => {
+    const merged = mergeKnownMayachainZcashPayouts(
+      snapshot({ balance: '0' }), [shieldedPayout(), zcashSourceSwap()], false
+    )
+    expect(merged.networks.find((network) => network.assetId === 'zec')?.balance)
+      .toBe('0')
+  })
+
+  it('keeps the credit when a later source is only signed or belongs to another chain', () => {
+    for (const source of [
+      { ...zcashSourceSwap(), status: 'source-signed' as const },
+      { ...zcashSourceSwap(), sourceNetworkId: 'ethereum' as const }
+    ]) {
+      const merged = mergeKnownMayachainZcashPayouts(
+        snapshot(), [shieldedPayout(), source], false
+      )
+      expect(merged.networks.find((network) => network.assetId === 'zec')?.balance)
+        .toBe('0.01067433')
+    }
+  })
+
+  it('still presents a new payout received after the earlier ZEC spend', () => {
+    const newer = shieldedPayout()
+    newer.id = '019fc123-3333-7333-8333-333333333333'
+    newer.zcashDestinationShielding = {
+      ...newer.zcashDestinationShielding!,
+      transactionId: 'aa'.repeat(32),
+      amountAtomic: '2000000',
+      updatedAt: '2026-08-08T14:30:00.000Z'
+    }
+    const merged = mergeKnownMayachainZcashPayouts(
+      snapshot(), [shieldedPayout(), zcashSourceSwap(), newer], false
+    )
+    expect(merged.networks.find((network) => network.assetId === 'zec')?.balance)
+      .toBe('0.02')
   })
 })

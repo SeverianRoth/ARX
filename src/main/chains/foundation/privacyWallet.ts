@@ -104,6 +104,11 @@ export interface PrivacyWalletPreparedResult {
   metadata?: JsonObject
 }
 
+export interface PrivacyWalletSendEstimate {
+  feeAtomic: string
+  maximumAmountAtomic: string
+}
+
 export interface PrivacyWalletFinalizedResult {
   encoded: Uint8Array
   format: string
@@ -151,6 +156,10 @@ export interface PrivacyWalletHost {
       memoRecipient?: string
     }
   ): Promise<PrivacyWalletPreparedResult>
+  estimateSend?(
+    sessionId: string,
+    request: { to: string; amountAtomic: string; memo?: string; memoRecipient?: string }
+  ): Promise<PrivacyWalletSendEstimate>
   prepareShield?(
     sessionId: string
   ): Promise<PrivacyWalletPreparedResult>
@@ -159,6 +168,7 @@ export interface PrivacyWalletHost {
     request: {
       to: string
       amountAtomic: string
+      memo?: string
     }
   ): Promise<PrivacyWalletPreparedResult>
   prepareUnshield?(
@@ -223,7 +233,7 @@ export interface PrivacyWalletAdapterBridge {
   prepareShield(leaseId: string): Promise<PrivacyWalletPreparedResult>
   prepareTransparentSend(
     leaseId: string,
-    request: { to: string; amountAtomic: string }
+    request: { to: string; amountAtomic: string; memo?: string }
   ): Promise<PrivacyWalletPreparedResult>
   prepareUnshield(leaseId: string): Promise<PrivacyWalletPreparedResult>
   broadcast(
@@ -508,7 +518,7 @@ export class PrivacyWalletBridge {
       },
       prepareTransparentSend(
         leaseId: string,
-        request: { to: string; amountAtomic: string }
+        request: { to: string; amountAtomic: string; memo?: string }
       ) {
         return bridge.prepareTransparentSend(leaseId, request)
       },
@@ -741,6 +751,33 @@ export class PrivacyWalletBridge {
     }
   }
 
+  async estimateSend(
+    leaseId: string,
+    request: { to: string; amountAtomic: string; memo?: string; memoRecipient?: string }
+  ): Promise<PrivacyWalletSendEstimate> {
+    assertAtomic(request.amountAtomic, 'Privacy wallet send amount')
+    if (
+      request.amountAtomic === '0' ||
+      typeof request.to !== 'string' || !request.to.trim() || request.to.length > 512 ||
+      (request.memo !== undefined && (typeof request.memo !== 'string' || request.memo.length > 512)) ||
+      (request.memoRecipient !== undefined &&
+        (typeof request.memoRecipient !== 'string' || !request.memoRecipient.trim() || request.memoRecipient.length > 512))
+    ) {
+      throw new ChainAdapterError('invalid_request', 'Privacy wallet fee request is invalid')
+    }
+    const lease = this.#requireLease(leaseId)
+    if (!lease.host.estimateSend) {
+      throw new ChainAdapterError('unsupported', 'This privacy wallet cannot estimate send fees')
+    }
+    const result = await lease.host.estimateSend(lease.session.sessionId, request)
+    assertAtomic(result.feeAtomic, 'Privacy wallet estimated fee')
+    assertAtomic(result.maximumAmountAtomic, 'Privacy wallet maximum send amount')
+    if (result.feeAtomic === '0') {
+      throw new ChainAdapterError('verification_failed', 'The privacy wallet returned a zero send fee')
+    }
+    return { ...result }
+  }
+
   async prepareSend(
     leaseId: string,
     request: {
@@ -829,7 +866,7 @@ export class PrivacyWalletBridge {
 
   async prepareTransparentSend(
     leaseId: string,
-    request: { to: string; amountAtomic: string }
+    request: { to: string; amountAtomic: string; memo?: string }
   ): Promise<PrivacyWalletPreparedResult> {
     if (
       typeof request.to !== 'string' ||

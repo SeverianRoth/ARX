@@ -320,11 +320,13 @@ const ACTION_COPY: Record<
 
 export function WalletSecurity({
   action,
+  anonymous,
   status,
   onStatus,
   onClose
 }: {
   action: HeaderSecurityAction
+  anonymous: boolean
   status: WalletRuntimeStatus
   onStatus: (status: WalletRuntimeStatus) => void
   onClose: () => void
@@ -333,7 +335,8 @@ export function WalletSecurity({
   const [newPassword, setNewPassword] = useState('')
   const [confirmation, setConfirmation] = useState('')
   const [recoveryPhrase, setRecoveryPhrase] = useState('')
-  const [recoveryMode, setRecoveryMode] = useState(false)
+  const [privacyRecoveryPhrase, setPrivacyRecoveryPhrase] = useState('')
+  const [recoveryMode, setRecoveryMode] = useState(!status.unlocked && action === 'change-password')
   const [showPasswords, setShowPasswords] = useState(false)
   const [mnemonic, setMnemonic] = useState<string | null>(null)
   const [replacementConfirmed, setReplacementConfirmed] = useState(false)
@@ -398,7 +401,8 @@ export function WalletSecurity({
       const authorization = recoveryMode
         ? ({
             method: 'recovery',
-            recoveryPhrase
+            recoveryPhrase,
+            ...(anonymous ? { privacyRecoveryPhrase } : {})
           } as const)
         : ({
             method: 'password',
@@ -433,7 +437,7 @@ export function WalletSecurity({
             ? Array.from(newPassword).length >=
                 WALLET_PASSWORD_MINIMUM_CHARACTERS && confirmation.length > 0
             : (recoveryMode
-                ? recoveryPhrase.trim().length > 0
+                ? recoveryPhrase.trim().length > 0 && (!anonymous || privacyRecoveryPhrase.trim().length > 0)
                 : currentPassword.length > 0) &&
               (!needsNewPassword ||
                 (Array.from(newPassword).length >=
@@ -597,8 +601,9 @@ export function WalletSecurity({
             {(action === 'change-password' ||
               action === 'disable-password') &&
               recoveryMode && (
+                <>
                 <Field>
-                  Recovery phrase
+                  {anonymous ? 'Anonymous public recovery phrase' : 'Recovery phrase'}
                   <Textarea
                     autoFocus
                     value={recoveryPhrase}
@@ -608,6 +613,19 @@ export function WalletSecurity({
                     onChange={(event) => setRecoveryPhrase(event.target.value)}
                   />
                 </Field>
+                {anonymous && (
+                  <Field>
+                    0zk recovery phrase
+                    <Textarea
+                      value={privacyRecoveryPhrase}
+                      spellCheck={false}
+                      autoCapitalize="none"
+                      autoCorrect="off"
+                      onChange={(event) => setPrivacyRecoveryPhrase(event.target.value)}
+                    />
+                  </Field>
+                )}
+                </>
               )}
 
             {needsNewPassword && (
@@ -658,6 +676,7 @@ export function WalletSecurity({
                   setError(null)
                   setCurrentPassword('')
                   setRecoveryPhrase('')
+                  setPrivacyRecoveryPhrase('')
                   setRecoveryMode((enabled) => !enabled)
                 }}
               >

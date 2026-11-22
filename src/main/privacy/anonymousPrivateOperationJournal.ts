@@ -15,6 +15,7 @@ import type { RailgunPrivateSwapRoutePlan } from './railgunPrivateSwap'
 import {
   deriveRailgunKeys,
   readEncryptedRailgunJSON,
+  withRailgunFileMutation,
   writeEncryptedRailgunJSON
 } from './railgunStorage'
 
@@ -38,7 +39,10 @@ const NEXT_STAGE: Readonly<
   ]
 })
 
+export type PrivateReviewOrigin = 'desktop' | 'agent-bridge'
+
 export interface AnonymousPrivateOperationRecord {
+  readonly reviewOrigin?: PrivateReviewOrigin
   readonly version: 1
   readonly operation: AnonymousPrivateOperation
   readonly baselineUsdtSpendableAtomic: string
@@ -259,6 +263,9 @@ function validateRecord(value: unknown): AnonymousPrivateOperationRecord {
     throw new Error('Encrypted private-operation record is invalid')
   }
   const record = value as AnonymousPrivateOperationRecord
+  if (record.reviewOrigin !== undefined && !['desktop', 'agent-bridge'].includes(record.reviewOrigin)) {
+    throw new Error('Encrypted private-operation origin is invalid')
+  }
   const operation = validateOperation(record.operation)
   nonnegative(record.baselineUsdtSpendableAtomic, 'Baseline private USDT')
   nonnegative(record.baselineWethSpendableAtomic, 'Baseline private WETH')
@@ -381,7 +388,6 @@ function validateRecord(value: unknown): AnonymousPrivateOperationRecord {
 export class AnonymousPrivateOperationJournal {
   readonly #filePath: string
   readonly #profileId: string
-  #queue: Promise<void> = Promise.resolve()
 
   constructor(railgunDirectory: string, profileId: string) {
     this.#filePath = join(railgunDirectory, 'private-operations.json.enc')
@@ -434,6 +440,15 @@ export class AnonymousPrivateOperationJournal {
         (record) => record.operation.id === operationId
       )
       if (!current) throw new Error('Private operation was not found')
+      if (stage === 'authorized' && current.operation.stage === 'reviewed' &&
+        Date.parse(current.operation.preview.expiresAt) <= Date.now() + 40_000) {
+        throw new Error('Private operation review expired; request a fresh quote')
+      }
+      if (stage === 'authorized' && stored.records.some(({ operation }) =>
+        operation.id !== operationId && !['reviewed', 'confirmed', 'failed'].includes(operation.stage)
+      )) {
+        throw new Error('Another Anonymous private operation is still active')
+      }
       if (!NEXT_STAGE[current.operation.stage].includes(stage)) {
         throw new Error(
           `Private operation cannot transition from ${current.operation.stage} to ${stage}`
@@ -511,20 +526,10 @@ export class AnonymousPrivateOperationJournal {
     entropy: Uint8Array,
     mutation: (stored: StoredPrivateOperations) => StoredPrivateOperations
   ): Promise<void> {
-    const entropyCopy = Uint8Array.from(entropy)
-    const operation = this.#queue.then(async () => {
-      const stored = await this.#load(entropyCopy)
-      await this.#write(entropyCopy, mutation(stored))
+    await withRailgunFileMutation(this.#filePath, entropy, async (copy) => {
+      const stored = await this.#load(copy)
+      await this.#write(copy, mutation(stored))
     })
-    this.#queue = operation.then(
-      () => undefined,
-      () => undefined
-    )
-    try {
-      await operation
-    } finally {
-      entropyCopy.fill(0)
-    }
   }
 
   async #load(entropy: Uint8Array): Promise<StoredPrivateOperations> {

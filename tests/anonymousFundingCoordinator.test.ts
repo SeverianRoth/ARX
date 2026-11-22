@@ -352,6 +352,10 @@ describe('one-button Anonymous funding coordinator', () => {
       anonymousDataDirectory: join(directory, 'anonymous')
     })
     try {
+      const userReview = await coordinator.previewUser('agent', { sourceAsset: 'usdt', sourceAmount: '10' })
+      await expect(coordinator.authorize(userReview.id, 'agent', 'funded-test')).rejects.toThrow(/scope/)
+      expect((await coordinator.listOperations()).find((item) => item.id === userReview.id)?.stage).toBe('reviewed')
+      expect(provider.broadcastTransaction).not.toHaveBeenCalled()
       const preview = await coordinator.previewFundedTest({
         sourceAsset: 'usdt',
         sourceAmount: '10'
@@ -363,9 +367,12 @@ describe('one-button Anonymous funding coordinator', () => {
         successfulTerminalAsset: '0zk-usdt',
         automaticUnshield: false
       })
-      await coordinator.authorize(preview.id)
+      await expect(coordinator.authorize(preview.id, 'agent', 'user')).rejects.toThrow(/scope/)
+      expect((await coordinator.listOperations()).find((item) => item.id === preview.id)?.stage).toBe('reviewed')
+      expect(provider.broadcastTransaction).not.toHaveBeenCalled()
+      await coordinator.authorize(preview.id, 'agent', 'funded-test')
       await coordinator.waitForRun(preview.id)
-      await expect(coordinator.listOperations()).resolves.toMatchObject([
+      expect((await coordinator.listOperations()).filter((item) => item.id === preview.id)).toMatchObject([
         {
           sourceProfile: 'agent',
           destinationProfile: 'anonymous',
@@ -557,7 +564,7 @@ describe('one-button Anonymous funding coordinator', () => {
       expect(anonymousService.prepareShield).toHaveBeenCalledWith(
         expect.objectContaining({ deferGasEstimateUntilExecutable: true })
       )
-      await coordinator.authorize(preview.id)
+      await coordinator.authorize(preview.id, 'agent', 'funded-test')
       await coordinator.waitForRun(preview.id)
       const [failedOperation] = await coordinator.listOperations()
       expect(failedOperation).toMatchObject({
@@ -570,7 +577,9 @@ describe('one-button Anonymous funding coordinator', () => {
       })
       expect(failedOperation.publicSwapHash).toBeUndefined()
 
-      await coordinator.authorize(preview.id, 'agent')
+      await expect(coordinator.authorize(preview.id, 'agent', 'user')).rejects.toThrow(/scope/)
+      expect((await coordinator.listOperations())[0].stage).toBe('failed')
+      await coordinator.authorize(preview.id, 'agent', 'funded-test')
       await coordinator.waitForRun(preview.id)
       await expect(coordinator.listOperations()).resolves.toMatchObject([{
         id: preview.id,
@@ -745,7 +754,7 @@ describe('one-button Anonymous funding coordinator', () => {
         automaticUnshield: false
       })
       expect(preview.stages).toContain('Wrap native ETH to WETH')
-      await coordinator.authorize(preview.id, 'main')
+      await coordinator.authorize(preview.id, 'main', 'user')
       await coordinator.waitForRun(preview.id)
       await expect(coordinator.listOperations()).resolves.toMatchObject([{
         id: preview.id,

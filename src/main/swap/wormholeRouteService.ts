@@ -198,7 +198,7 @@ const mayanExplorerSwapSchema = z
     refundTxHash: z.string().min(32).max(160).nullable().optional(),
     orderHash: z.string().min(1).max(160).nullable().optional(),
     toAmount: z
-      .union([z.string(), z.number(), z.record(z.unknown())])
+      .union([z.string(), z.number(), z.record(z.string(), z.unknown())])
       .nullable()
       .optional(),
     toAmount64: z.string().regex(/^\d+$/u).nullable().optional(),

@@ -1,0 +1,8 @@
+{
+  "name": "@arx/node-crypto",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Use the host Node.js crypto module for the wallet runtime",
+  "main": "index.cjs",
+  "license": "UNLICENSED"
+}

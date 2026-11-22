@@ -56,6 +56,30 @@ describe('wallet IPC authorization boundary', () => {
     electron.openExternal.mockReset()
   })
 
+  it('attributes a delayed Main refresh to its initiating profile after switching to Agent', async () => {
+    let active: 'main' | 'agent' = 'main'
+    const snapshot = { updatedAt: new Date().toISOString(), networks: [], market: [] }
+    let finish!: () => void
+    const pending = new Promise<void>((resolve) => { finish = resolve })
+    const main = engineWith({
+      getStatus: async () => { await pending; return { profile: { id: 'main-id' } } },
+      refreshPortfolio: async () => { await pending; return snapshot },
+      getSwapHistory: async () => []
+    })
+    const observeWalletSnapshot = vi.fn(async () => undefined)
+    registerWalletIpc({
+      getActiveEngine: () => main, getActiveProfileKind: () => active
+    } as unknown as WalletProfileManager, {
+      observeWalletSnapshot, observeSwapHistory: vi.fn(async () => undefined)
+    } as unknown as NonNullable<Parameters<typeof registerWalletIpc>[1]>)
+    const request = handler(ARX_IPC.walletRefreshPortfolio)(EVENT, {})
+    active = 'agent'
+    finish()
+    await request
+    expect(observeWalletSnapshot).toHaveBeenCalledWith(
+      { kind: 'main', id: 'main-id' }, snapshot, { historyRequested: true })
+  })
+
   it('uses the styled ARX review as the only transaction confirmation surface', async () => {
     const confirmTransaction = vi.fn(async () => ({ txid: `0x${'ab'.repeat(32)}` }))
     const getTransactionAuthorization = vi.fn(() => ({

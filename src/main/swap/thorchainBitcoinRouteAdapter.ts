@@ -125,7 +125,7 @@ function memoFromTransaction(transaction: Transaction, label: string): string {
 }
 
 interface ThresholdBitcoinRuntime {
-  inboundAddresses(): Promise<
+  inboundAddresses(sourceChain?: ThorchainAsset['chain']): Promise<
     readonly (readonly import('@xchainjs/xchain-thornode').InboundAddress[])[]
   >
 }
@@ -307,7 +307,7 @@ export class ThorchainBitcoinRouteAdapter implements CrossChainRouteAdapter {
         `${this.#configuration.label} does not support this Bitcoin-source route`
       )
     }
-    const sourceAddress = await this.#walletAccess.address(
+    const sourceAddress = await this.#walletAccess.thorchainAddress(
       profile,
       sourceAsset.networkId,
       keyMaterial
@@ -318,7 +318,7 @@ export class ThorchainBitcoinRouteAdapter implements CrossChainRouteAdapter {
           destinationAsset,
           keyMaterial
         })
-      : await this.#walletAccess.address(
+      : await this.#walletAccess.thorchainAddress(
           profile,
           destinationAsset.networkId,
           keyMaterial
@@ -659,7 +659,7 @@ export class ThorchainBitcoinRouteAdapter implements CrossChainRouteAdapter {
   async #validateLiveVault(
     internal: InternalThorchainBitcoinQuote
   ): Promise<void> {
-    const responses = await this.#runtime.inboundAddresses()
+    const responses = await this.#runtime.inboundAddresses('BTC')
     const inbounds = responses.map((items) =>
       items.find((item) => item.chain?.toUpperCase() === 'BTC')
     )

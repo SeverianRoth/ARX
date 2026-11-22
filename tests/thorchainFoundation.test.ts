@@ -51,6 +51,50 @@ const ROUTER = '0x3333333333333333333333333333333333333333'
 const BTC_DESTINATION = '1BoatSLRHtKNngkdXEeobR76b53LETtpyT'
 const NOW = 1_785_864_000_000
 
+function verifierFetch(
+  result: Record<string, unknown>,
+  format: 'json' | 'sse' = 'json'
+) {
+  return vi.fn(async (_url: string, init?: RequestInit) => {
+    if (init?.method === 'GET') return new Response(null, { status: 405 })
+    const request = JSON.parse(String(init?.body))
+    if (request.method === 'notifications/initialized') {
+      return new Response(null, { status: 202 })
+    }
+    const message = JSON.stringify({
+      jsonrpc: '2.0',
+      id: request.id,
+      result:
+        request.method === 'initialize'
+          ? {
+              protocolVersion: request.params.protocolVersion,
+              capabilities: { tools: {} },
+              serverInfo: { name: 'thorchain-mcp', version: '1.1.0' }
+            }
+          : { content: [], ...result }
+    })
+    return new Response(
+      format === 'sse' ? `event: message\ndata: ${message}\n\n` : message,
+      {
+        headers: {
+          'content-type':
+            format === 'sse' ? 'text/event-stream' : 'application/json'
+        }
+      }
+    )
+  })
+}
+
+function verifiedQuote(primary = snapshot('https://primary.example')) {
+  return {
+    inbound_address: primary.quote.inbound_address,
+    router: primary.quote.router,
+    expiry: primary.quote.expiry + 5,
+    expected_amount_out: '28311',
+    fees: { asset: 'BTC.BTC', affiliate: '0', total: '1051' }
+  }
+}
+
 function snapshot(
   endpoint: string,
   expected = '28261',
@@ -514,6 +558,42 @@ describe('THORChain foundation', () => {
     expect(reconciled.inboundAddress).toBe(VAULT)
   })
 
+  it('rereads the complete snapshot after an independent verifier disagreement', async () => {
+    const fresh = [
+      snapshot('https://one.example'),
+      snapshot('https://two.example')
+    ] as const
+    const readSnapshots = vi.fn()
+      .mockRejectedValueOnce(new Error('Independent THORChain quote verification disagreed'))
+      .mockResolvedValueOnce(fresh)
+    const reconcile = vi.fn((snapshots) => reconcileThorchainQuotes({
+      snapshots,
+      sourceAsset: getThorchainEvmAsset('eth-ethereum')!,
+      destinationAsset: getThorchainAsset('btc-bitcoin')!,
+      amountThorAtomic: 1_000_000n,
+      destinationAddress: BTC_DESTINATION,
+      refundAddress: SOURCE,
+      nowMs: NOW
+    }))
+    const result = await reconcileFreshThresholdQuote({ readSnapshots, reconcile })
+    expect(result.inboundAddress).toBe(VAULT)
+    expect(readSnapshots).toHaveBeenCalledTimes(2)
+    expect(reconcile).toHaveBeenCalledTimes(1)
+    expect(reconcile).toHaveBeenCalledWith(fresh)
+  })
+
+  it.each([
+    ['Independent THORChain quote verification disagreed', 2],
+    ['THORChain verifier returned 429 (retry-after 60)', 1]
+  ])('keeps the fresh-read limit for %s', async (message, attempts) => {
+    const readSnapshots = vi.fn().mockRejectedValue(new Error(String(message)))
+    const reconcile = vi.fn()
+    await expect(reconcileFreshThresholdQuote({ readSnapshots, reconcile }))
+      .rejects.toThrow(String(message))
+    expect(readSnapshots).toHaveBeenCalledTimes(Number(attempts))
+    expect(reconcile).not.toHaveBeenCalled()
+  })
+
   it('still rejects a vault mismatch after the single fresh-snapshot retry', async () => {
     const sourceAsset = getThorchainEvmAsset('eth-ethereum')!
     const destinationAsset = getThorchainAsset('btc-bitcoin')!
@@ -807,28 +887,9 @@ describe('THORChain foundation', () => {
 
   it('cross-checks the executable quote with the keyless official verifier', async () => {
     const primary = snapshot('https://gateway.liquify.com/chain/thorchain_api')
-    const fetch = vi.fn().mockResolvedValue(
-      new Response(
-        JSON.stringify({
-          jsonrpc: '2.0',
-          id: 'arx-thorchain-quote-verification',
-          result: {
-            structuredContent: {
-              inbound_address: primary.quote.inbound_address,
-              router: primary.quote.router,
-              expiry: primary.quote.expiry + 5,
-              expected_amount_out: '28311',
-              fees: {
-                asset: 'BTC.BTC',
-                affiliate: '0',
-                total: '1051'
-              }
-            }
-          }
-        }),
-        { status: 200, headers: { 'content-type': 'application/json' } }
-      )
-    )
+    const fetch = verifierFetch({
+      structuredContent: { data: verifiedQuote(primary) }
+    })
     const verifier = new ThorchainMcpVerifier({ fetch } as never)
     await expect(
       verifier.verify({
@@ -844,9 +905,153 @@ describe('THORChain foundation', () => {
       router: ROUTER
     })
     expect(fetch).toHaveBeenCalledWith(
-      'https://swap.thorchain.org/mcp',
+      'https://mcp.thorchain.org/mcp',
       expect.objectContaining({ method: 'POST' })
     )
+    const quoteRequest = fetch.mock.calls
+      .filter(([, init]) => init?.method === 'POST')
+      .map(([, init]) => JSON.parse(String(init?.body)))
+      .find((request) => request.method === 'tools/call')
+    expect(quoteRequest.params).toEqual({
+      name: 'quote_swap',
+      arguments: {
+        from_asset: 'ETH.ETH',
+        to_asset: 'BTC.BTC',
+        amount: 1_000_000
+      }
+    })
+    for (const [url, init] of fetch.mock.calls) {
+      expect(url).toBe('https://mcp.thorchain.org/mcp')
+      expect(init).toMatchObject({ redirect: 'error', credentials: 'omit' })
+      if (init?.method === 'POST') {
+        const accept = new Headers(init.headers).get('accept')
+        expect(accept).toContain('text/event-stream')
+        expect(accept).toContain('application/json')
+      }
+    }
+  })
+
+  it('verifies a Litecoin destination without the upstream optional-address rejection', async () => {
+    const base = snapshot('https://primary.example')
+    const primary = {
+      ...base,
+      quote: { ...base.quote, fees: { ...base.quote.fees, asset: 'LTC.LTC' } }
+    }
+    const fetch = verifierFetch({ structuredContent: { data: {
+      ...verifiedQuote(primary),
+      fees: { asset: 'LTC.LTC', affiliate: '0', total: '1051' }
+    } } }, 'sse')
+    await expect(new ThorchainMcpVerifier({ fetch } as never).verify({
+      sourceAsset: getThorchainEvmAsset('eth-ethereum')!,
+      destinationAsset: getThorchainAsset('ltc-litecoin')!,
+      amountThorAtomic: 1_000_000n,
+      destinationAddress: 'LW6HjAU6GL9fK2LZWUA6VZCzomTdrpx3nr',
+      primary
+    })).resolves.toMatchObject({ inboundAddress: VAULT, router: ROUTER })
+    const quoteRequest = fetch.mock.calls
+      .filter(([, init]) => init?.method === 'POST')
+      .map(([, init]) => JSON.parse(String(init?.body)))
+      .find((request) => request.method === 'tools/call')
+    expect(quoteRequest.params.arguments).toEqual({
+      from_asset: 'ETH.ETH', to_asset: 'LTC.LTC', amount: 1_000_000
+    })
+  })
+
+  it.each(['structured', 'text'] as const)(
+    'decodes the migrated verifier SSE %s quote through the official SDK',
+    async (encoding) => {
+      const quote = verifiedQuote()
+      const fetch = verifierFetch(
+        encoding === 'structured'
+          ? { structuredContent: { data: quote } }
+          : { content: [{ type: 'text', text: JSON.stringify({ data: quote }) }] },
+        'sse'
+      )
+      await expect(
+        new ThorchainMcpVerifier({ fetch } as never).verify({
+          sourceAsset: getThorchainEvmAsset('eth-ethereum')!,
+          destinationAsset: getThorchainAsset('btc-bitcoin')!,
+          amountThorAtomic: 1_000_000n,
+          destinationAddress: BTC_DESTINATION,
+          primary: snapshot('https://primary.example')
+        })
+      ).resolves.toMatchObject({ inboundAddress: VAULT, router: ROUTER })
+    }
+  )
+
+  it.each([
+    ['vault', { inbound_address: SOURCE }],
+    ['router', { router: SOURCE }],
+    ['output', { expected_amount_out: '10000' }],
+    ['fee', { fees: { asset: 'BTC.BTC', affiliate: '0', total: '1' } }],
+    ['expiry', { expiry: Math.floor(NOW / 1_000) + 900 }]
+  ])('rejects a migrated verifier %s disagreement', async (_field, override) => {
+    const fetch = verifierFetch(
+      { structuredContent: { data: { ...verifiedQuote(), ...override } } },
+      'sse'
+    )
+    await expect(
+      new ThorchainMcpVerifier({ fetch } as never).verify({
+        sourceAsset: getThorchainEvmAsset('eth-ethereum')!,
+        destinationAsset: getThorchainAsset('btc-bitcoin')!,
+        amountThorAtomic: 1_000_000n,
+        destinationAddress: BTC_DESTINATION,
+        primary: snapshot('https://primary.example')
+      })
+    ).rejects.toThrow('Independent THORChain quote verification disagreed')
+  })
+
+  it.each([0n, BigInt(Number.MAX_SAFE_INTEGER) + 1n])(
+    'rejects an inexact or nonpositive verifier amount before network access',
+    async (amountThorAtomic) => {
+      const fetch = vi.fn()
+      await expect(
+        new ThorchainMcpVerifier({ fetch } as never).verify({
+          sourceAsset: getThorchainEvmAsset('eth-ethereum')!,
+          destinationAsset: getThorchainAsset('btc-bitcoin')!,
+          amountThorAtomic,
+          destinationAddress: BTC_DESTINATION,
+          primary: snapshot('https://primary.example')
+        })
+      ).rejects.toThrow('exact SDK integer range')
+      expect(fetch).not.toHaveBeenCalled()
+    }
+  )
+
+  it.each([307, 429])(
+    'preserves HTTP %i verifier failure without following redirects',
+    async (status) => {
+      const fetch = vi.fn().mockResolvedValue(new Response(null, {
+        status,
+        headers: { location: 'https://unexpected.example/mcp', 'retry-after': '60' }
+      }))
+      await expect(
+        new ThorchainMcpVerifier({ fetch } as never).verify({
+          sourceAsset: getThorchainEvmAsset('eth-ethereum')!,
+          destinationAsset: getThorchainAsset('btc-bitcoin')!,
+          amountThorAtomic: 1_000_000n,
+          destinationAddress: BTC_DESTINATION,
+          primary: snapshot('https://primary.example')
+        })
+      ).rejects.toThrow(`THORChain verifier returned ${status} (retry-after 60)`)
+      expect(fetch).toHaveBeenCalledTimes(1)
+    }
+  )
+
+  it('rejects a verifier tool error even when it includes plausible quote fields', async () => {
+    const fetch = verifierFetch(
+      { isError: true, structuredContent: { data: verifiedQuote() } },
+      'sse'
+    )
+    await expect(
+      new ThorchainMcpVerifier({ fetch } as never).verify({
+        sourceAsset: getThorchainEvmAsset('eth-ethereum')!,
+        destinationAsset: getThorchainAsset('btc-bitcoin')!,
+        amountThorAtomic: 1_000_000n,
+        destinationAddress: BTC_DESTINATION,
+        primary: snapshot('https://primary.example')
+      })
+    ).rejects.toThrow('THORChain verifier could not quote this route')
   })
 
   it('formats THORNode minimum rejections in exact source-asset units', async () => {
@@ -887,33 +1092,24 @@ describe('THORChain foundation', () => {
     ).rejects.toThrow(
       'THORChain input is below the safe refundable minimum of 0.00206626 ETH'
     )
-    expect(client.getSwapQuote).toHaveBeenCalledTimes(1)
+    expect(client.getSwapQuote).toHaveBeenCalledTimes(2)
+    expect(vi.mocked(client.getSwapQuote).mock.calls[1]?.[8]).toBeUndefined()
+    expect(vi.mocked(client.getSwapQuote).mock.calls[1]?.[9]).toBeUndefined()
   })
 
   it('cross-checks a native RUNE quote without requiring a vault identity', async () => {
     const primary = nativeRuneSnapshot(
       'https://gateway.liquify.com/chain/thorchain_api'
     )
-    const fetch = vi.fn().mockResolvedValue(
-      new Response(
-        JSON.stringify({
-          jsonrpc: '2.0',
-          id: 'arx-thorchain-quote-verification',
-          result: {
-            structuredContent: {
-              expiry: primary.quote.expiry + 5,
-              expected_amount_out: '500050',
-              fees: {
-                asset: 'ETH.ETH',
-                affiliate: '0',
-                total: '1051'
-              }
-            }
-          }
-        }),
-        { status: 200, headers: { 'content-type': 'application/json' } }
-      )
-    )
+    const fetch = verifierFetch({
+      structuredContent: {
+        data: {
+          expiry: primary.quote.expiry + 5,
+          expected_amount_out: '500050',
+          fees: { asset: 'ETH.ETH', affiliate: '0', total: '1051' }
+        }
+      }
+    }, 'sse')
     const verifier = new ThorchainMcpVerifier({ fetch } as never)
     const verified = await verifier.verify({
       sourceAsset: getThorchainAsset('rune-thorchain')!,
@@ -1013,4 +1209,84 @@ describe('THORChain foundation', () => {
     ).toThrow(/changed/u)
     source.secretKey.fill(0)
   })
+  it.each(['recommendation', 'memo', 'uncollected'] as const)(
+    're-quotes a %s fee restriction without changing the entered amount', async (reason) => {
+      const state = snapshot('https://one.example')
+      const getSwapQuote = vi.fn(async (...args: unknown[]) => {
+        const affiliate = args[8]
+        if (affiliate && reason === 'memo') {
+          throw new Error('THORChain quote unavailable: generated memo too long for source chain')
+        }
+        return {
+          ...state.quote,
+          recommended_min_amount_in: reason === 'recommendation' ? '2000000' : '200000',
+          fees: { ...state.quote.fees, affiliate: affiliate && reason !== 'uncollected' ? '50' : '0' },
+          memo: affiliate ? state.quote.memo : `=:b:${BTC_DESTINATION}/${SOURCE}:27969/1/0`
+        }
+      })
+      const client = {
+        getSwapQuote,
+        getInboundAddresses: vi.fn().mockResolvedValue(state.inboundAddresses),
+        getPools: vi.fn().mockResolvedValue([state.sourcePool, state.destinationPool]),
+        getQueue: vi.fn().mockResolvedValue(state.queue),
+        getLastBlock: vi.fn().mockResolvedValue(state.lastBlocks),
+        getMimir: vi.fn().mockResolvedValue(state.mimir), getTxData: vi.fn(), getTxDetail: vi.fn()
+      } as ThorchainNodeClient
+      const runtime = new ThorchainRuntime([
+        { endpoint: 'https://one.example', client },
+        { endpoint: 'https://two.example', client }
+      ])
+      const input = {
+        sourceAsset: getThorchainAsset('eth-ethereum')!,
+        destinationAsset: getThorchainAsset('btc-bitcoin')!,
+        amountThorAtomic: 1_000_000n, destinationAddress: BTC_DESTINATION,
+        refundAddress: SOURCE, liquidityToleranceBasisPoints: 50
+      }
+      const result = reconcileThorchainQuotes({
+        ...input, snapshots: await runtime.quote(input), nowMs: NOW
+      })
+      expect(result.arxFee).toBeUndefined()
+      expect(result.affiliateFeeThorAtomic).toBe(0n)
+      expect(result.memo.split(':')).toHaveLength(4)
+      expect(getSwapQuote.mock.calls.map((args) => args[2])).toEqual([1000000, 1000000, 1000000, 1000000])
+      expect(getSwapQuote.mock.calls.slice(2).every((args) => args[8] === undefined && args[9] === undefined)).toBe(true)
+      if (reason === 'recommendation') {
+        // The fee recommendation cache must never block a smaller no-fee quote.
+        const next = { ...input, amountThorAtomic: 500_000n }
+        const nextResult = reconcileThorchainQuotes({ ...next, snapshots: await runtime.quote(next), nowMs: NOW })
+        expect(nextResult.arxFee).toBeUndefined()
+        expect(getSwapQuote.mock.calls.slice(-2).every((args) => args[2] === 500000 && args[8] === undefined)).toBe(true)
+      }
+    }
+  )
+
+  it('admits transparent ZEC both ways and rejects shielded ZEC on THORChain', () => {
+    expect(THORCHAIN_PRODUCT_SOURCE_PAIRS.has('zec-unshielded-zcash->btc-bitcoin')).toBe(true)
+    expect(THORCHAIN_BITCOIN_SOURCE_PAIRS.has('btc-bitcoin->zec-unshielded-zcash')).toBe(true)
+    expect(getThorchainAsset('zec-zcash')).toBeUndefined()
+    const source = getThorchainAsset('zec-unshielded-zcash')!
+    const destination = getThorchainAsset('btc-bitcoin')!
+    const transparent = 't1Hsc1LR8yKnbbe3twRp88p6vFfC5t7DLbs'
+    const noFee = (endpoint: string): ThorchainNodeSnapshot => {
+      const value = snapshot(endpoint)
+      return {
+        ...value, affiliateBasisPoints: 0, useProtocolMinimum: true,
+        quote: { ...value.quote, inbound_address: transparent, router: undefined,
+          fees: { ...value.quote.fees, affiliate: '0' },
+          recommended_min_amount_in: '1530000',
+          memo: `=:b:${BTC_DESTINATION}:27969/1/0` },
+        inboundAddresses: [{ chain: 'ZEC', address: transparent, gas_rate: '1', halted: false }],
+        sourcePool: { ...value.sourcePool!, asset: 'ZEC.ZEC' }
+      }
+    }
+    const snapshots = [noFee('https://one.example'), noFee('https://two.example')] as const
+    const input = { snapshots, sourceAsset: source, destinationAsset: destination,
+      amountThorAtomic: 500_000n, destinationAddress: BTC_DESTINATION, refundAddress: transparent, nowMs: NOW }
+    expect(reconcileThorchainQuotes(input).arxFee).toBeUndefined()
+    expect(() => reconcileThorchainQuotes({ ...input, amountThorAtomic: 1000n })).toThrow(/dust threshold/u)
+    expect(() => reconcileThorchainQuotes({ ...input, snapshots: [snapshots[0], { ...snapshots[1], affiliateBasisPoints: 20 }] })).toThrow(/affiliate policy/u)
+    expect(() => reconcileThorchainQuotes({ ...input, snapshots: snapshots.map((snapshot) => ({ ...snapshot,
+      quote: { ...snapshot.quote, memo: snapshot.quote.memo + ':attacker:20' } })) as never })).toThrow(/memo shape/u)
+  })
+
 })

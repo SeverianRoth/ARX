@@ -227,3 +227,16 @@ under permissive licenses:
 
 Apache License 2.0:
 <https://www.apache.org/licenses/LICENSE-2.0>.
+
+## Dependency updates for ARX 0.1.81
+
+- Electron 43.8.12, Zod 4.6.7, TOML 5.0.1, Jayson 5.0.0,
+  bitcoinjs-lib 7.0.5, tiny-secp256k1 2.2.5 and proper-lockfile 4.1.2 use
+  the MIT License. The package locks record the exact release versions.
+- The official Model Context Protocol SDK 1.32.2 (MIT) provides the
+  client used for independent THORChain quote verification.
+- The native transaction builder uses the MIT-licensed option of
+  zcash_client_backend 0.24.0-rc.1 from librustzcash. ARX’s patch adds
+  transparent transaction memo support through the existing builder.
+  The license accompanies the source and Windows package as
+  ZCASH_CLIENT_BACKEND_MIT.txt.

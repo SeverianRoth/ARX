@@ -47,6 +47,13 @@ export class ElectronNotificationPresenter
       this.#focusApplication()
     })
     notification.once('close', release)
+    notification.once('show', () => {
+      console.info('[notifications] Native notification shown', item.id, item.kind)
+    })
+    notification.once('failed', (_event, error) => {
+      release()
+      console.error('[notifications] Native notification delivery failed', item.id, item.kind, error)
+    })
     notification.show()
   }
 }

@@ -10,6 +10,7 @@ import type {
 import {
   deriveRailgunKeys,
   readEncryptedRailgunJSON,
+  withRailgunFileMutation,
   writeEncryptedRailgunJSON
 } from './railgunStorage'
 
@@ -174,7 +175,6 @@ function parseJournal(value: unknown, profileId: string): StoredFundingJournal {
 export class AnonymousFundingJournal {
   readonly #filePath: string
   readonly #profileId: string
-  #queue: Promise<void> = Promise.resolve()
 
   constructor(railgunDirectory: string, profileId: string) {
     this.#filePath = join(railgunDirectory, 'funding-operations.json.enc')
@@ -348,20 +348,10 @@ export class AnonymousFundingJournal {
     entropy: Uint8Array,
     mutation: (journal: StoredFundingJournal) => StoredFundingJournal
   ): Promise<void> {
-    const entropyCopy = Uint8Array.from(entropy)
-    const operation = this.#queue.then(async () => {
-      const journal = await this.#load(entropyCopy)
-      await this.#write(entropyCopy, mutation(journal))
+    await withRailgunFileMutation(this.#filePath, entropy, async (copy) => {
+      const stored = await this.#load(copy)
+      await this.#write(copy, mutation(stored))
     })
-    this.#queue = operation.then(
-      () => undefined,
-      () => undefined
-    )
-    try {
-      await operation
-    } finally {
-      entropyCopy.fill(0)
-    }
   }
 
   async #load(entropy: Uint8Array): Promise<StoredFundingJournal> {

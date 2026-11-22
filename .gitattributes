@@ -18,3 +18,8 @@
 
 *.png binary
 *.ico binary
+
+# These inputs are hashed as bytes by the runtime verifiers.
+resources/railgun-runtime/.npmrc text eol=lf
+native/zcash-sidecar/Cargo.toml text eol=lf
+native/zcash-sidecar/src/main.rs text eol=lf

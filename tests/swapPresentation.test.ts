@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest'
+import type { SwapQuote } from '../src/shared/wallet'
 
 import {
   compareAvailableSwapRecommendations,
@@ -7,6 +8,7 @@ import {
   expectedNetFiatScore,
   includedProtocolFeesLabel,
   longSwapRouteWarningLabel,
+  maximumSwapInputAmount,
   roundedSwapFractionAmount,
   routeAccountRentLabel,
   swapDurationLabel,
@@ -62,7 +64,38 @@ describe('swap disclosure presentation', () => {
     ).toBe('61.72')
   })
 
+  it('reserves ZEC network fees from Max and honors the native note-selection limit', () => {
+    const quote = {
+      fromAssetOptionId: 'zec-zcash',
+      gas: { nativeSymbol: 'ZEC', totalFeeNative: '0.00025' }
+    } as SwapQuote
+    const input = {
+      balance: 0.01062433, assetDecimals: 8, assetId: 'zec', optionId: 'zec-zcash', quote
+    }
+    expect(maximumSwapInputAmount(input)).toBe('0.01037433')
+    quote.maximumAmountIn = '0.00937433'
+    expect(maximumSwapInputAmount(input)).toBe('0.00937433')
+    quote.maximumAmountIn = '1'
+    expect(maximumSwapInputAmount(input)).toBe('0.01062433')
+    delete quote.maximumAmountIn
+    expect(maximumSwapInputAmount({ ...input, balance: 0.0001 })).toBe('0')
+    expect(maximumSwapInputAmount({ ...input, quote: null })).toBe('0.01062433')
+  })
+
+  it('does not deduct ETH gas from a token balance or use another source quote for Max', () => {
+    const quote = {
+      fromAssetOptionId: 'usdt-ethereum',
+      gas: { nativeSymbol: 'ETH', totalFeeNative: '0.01' }
+    } as SwapQuote
+    const input = { balance: 10, assetDecimals: 6, assetId: 'usdt', optionId: 'usdt-ethereum', quote }
+    expect(maximumSwapInputAmount(input)).toBe('10')
+    quote.maximumAmountIn = '1'
+    expect(maximumSwapInputAmount({ ...input, optionId: 'usdc-ethereum' })).toBe('10')
+  })
+
   it('maps every supported fee currency to its wallet price and atomic precision', () => {
+    expect(swapNativeFeeAsset('ZEC', 'zec-unshielded-zcash')).toEqual({ assetId: 'zec-unshielded', decimals: 8 })
+    expect(swapNativeFeeAsset('ZEC', 'zec-zcash')).toEqual({ assetId: 'zec', decimals: 8 })
     expect(swapNativeFeeAsset('BTC')).toEqual({ assetId: 'btc', decimals: 8 })
     expect(swapNativeFeeAsset('BCH')).toEqual({ assetId: 'bch', decimals: 8 })
     expect(swapNativeFeeAsset('DOGE')).toEqual({ assetId: 'doge', decimals: 8 })

@@ -12,6 +12,11 @@ if (!updateFeedUrl) {
   throw new Error('ARX_UPDATE_FEED_URL is required for setup packaging')
 }
 
+// Windows PowerShell needs its own built-in modules when launched from PowerShell 7.
+const windowsPowerShellEnv = Object.fromEntries(
+  Object.entries(process.env).filter(([name]) => name.toLowerCase() !== 'psmodulepath')
+)
+
 const result = spawnSync(
   'powershell.exe',
   [
@@ -29,7 +34,7 @@ const result = spawnSync(
   ],
   {
     cwd: process.cwd(),
-    env: process.env,
+    env: windowsPowerShellEnv,
     stdio: 'inherit',
     windowsHide: true
   }

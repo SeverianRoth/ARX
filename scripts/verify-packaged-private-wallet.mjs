@@ -211,12 +211,12 @@ assert.ok(rendererBundles.includes('Shared 0zk account'))
 assert.ok(rendererBundles.includes('Zcash Shielded'))
 assert.ok(
   rendererBundles.includes(
-    'Shield this ZEC first, then swap it from Zcash Shielded.'
+    'zec-unshielded-zcash'
   )
 )
 assert.ok(
   rendererBundles.includes(
-    'Shield this ZEC before swapping it through MayaChain'
+    'Zcash Unshielded'
   )
 )
 assert.ok(rendererBundles.includes('0zk USDT'))

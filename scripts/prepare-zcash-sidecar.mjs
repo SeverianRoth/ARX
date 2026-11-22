@@ -11,6 +11,7 @@ import {
   rm,
   writeFile
 } from 'node:fs/promises'
+import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -26,16 +27,20 @@ const PROTOC_URL =
 const PROTOC_ARCHIVE_SHA256 =
   'a45cda0989c17dd950db55f6fbe1e5814c50fda08e87aa422980ac1f89dddbbc'
 const SOCKS5_PATCH_SHA256 =
-  '795313639f9abbb57368aeebb6132cb47882e88c70e07c007ddc7b19be067931'
+  '4530f3c830f3e68fb3752c105f39bf670760ab9c1a63333cc1bfc20a0976451d'
+const BACKEND_VERSION = '0.24.0-rc.1'
+const BACKEND_ARCHIVE_SHA256 = 'eb0d78dcc345c36086112886223f6f1d6d224802808f15ac4f3ef144677029a1'
+const BACKEND_PATCH_SHA256 = 'f6fee39cd4f6f08f2d4a5d823d344443518c9265b260dd25d56ec29cab77a585'
 const WORKSPACE_PATCH_SHA256 =
-  '86c76cdb96c27117c71b4653262fa64e8be9dc603cbdcbed4d4541bcddb024ee'
+  'a8285e4f10f2944b3fca18f396909ff7fa1cd8894c343cc0e45cfae11710fea5'
 
 const scriptDirectory = dirname(fileURLToPath(import.meta.url))
 const projectRoot = resolve(scriptDirectory, '..')
 const temporaryRoot = join(projectRoot, '.tmp')
-const buildRoot = join(temporaryRoot, 'native-build', 'zcash')
+const linuxBuildRoot = process.env.ARX_ZCASH_BUILD_ROOT
+const buildRoot = linuxBuildRoot ? resolve(linuxBuildRoot, 'source') : join(temporaryRoot, 'native-build', 'zcash')
 const sourceRoot = join(buildRoot, 'zingolib')
-const cargoTargetDirectory = join(temporaryRoot, 'native-target', 'zcash')
+const cargoTargetDirectory = linuxBuildRoot ? resolve(linuxBuildRoot, 'target') : join(temporaryRoot, 'native-target', 'zcash')
 const cacheDirectory = join(temporaryRoot, 'native-cache')
 const toolsDirectory = join(temporaryRoot, 'tools')
 const protocDirectory = join(toolsDirectory, `protoc-${PROTOC_VERSION}`)
@@ -222,6 +227,19 @@ async function prepareSource() {
   await run('git', ['apply', socks5PatchPath], { cwd: sourceRoot })
   await run('git', ['apply', '--check', workspacePatchPath], { cwd: sourceRoot })
   await run('git', ['apply', workspacePatchPath], { cwd: sourceRoot })
+  const backendPatch = join(scriptDirectory, 'patches', 'librustzcash-arx-thorchain-memo.patch')
+  await verifyFile(backendPatch, BACKEND_PATCH_SHA256, 'librustzcash THORChain memo patch')
+  const backendArchive = join(cacheDirectory, `zcash_client_backend-${BACKEND_VERSION}.crate`)
+  await downloadVerified(
+    `https://static.crates.io/crates/zcash_client_backend/zcash_client_backend-${BACKEND_VERSION}.crate`,
+    backendArchive,
+    BACKEND_ARCHIVE_SHA256
+  )
+  const backendRoot = join(sourceRoot, 'arx-zcash-client-backend')
+  await mkdir(backendRoot, { recursive: true })
+  await run('tar', ['xzf', backendArchive, '--strip-components=1', '-C', backendRoot])
+  await run('git', ['apply', '--check', backendPatch], { cwd: backendRoot })
+  await run('git', ['apply', backendPatch], { cwd: backendRoot })
   await cp(sidecarSource, join(sourceRoot, 'arx-zcash-sidecar'), {
     recursive: true,
     force: false,
@@ -320,9 +338,16 @@ if (existsSync(stagedExecutable)) {
   ])
   await prepareSource()
 
+  const sourcePathRemaps = [
+    [homedir(), '/build-user'],
+    [projectRoot, '/arx'],
+    [resolve(linuxBuildRoot ?? temporaryRoot), '/arx-native'],
+    [resolve(process.env.CARGO_HOME ?? join(homedir(), '.cargo')), '/cargo']
+  ].map(([source, destination]) => `--remap-path-prefix=${source}=${destination}`)
   const buildEnvironment = {
     CARGO_TARGET_DIR: cargoTargetDirectory,
     CARGO_INCREMENTAL: '0',
+    CARGO_ENCODED_RUSTFLAGS: sourcePathRemaps.join('\x1f'),
     PROTOC: protocPath,
     SOURCE_DATE_EPOCH: '0',
     CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER: 'x86_64-w64-mingw32-gcc'

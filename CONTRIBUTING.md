@@ -36,7 +36,6 @@ before removing that compatibility setting.
 Installed Windows updates reuse the pinned Velopack 1.2.0 runtime (MIT). Its
 Node.js binding accepts a generic web source but does not expose Velopack's
 provider-specific `GithubSource`, so ARX points that source at the official
-GitHub Release asset directory. Packaged builds enable updates only when their
-embedded feed exactly matches the repository URL recorded in `package.json`;
-Velopack then checks downloaded packages against the SHA-256 release manifest.
-Forks must change that URL to their own release repository.
+GitHub Release asset directory. Windows packaging reads ARX_UPDATE_FEED_URL and writes it to the installed
+update configuration. The public build uses the GitHub Releases asset feed.
+Velopack checks the downloaded package against the SHA-256 digest in that feed.

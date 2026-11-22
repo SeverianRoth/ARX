@@ -29,7 +29,8 @@ export function registerPrivateTransferIpc(
     }
     return coordinator.authorize(
       previewId,
-      await activePublicSource(profiles)
+      await activePublicSource(profiles),
+      'user'
     )
   })
 

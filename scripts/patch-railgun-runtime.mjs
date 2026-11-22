@@ -27,7 +27,23 @@ const graphQueryPath = join(
   'graph-query.js'
 )
 
+async function prepareGraphqlTypeOnlyModules() {
+  const directory = join(projectDirectory, 'resources', 'railgun-runtime', 'node_modules', '@graphql-tools', 'utils')
+  const metadata = JSON.parse(await readFile(join(directory, 'package.json'), 'utf8'))
+  if (metadata.version !== '12.1.0') return
+
+  // Velopack 1.2.0 cannot generate a delta from the former stubs to zero bytes.
+  // A single newline preserves the upstream empty module in both module systems.
+  for (const name of ['cjs/executor.js', 'cjs/loaders.js', 'esm/executor.js', 'esm/loaders.js']) {
+    const modulePath = join(directory, name)
+    if ((await readFile(modulePath)).length === 0) {
+      await writeFile(modulePath, '\n', 'utf8')
+    }
+  }
+}
+
 export async function applyRailgunRuntimePatches() {
+  await prepareGraphqlTypeOnlyModules()
   const walletPackage = JSON.parse(await readFile(walletPackagePath, 'utf8'))
   if (walletPackage.version !== '10.9.0') {
     throw new Error('RAILGUN Wallet patch requires exact version 10.9.0')

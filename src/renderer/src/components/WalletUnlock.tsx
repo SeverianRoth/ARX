@@ -145,14 +145,6 @@ const Submit = styled.button`
   }
 `
 
-const Hint = styled.p`
-  margin: 2px 0 0;
-  color: #666;
-  font-size: 11px;
-  line-height: 1.45;
-  text-align: center;
-`
-
 const RecoveryButton = styled.button`
   justify-self: center;
   padding: 0;
@@ -175,9 +167,11 @@ function errorMessage(error: unknown): string {
 
 export function WalletUnlock({
   status,
+  onRecoverPassword,
   onReady
 }: {
   status: WalletRuntimeStatus
+  onRecoverPassword: () => void
   onReady: (status: WalletRuntimeStatus) => void
 }): React.JSX.Element {
   const [credential, setCredential] = useState('')
@@ -315,10 +309,9 @@ export function WalletUnlock({
             </RecoveryButton>
           )}
           {passwordMode && (
-            <Hint>
-              Forgot it? Open header settings and use Change password or Disable
-              password with the recovery phrase.
-            </Hint>
+            <RecoveryButton type="button" onClick={onRecoverPassword}>
+              Forgot password?
+            </RecoveryButton>
           )}
         </Form>
       </Panel>

@@ -1,3 +1,4 @@
+import { assertAgentFundingOperation, assertAgentFundingPreview } from './agentFundingPolicy'
 import { join } from 'node:path'
 
 import { parseUnits } from 'ethers'
@@ -296,7 +297,8 @@ export class AnonymousFundingCoordinator {
 
   async authorize(
     previewId: string,
-    expectedSourceProfile?: AnonymousFundingSourceProfile
+    expectedSourceProfile: AnonymousFundingSourceProfile,
+    expectedScope: AnonymousFundingOperation['authorizationScope']
   ): Promise<AnonymousFundingOperation> {
     if (this.#disposed) throw new Error('Anonymous funding coordinator is stopped')
     const cached = this.#previews.get(previewId)
@@ -307,16 +309,21 @@ export class AnonymousFundingCoordinator {
       this.#previews.delete(previewId)
       const resumed = await this.#resumeRecoverableFailure(
         previewId,
-        expectedSourceProfile
+        expectedSourceProfile,
+        expectedScope
       )
       if (resumed) return resumed
       throw new Error('Anonymous funding preview expired; review a fresh route')
     }
-    if (
-      expectedSourceProfile &&
-      cached.preview.sourceProfile !== expectedSourceProfile
-    ) {
+    if (cached.preview.sourceProfile !== expectedSourceProfile) {
       throw new Error('Shield source profile changed after review')
+    }
+    if (cached.operation.authorizationScope !== expectedScope) {
+      throw new Error('Funding authorization scope changed after review')
+    }
+    if (expectedScope === 'funded-test') {
+      assertAgentFundingOperation(cached.operation)
+      assertAgentFundingPreview(cached.preview)
     }
     const operation = await this.#transition(cached, 'authorized')
     this.#startRun(cached)
@@ -419,7 +426,8 @@ export class AnonymousFundingCoordinator {
 
   async #resumeRecoverableFailure(
     operationId: string,
-    expectedSourceProfile?: AnonymousFundingSourceProfile
+    expectedSourceProfile: AnonymousFundingSourceProfile,
+    expectedScope: AnonymousFundingOperation['authorizationScope']
   ): Promise<AnonymousFundingOperation | undefined> {
     const anonymousStatus = await this.#anonymousEngine.getStatus()
     if (!anonymousStatus.unlocked || !anonymousStatus.profile) {
@@ -446,12 +454,13 @@ export class AnonymousFundingCoordinator {
     if (!operation.recoverable) {
       throw new Error('Anonymous funding failure is not safely recoverable')
     }
-    if (
-      expectedSourceProfile &&
-      operation.sourceProfile !== expectedSourceProfile
-    ) {
+    if (operation.sourceProfile !== expectedSourceProfile) {
       throw new Error('Shield source profile changed after review')
     }
+    if (operation.authorizationScope !== expectedScope) {
+      throw new Error('Funding authorization scope changed after review')
+    }
+    if (expectedScope === 'funded-test') assertAgentFundingOperation(operation)
     const sourceEngine = this.#sourceEngines[operation.sourceProfile]
     const [sourceStatus, shieldPlan] = await Promise.all([
       sourceEngine.getStatus(),

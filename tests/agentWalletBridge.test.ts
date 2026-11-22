@@ -187,7 +187,7 @@ describe('AgentWalletBridgeServer', () => {
       expect(anonymous.previewSend).not.toHaveBeenCalled()
 
       const forbidden = await call(discoveryPath, 'export-private-key')
-      expect(String(forbidden.error)).toContain('invalid_enum_value')
+      expect(JSON.parse(String(forbidden.error))).toMatchObject([{ path: ['method'] }])
     } finally {
       await bridge.close()
     }
@@ -233,7 +233,7 @@ describe('AgentWalletBridgeServer', () => {
         undefined,
         'main'
       )
-      expect(String(forbiddenMain.error)).toContain('invalid_enum_value')
+      expect(JSON.parse(String(forbiddenMain.error))).toMatchObject([{ path: ['profile'] }])
       expect(agent.getStatus).toHaveBeenCalledOnce()
       expect(anonymous.getStatus).toHaveBeenCalledOnce()
     } finally {
@@ -275,7 +275,7 @@ describe('AgentWalletBridgeServer', () => {
         amount: '0.00525',
         routeCommitment: '0x1234'
       })
-      expect(String(malformed.error)).toContain('invalid_string')
+      expect(JSON.parse(String(malformed.error))).toMatchObject([{ path: ['routeCommitment'] }])
       expect(agent.getSwapQuote).toHaveBeenCalledTimes(1)
     } finally {
       await bridge.close()
@@ -447,7 +447,7 @@ describe('AgentWalletBridgeServer', () => {
         undefined,
         'main'
       )
-      expect(String(forbiddenMain.error)).toContain('invalid_enum_value')
+      expect(JSON.parse(String(forbiddenMain.error))).toMatchObject([{ path: ['profile'] }])
     } finally {
       await bridge.close()
     }

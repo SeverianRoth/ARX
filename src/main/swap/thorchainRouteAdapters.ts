@@ -96,7 +96,7 @@ export function createThorchainRouteAdapter(
           destinationAsset,
           keyMaterial
         }) {
-          return walletAccess.address(
+          return walletAccess.thorchainAddress(
             profile,
             destinationAsset.networkId,
             keyMaterial

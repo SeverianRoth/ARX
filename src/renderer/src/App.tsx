@@ -1355,8 +1355,9 @@ export default function App(): React.JSX.Element {
         profileState.experienceMode !== null &&
         proxyStatus?.ready &&
         runtimeStatus?.hasProfile &&
-        !runtimeStatus.unlocked && (
-          <WalletUnlock status={runtimeStatus} onReady={acceptStatus} />
+        !runtimeStatus.unlocked && !securityAction && (
+          <WalletUnlock status={runtimeStatus} onReady={acceptStatus}
+            onRecoverPassword={() => setSecurityAction('change-password')} />
         )}
       {profileState?.experienceMode === null && (
         <WalletExperienceSetup onSelect={configureWalletExperience} />
@@ -1377,6 +1378,7 @@ export default function App(): React.JSX.Element {
         <WalletSecurity
           key={`${profileState?.activeProfile ?? 'main'}:${securityAction}`}
           action={securityAction}
+          anonymous={profileState?.activeProfile === 'anonymous'}
           status={runtimeStatus}
           onStatus={(status) => {
             const replacedWallet =

@@ -46,7 +46,9 @@ import type {
   ThorchainTransactionSources
 } from './thorchainRuntime'
 import {
+  assertAffiliateAmountAdmission,
   discoverThresholdMinimum,
+  isOptionalAffiliateFailure,
   explicitThresholdMinimum,
   isThresholdMinimumFailure,
   THRESHOLD_MINIMUM_CACHE_MS,
@@ -341,6 +343,16 @@ function poolFor(
   return thresholdPool(pool, mayachainAssetShortCode(asset.poolAsset))
 }
 
+interface MayachainQuoteInput {
+  readonly sourceAsset: MayachainAsset
+  readonly destinationAsset: MayachainAsset
+  readonly amountThorAtomic: bigint
+  readonly destinationAddress: string
+  readonly refundAddress?: string
+  readonly sourceAddress?: string
+  readonly liquidityToleranceBasisPoints: number
+}
+
 export class MayachainRuntime {
   readonly #nodes: readonly MayachainRuntimeNode[]
   #poolCache?: { readonly expiresAt: number; readonly assets: ReadonlySet<string> }
@@ -425,15 +437,26 @@ export class MayachainRuntime {
     return responses[0]
   }
 
-  async quote(input: {
-    readonly sourceAsset: MayachainAsset
-    readonly destinationAsset: MayachainAsset
-    readonly amountThorAtomic: bigint
-    readonly destinationAddress: string
-    readonly refundAddress?: string
-    readonly sourceAddress?: string
-    readonly liquidityToleranceBasisPoints: number
-  }): Promise<ThorchainQuoteSources> {
+  async quote(input: MayachainQuoteInput): Promise<ThorchainQuoteSources> {
+    const affiliateBasisPoints = arxThorMayaAffiliateBasisPoints(
+      input.sourceAsset.sourceKind
+    )
+    try {
+      return await this.#quoteWithAffiliate(input, affiliateBasisPoints)
+    } catch (error) {
+      if (affiliateBasisPoints === 0 || !isOptionalAffiliateFailure(error)) {
+        throw error
+      }
+      // Re-quote the exact amount without either affiliate field. The final
+      // memo, output and fee all belong to this independently checked quote.
+      return this.#quoteWithAffiliate(input, 0)
+    }
+  }
+
+  async #quoteWithAffiliate(
+    input: MayachainQuoteInput,
+    affiliateBasisPoints: number
+  ): Promise<ThorchainQuoteSources> {
     if (
       input.amountThorAtomic <= 0n ||
       input.amountThorAtomic > BigInt(Number.MAX_SAFE_INTEGER)
@@ -450,9 +473,6 @@ export class MayachainRuntime {
     const source = input.sourceAddress
       ? mayachainProtocolAddress(input.sourceAsset.chain, input.sourceAddress)
       : undefined
-    const affiliateBasisPoints = arxThorMayaAffiliateBasisPoints(
-      input.sourceAsset.sourceKind
-    )
     const affiliate =
       affiliateBasisPoints === 0
         ? undefined
@@ -468,9 +488,10 @@ export class MayachainRuntime {
         'MayaChain shielded Zcash quotes require the same Unified source and refund address'
       )
     }
-    const minimumKey = thresholdMinimumCacheKey(input)
+    const minimumKey = `${thresholdMinimumCacheKey(input)}:${affiliateBasisPoints}:${input.destinationAddress}:${input.refundAddress ?? ''}`
     const cachedMinimum = this.#minimums.get(minimumKey)
     if (
+      affiliateBasisPoints > 0 &&
       cachedMinimum &&
       cachedMinimum.expiresAt > Date.now() &&
       input.amountThorAtomic < cachedMinimum.amount
@@ -508,6 +529,8 @@ export class MayachainRuntime {
             ])
           return {
             endpoint,
+            affiliateBasisPoints,
+            useProtocolMinimum: affiliateBasisPoints === 0,
             quote: thorQuote(quote),
             inboundAddresses: thorInbounds(inboundAddresses),
             sourcePool: poolFor(pools, input.sourceAsset, endpoint),
@@ -519,7 +542,7 @@ export class MayachainRuntime {
         })
       )
     } catch (error) {
-      if (!isThresholdMinimumFailure(error)) throw error
+      if (!isThresholdMinimumFailure(error) || affiliateBasisPoints > 0) throw error
       const minimum =
         explicitThresholdMinimum(error) ??
         (await discoverThresholdMinimum({
@@ -547,11 +570,17 @@ export class MayachainRuntime {
     const observedMinimum = thresholdMinimumFromQuotes(
       snapshots.map(({ quote }) => quote)
     )
-    if (observedMinimum !== undefined) {
+    if (affiliateBasisPoints > 0 && observedMinimum !== undefined) {
       this.#minimums.set(minimumKey, {
         amount: observedMinimum,
         expiresAt: Date.now() + THRESHOLD_MINIMUM_CACHE_MS
       })
+    }
+    if (affiliateBasisPoints > 0) {
+      assertAffiliateAmountAdmission(
+        input.amountThorAtomic,
+        snapshots.map(({ quote }) => quote)
+      )
     }
     return snapshots as unknown as ThorchainQuoteSources
   }

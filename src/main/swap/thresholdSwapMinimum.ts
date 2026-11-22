@@ -57,6 +57,31 @@ export function isThresholdMinimumFailure(error: unknown): boolean {
   )
 }
 
+/** Only amount admission and the protocol's memo limit can waive ARX's fee. */
+export function isOptionalAffiliateFailure(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error)
+  return (
+    isThresholdMinimumFailure(error) ||
+    /input is below the safe refundable minimum/iu.test(message) ||
+    /generated memo too long for source chain/iu.test(message) ||
+    message === 'ARX affiliate fee cannot be collected at this amount'
+  )
+}
+
+export function assertAffiliateAmountAdmission(
+  amount: bigint,
+  quotes: readonly (ThresholdQuoteMinimumFields & {
+    readonly fees: { readonly affiliate?: string }
+  })[]
+): void {
+  if (
+    quotes.some((quote) => quote.fees.affiliate === '0') ||
+    (thresholdMinimumFromQuotes(quotes) ?? 0n) > amount
+  ) {
+    throw new Error('ARX affiliate fee cannot be collected at this amount')
+  }
+}
+
 function quoteAtomicDecimals(asset: ThorchainAsset): number {
   return asset.protocolSettlement ? asset.decimals : 8
 }

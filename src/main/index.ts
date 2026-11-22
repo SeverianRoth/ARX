@@ -730,7 +730,7 @@ app.whenReady().then(async () => {
       previewFunding: (request) =>
         fundingCoordinator.previewFundedTest(request),
       authorizeFunding: (operationId) =>
-        fundingCoordinator.authorize(operationId, 'agent'),
+        fundingCoordinator.authorize(operationId, 'agent', 'funded-test'),
       listFundingOperations: async () =>
         (await fundingCoordinator.listOperations()).filter(
           (operation) =>
@@ -738,15 +738,15 @@ app.whenReady().then(async () => {
             operation.sourceProfile === 'agent'
         ),
       previewPrivateSwap: (request) =>
-        privateOperationCoordinator.previewPrivateSwap(request),
+        privateOperationCoordinator.previewPrivateSwap(request, 'agent-bridge'),
       previewPrivateTransfer: (request) =>
-        privateOperationCoordinator.previewPrivateTransfer(request),
+        privateOperationCoordinator.previewPrivateTransfer(request, 'agent-bridge'),
       previewUnshield: (request) =>
-        privateOperationCoordinator.previewUnshield(request),
+        privateOperationCoordinator.previewUnshield(request, 'agent-bridge'),
       authorizePrivate: (operationId) =>
-        privateOperationCoordinator.authorize(operationId),
+        privateOperationCoordinator.authorize(operationId, 'anonymous', 'agent-bridge'),
       listPrivateOperations: () =>
-        privateOperationCoordinator.listOperations()
+        privateOperationCoordinator.listOperations('anonymous', 'agent-bridge')
     }
   )
   await bridge.start()

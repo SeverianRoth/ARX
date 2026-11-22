@@ -26,11 +26,14 @@ import { createAxiosTransportAdapter } from '../network/axiosTransport'
 import type { NetworkTransport } from '../network/transport'
 import {
   THORCHAIN_NODE_ENDPOINTS,
+  sameThorchainAddress,
   thorchainProtocolAddress,
   type ThorchainAsset
 } from './thorchainConfig'
 import {
+  assertAffiliateAmountAdmission,
   discoverThresholdMinimum,
+  isOptionalAffiliateFailure,
   explicitThresholdMinimum,
   isThresholdMinimumFailure,
   THRESHOLD_MINIMUM_CACHE_MS,
@@ -275,6 +278,9 @@ export class TransportThorchainNodeClient implements ThorchainNodeClient {
 
 export interface ThorchainNodeSnapshot {
   readonly endpoint: string
+  /** Local quote request policy; never populated from a provider response. */
+  readonly affiliateBasisPoints?: number
+  readonly useProtocolMinimum?: boolean
   readonly quote: QuoteSwapResponse
   readonly inboundAddresses: readonly InboundAddress[]
   readonly sourcePool?: ThresholdPoolSnapshot
@@ -341,6 +347,15 @@ function poolFor(
   return pool
 }
 
+interface ThorchainQuoteInput {
+  readonly sourceAsset: ThorchainAsset
+  readonly destinationAsset: ThorchainAsset
+  readonly amountThorAtomic: bigint
+  readonly destinationAddress: string
+  readonly refundAddress?: string
+  readonly liquidityToleranceBasisPoints: number
+}
+
 export class ThorchainRuntime {
   readonly #nodes: readonly RuntimeNode[]
   readonly #verifier?: ThorchainMcpVerifier
@@ -372,14 +387,26 @@ export class ThorchainRuntime {
     this.#verifier = transport ? new ThorchainMcpVerifier(transport) : undefined
   }
 
-  async quote(input: {
-    readonly sourceAsset: ThorchainAsset
-    readonly destinationAsset: ThorchainAsset
-    readonly amountThorAtomic: bigint
-    readonly destinationAddress: string
-    readonly refundAddress?: string
-    readonly liquidityToleranceBasisPoints: number
-  }): Promise<ThorchainQuoteSources> {
+  async quote(input: ThorchainQuoteInput): Promise<ThorchainQuoteSources> {
+    const affiliateBasisPoints = arxThorMayaAffiliateBasisPoints(
+      input.sourceAsset.sourceKind
+    )
+    try {
+      return await this.#quoteWithAffiliate(input, affiliateBasisPoints)
+    } catch (error) {
+      if (affiliateBasisPoints === 0 || !isOptionalAffiliateFailure(error)) {
+        throw error
+      }
+      // Re-quote the exact amount without either affiliate field. The final
+      // memo, output and fee all belong to this independently checked quote.
+      return this.#quoteWithAffiliate(input, 0)
+    }
+  }
+
+  async #quoteWithAffiliate(
+    input: ThorchainQuoteInput,
+    affiliateBasisPoints: number
+  ): Promise<ThorchainQuoteSources> {
     if (
       input.amountThorAtomic <= 0n ||
       input.amountThorAtomic > BigInt(Number.MAX_SAFE_INTEGER)
@@ -400,16 +427,14 @@ export class ThorchainRuntime {
     const refundAddress = input.refundAddress
       ? thorchainProtocolAddress(input.sourceAsset.chain, input.refundAddress)
       : undefined
-    const affiliateBasisPoints = arxThorMayaAffiliateBasisPoints(
-      input.sourceAsset.sourceKind
-    )
     const affiliate =
       affiliateBasisPoints === 0
         ? undefined
         : ARX_PUBLIC_TREASURY_ADDRESSES.thorchain
-    const minimumKey = thresholdMinimumCacheKey(input)
+    const minimumKey = `${thresholdMinimumCacheKey(input)}:${affiliateBasisPoints}:${input.destinationAddress}:${input.refundAddress ?? ''}`
     const cachedMinimum = this.#minimums.get(minimumKey)
     if (
+      affiliateBasisPoints > 0 &&
       cachedMinimum &&
       cachedMinimum.expiresAt > Date.now() &&
       input.amountThorAtomic < cachedMinimum.amount
@@ -456,6 +481,8 @@ export class ThorchainRuntime {
             ])
           return {
             endpoint,
+            affiliateBasisPoints,
+            useProtocolMinimum: affiliateBasisPoints === 0,
             quote,
             inboundAddresses,
             sourcePool: poolFor(pools, input.sourceAsset, endpoint),
@@ -467,7 +494,7 @@ export class ThorchainRuntime {
         })
       )
     } catch (error) {
-      if (!isThresholdMinimumFailure(error)) throw error
+      if (!isThresholdMinimumFailure(error) || affiliateBasisPoints > 0) throw error
       const minimum =
         explicitThresholdMinimum(error) ??
         (await discoverThresholdMinimum({
@@ -495,11 +522,17 @@ export class ThorchainRuntime {
     const observedMinimum = thresholdMinimumFromQuotes(
       snapshots.map(({ quote }) => quote)
     )
-    if (observedMinimum !== undefined) {
+    if (affiliateBasisPoints > 0 && observedMinimum !== undefined) {
       this.#minimums.set(minimumKey, {
         amount: observedMinimum,
         expiresAt: Date.now() + THRESHOLD_MINIMUM_CACHE_MS
       })
+    }
+    if (affiliateBasisPoints > 0) {
+      assertAffiliateAmountAdmission(
+        input.amountThorAtomic,
+        snapshots.map(({ quote }) => quote)
+      )
     }
     if (snapshots.length === 2) {
       return snapshots as unknown as readonly [
@@ -524,7 +557,10 @@ export class ThorchainRuntime {
   async transaction(
     txHash: string
   ): Promise<ThorchainTransactionSources> {
-    let valid = /^(?:0x)?[0-9a-fA-F]{64}$/u.test(txHash)
+    // THORNode looks up EVM transactions by their bare protocol ID. Keep
+    // case-sensitive base58 signatures intact, as in the Maya adapter.
+    const protocolTxHash = txHash.replace(/^0x/iu, '')
+    let valid = /^[0-9a-fA-F]{64}$/u.test(protocolTxHash)
     if (!valid) {
       try {
         valid = bs58.decode(txHash).byteLength === 64
@@ -536,8 +572,8 @@ export class ThorchainRuntime {
     const snapshots = await Promise.all(
       this.#nodes.map(async ({ endpoint, client }) => {
         const [transaction, details] = await Promise.all([
-          client.getTxData(txHash),
-          client.getTxDetail(txHash)
+          client.getTxData(protocolTxHash),
+          client.getTxDetail(protocolTxHash)
         ])
         return { endpoint, transaction, details }
       })
@@ -545,7 +581,7 @@ export class ThorchainRuntime {
     return snapshots as unknown as ThorchainTransactionSources
   }
 
-  async inboundAddresses(): Promise<
+  async inboundAddresses(sourceChain?: ThorchainAsset['chain']): Promise<
     readonly (readonly InboundAddress[])[]
   > {
     const responses = await Promise.all(
@@ -553,8 +589,12 @@ export class ThorchainRuntime {
     )
     if (responses.length === 1) {
       const now = Date.now()
+      // Execution revalidates its source chain. Quotes for other chains may
+      // predate a vault rotation and cannot invalidate this reviewed route.
       const verified = [...this.#verifiedIdentities.values()].filter(
-        (identity) => identity.verifiedUntil > now
+        (identity) =>
+          identity.verifiedUntil > now &&
+          (sourceChain === undefined || identity.chain === sourceChain)
       )
       if (verified.length === 0) {
         throw new Error('THORChain requires a fresh independently verified quote')
@@ -566,10 +606,11 @@ export class ThorchainRuntime {
         )
         if (
           !inbound?.address ||
-          (['ETH', 'BSC', 'BASE', 'AVAX'].includes(identity.chain)
-            ? inbound.address.toLowerCase() !==
-              identity.inboundAddress.toLowerCase()
-            : inbound.address !== identity.inboundAddress) ||
+          !sameThorchainAddress(
+            identity.chain,
+            inbound.address,
+            identity.inboundAddress
+          ) ||
           (identity.router &&
             inbound.router?.toLowerCase() !== identity.router.toLowerCase())
         ) {

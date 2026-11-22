@@ -5,6 +5,7 @@ import { Transaction } from 'ethers'
 import {
   deriveRailgunKeys,
   readEncryptedRailgunJSON,
+  withRailgunFileMutation,
   writeEncryptedRailgunJSON
 } from './railgunStorage'
 
@@ -82,7 +83,6 @@ function validateCheckpoint(
 export class AnonymousFundingTransactionStore {
   readonly #filePath: string
   readonly #profileId: string
-  #queue: Promise<void> = Promise.resolve()
 
   constructor(railgunDirectory: string, profileId: string) {
     this.#filePath = join(
@@ -223,20 +223,10 @@ export class AnonymousFundingTransactionStore {
     entropy: Uint8Array,
     mutation: (stored: StoredCheckpoints) => StoredCheckpoints
   ): Promise<void> {
-    const entropyCopy = Uint8Array.from(entropy)
-    const operation = this.#queue.then(async () => {
-      const stored = await this.#load(entropyCopy)
-      await this.#write(entropyCopy, mutation(stored))
+    await withRailgunFileMutation(this.#filePath, entropy, async (copy) => {
+      const stored = await this.#load(copy)
+      await this.#write(copy, mutation(stored))
     })
-    this.#queue = operation.then(
-      () => undefined,
-      () => undefined
-    )
-    try {
-      await operation
-    } finally {
-      entropyCopy.fill(0)
-    }
   }
 
   async #load(entropy: Uint8Array): Promise<StoredCheckpoints> {

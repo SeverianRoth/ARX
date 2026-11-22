@@ -49,6 +49,7 @@ export interface WalletSwapService {
     networkId: EvmWalletNetworkId,
     operationId: string
   ): Promise<DirectEvmSwapRecovery>
+  resumeSession?(): void
   dispose(): void
 }
 
@@ -76,6 +77,7 @@ export class SwapService implements WalletSwapService {
   >()
   readonly #historyRecoveries = new Map<string, Promise<void>>()
   #disposed = false
+  #sessionGeneration = 0
 
   constructor(
     transport: NetworkTransport,
@@ -285,19 +287,19 @@ export class SwapService implements WalletSwapService {
     try {
       if (profile) {
         for (const [networkId, service] of this.#directEvm) {
-          this.#scheduleHistoryRecovery(`evm:${networkId}`, () =>
+          this.#scheduleHistoryRecovery(`${profile.id}:evm:${networkId}`, () =>
             service.getHistory(profile)
           )
         }
-        this.#scheduleHistoryRecovery('solana', () =>
+        this.#scheduleHistoryRecovery(`${profile.id}:solana`, () =>
           this.#solana.getHistory(profile)
         )
-        this.#scheduleHistoryRecovery('legacy-wormhole', () =>
+        this.#scheduleHistoryRecovery(`${profile.id}:legacy-wormhole`, () =>
           this.#wormhole.getHistory(profile)
         )
         const recoverySeed = seed ? Buffer.from(seed) : undefined
         this.#scheduleHistoryRecovery(
-          'cross-chain',
+          `${profile.id}:cross-chain`,
           () => this.#crossChain.getHistory(profile, recoverySeed),
           recoverySeed
         )
@@ -326,7 +328,12 @@ export class SwapService implements WalletSwapService {
     return service.reconcileExecution(profile, seed, operationId)
   }
 
+  resumeSession(): void {
+    this.#disposed = false
+  }
+
   dispose(): void {
+    this.#sessionGeneration++
     this.#disposed = true
     this.#quoteLanes.clear()
     for (const service of this.#directEvm.values()) service.dispose()
@@ -344,9 +351,10 @@ export class SwapService implements WalletSwapService {
       sensitive?.fill(0)
       return
     }
+    const generation = this.#sessionGeneration
     let task: Promise<void>
     task = Promise.resolve()
-      .then(recover)
+      .then(() => generation === this.#sessionGeneration ? recover() : undefined)
       .then(() => undefined)
       .catch((error: unknown) => {
         const diagnostic =
