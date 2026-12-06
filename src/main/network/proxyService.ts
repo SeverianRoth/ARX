@@ -20,7 +20,12 @@ import type {
   ARXProxyStatus,
   ARXSystemNetworkMode
 } from '../../shared/proxy'
-import type { NetworkTransport } from './transport'
+import {
+  DEFAULT_NETWORK_FETCH_TIMEOUT_MS,
+  MAX_EXPLICIT_NETWORK_RESPONSE_BYTES,
+  type NetworkFetchInit,
+  type NetworkTransport
+} from './transport'
 
 const PROXY_CHECK_URL = 'https://www.cloudflare.com/cdn-cgi/trace'
 const PROXY_CHECK_TIMEOUT_MS = 12_000
@@ -167,6 +172,7 @@ export interface ProxyGateway {
     readonly password?: string
   }): Promise<ARXProxyEndpoint>
   stop(): Promise<void>
+  onUnexpectedExit?(listener: () => void): () => void
 }
 
 interface ProxyServiceOptions {
@@ -196,7 +202,7 @@ function formatProxyHost(host: string): string {
 function cleanProxyError(error: unknown): string {
   if (error instanceof Error) {
     return error.message
-      .replaceAll(/https?:\/\/\S+/gu, '[endpoint]')
+      .replaceAll(/(?:https?|socks4a?|socks5h?):\/\/\S+/giu, '[endpoint]')
       .replaceAll(/\s+/gu, ' ')
       .trim()
       .slice(0, 240)
@@ -343,6 +349,8 @@ export class ProxyService implements NetworkTransport {
   #ready = false
   #error: string | undefined
   #mutationQueue: Promise<void> = Promise.resolve()
+  readonly #routeListeners = new Set<(status: ARXProxyStatus) => void>()
+  #unsubscribeGatewayExit: (() => void) | null = null
 
   constructor(
     session: ProxySession,
@@ -362,6 +370,33 @@ export class ProxyService implements NetworkTransport {
     ) {
       throw new Error('The ARX network response limit is invalid')
     }
+    this.#unsubscribeGatewayExit =
+      this.#gateway.onUnexpectedExit?.(() => {
+        this.#ready = false
+        this.#activeEndpoint = null
+        this.#error =
+          'The local ARX proxy gateway exited unexpectedly. Reconnect in Network settings.'
+        void this.#applyFailClosed().catch(() => undefined)
+        this.#notifyRouteChanged()
+      }) ?? null
+  }
+
+  onRouteChange(listener: (status: ARXProxyStatus) => void): () => void {
+    this.#routeListeners.add(listener)
+    return () => {
+      this.#routeListeners.delete(listener)
+    }
+  }
+
+  #notifyRouteChanged(): void {
+    const status = this.getStatus()
+    for (const listener of this.#routeListeners) {
+      try {
+        listener(status)
+      } catch {
+        // Route change listener errors must not break proxy transitions.
+      }
+    }
   }
 
   async initialize(): Promise<void> {
@@ -371,10 +406,12 @@ export class ProxyService implements NetworkTransport {
       const serialized = await readFile(this.#filePath, 'utf8')
       const parsed = migrateLegacyPolicy(JSON.parse(serialized))
       await this.#activateRoute(parsed.policy)
+      await this.#assertElectronRoute()
       this.#persisted = parsed.policy
       this.#ready = true
       this.#error = undefined
       if (parsed.migrated) await this.#write(parsed.policy)
+      this.#notifyRouteChanged()
     } catch (error) {
       await this.#gateway.stop()
       this.#persisted = null
@@ -418,6 +455,7 @@ export class ProxyService implements NetworkTransport {
         await this.#gateway.stop()
         this.#persisted = null
         this.#error = undefined
+        this.#notifyRouteChanged()
         return this.getStatus()
       } catch (error) {
         await this.#restore(previous)
@@ -454,6 +492,9 @@ export class ProxyService implements NetworkTransport {
       })
 
       try {
+        this.#ready = false
+        this.#activeEndpoint = null
+        this.#notifyRouteChanged()
         await this.#applyFailClosed()
         await this.#gateway.stop()
         await this.#activateRoute(candidate, credentials)
@@ -467,6 +508,7 @@ export class ProxyService implements NetworkTransport {
         this.#persisted = verified
         this.#ready = true
         this.#error = undefined
+        this.#notifyRouteChanged()
         return this.getStatus()
       } catch (error) {
         await this.#restore(previous)
@@ -485,6 +527,9 @@ export class ProxyService implements NetworkTransport {
         selectedAt: new Date().toISOString()
       })
       try {
+        this.#ready = false
+        this.#activeEndpoint = null
+        this.#notifyRouteChanged()
         await this.#applyFailClosed()
         await this.#gateway.stop()
         await this.#activateRoute(candidate)
@@ -493,6 +538,7 @@ export class ProxyService implements NetworkTransport {
         this.#persisted = candidate
         this.#ready = true
         this.#error = undefined
+        this.#notifyRouteChanged()
         return this.getStatus()
       } catch (error) {
         await this.#restore(previous)
@@ -501,12 +547,44 @@ export class ProxyService implements NetworkTransport {
     })
   }
 
-  async fetch(input: string, init?: RequestInit): Promise<Response> {
+  async fetch(input: string, init?: NetworkFetchInit): Promise<Response> {
     this.#assertReady()
-    return limitNetworkResponse(
-      await this.#session.fetch(input, init),
-      this.#maxResponseBytes
-    )
+    const maxBytes = init?.maxResponseBytes ?? this.#maxResponseBytes
+    if (
+      !Number.isSafeInteger(maxBytes) ||
+      maxBytes < 1 ||
+      maxBytes > MAX_EXPLICIT_NETWORK_RESPONSE_BYTES
+    ) {
+      throw new Error('The ARX network response limit is invalid')
+    }
+    const {
+      maxResponseBytes: _maxResponseBytes,
+      timeoutMs: requestedTimeoutMs,
+      ...requestInit
+    } = init ?? {}
+    const timeoutMs = requestedTimeoutMs ?? DEFAULT_NETWORK_FETCH_TIMEOUT_MS
+    let timer: ReturnType<typeof setTimeout> | null = null
+    let effectiveSignal = requestInit.signal
+    if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
+      const controller = new AbortController()
+      timer = setTimeout(() => controller.abort(), timeoutMs)
+      effectiveSignal = requestInit.signal
+        ? AbortSignal.any([requestInit.signal, controller.signal])
+        : controller.signal
+    }
+    try {
+      return limitNetworkResponse(
+        await this.#session.fetch(
+          input,
+          effectiveSignal
+            ? { ...requestInit, signal: effectiveSignal }
+            : requestInit
+        ),
+        maxBytes
+      )
+    } finally {
+      if (timer !== null) clearTimeout(timer)
+    }
   }
 
   async getEthersUrl(
@@ -570,7 +648,7 @@ export class ProxyService implements NetworkTransport {
     return new Promise((resolve, reject) => {
       const socket = connect({
         socket: established.socket,
-        servername: host,
+        ...(isIP(host) === 0 ? { servername: host } : {}),
         rejectUnauthorized: true
       })
       const timer = setTimeout(() => {
@@ -593,8 +671,12 @@ export class ProxyService implements NetworkTransport {
   }
 
   async dispose(): Promise<void> {
+    this.#unsubscribeGatewayExit?.()
+    this.#unsubscribeGatewayExit = null
     this.#ready = false
     this.#activeEndpoint = null
+    this.#notifyRouteChanged()
+    this.#routeListeners.clear()
     await Promise.allSettled([this.#applyFailClosed(), this.#gateway.stop()])
   }
 
@@ -655,7 +737,6 @@ export class ProxyService implements NetworkTransport {
     this.#activeEndpoint = endpoint
     try {
       await this.#applyEndpoint(endpoint)
-      this.#ready = true
     } catch (error) {
       this.#activeEndpoint = null
       this.#ready = false
@@ -665,25 +746,31 @@ export class ProxyService implements NetworkTransport {
   }
 
   async #restore(previous: PersistedPolicy | null): Promise<void> {
+    this.#ready = false
+    this.#activeEndpoint = null
+    this.#persisted = null
     await this.#applyFailClosed()
     await this.#gateway.stop()
-    this.#persisted = null
-    this.#activeEndpoint = null
-    this.#ready = false
-    if (!previous) return
+    if (!previous) {
+      this.#notifyRouteChanged()
+      return
+    }
 
     try {
       await this.#activateRoute(previous)
+      await this.#assertElectronRoute()
       this.#persisted = previous
       this.#ready = true
       this.#error = undefined
+      this.#notifyRouteChanged()
     } catch {
+      this.#ready = false
+      this.#activeEndpoint = null
       await this.#applyFailClosed()
       await this.#gateway.stop()
-      this.#activeEndpoint = null
-      this.#ready = false
       this.#error =
         'The previous connection route could not be restored. Choose a connection mode again.'
+      this.#notifyRouteChanged()
     }
   }
 

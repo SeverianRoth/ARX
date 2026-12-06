@@ -3,7 +3,6 @@ import { createHash, randomUUID } from 'node:crypto'
 import {
   address as bitcoinAddress,
   networks,
-  payments,
   Transaction
 } from 'bitcoinjs-lib'
 import { formatUnits } from 'ethers'
@@ -43,6 +42,7 @@ import {
 } from './swapWalletAccess'
 import { ThorchainRuntime } from './thorchainRuntime'
 import {
+  readBitcoinSwapMemo,
   readBitcoinTransactionStatus,
   ThorchainSettlementTracker
 } from './thorchainSettlementTracker'
@@ -109,19 +109,6 @@ function commitment(intent: ThorchainBitcoinIntent): string {
       })
     )
     .digest('hex')}`
-}
-
-function memoFromTransaction(transaction: Transaction, label: string): string {
-  const memos = transaction.outs.flatMap((output) => {
-    const data = payments.embed({ output: Buffer.from(output.script) }).data
-    return data?.length === 1
-      ? [Buffer.from(data[0]).toString('utf8')]
-      : []
-  })
-  if (memos.length !== 1) {
-    throw new Error(`${label} Bitcoin transaction has no unique OP_RETURN memo`)
-  }
-  return memos[0]
 }
 
 interface ThresholdBitcoinRuntime {
@@ -537,7 +524,7 @@ export class ThorchainBitcoinRouteAdapter implements CrossChainRouteAdapter {
         )
       }
       const internal = this.#consumeQuote(profile, quoteId)
-      await this.#validateLiveVault(internal)
+      await this.#validateLiveVault(internal.intent.inboundAddress)
       if (commitment(internal.intent) !== internal.publicQuote.preparedCommitment) {
         throw new Error(
           `${this.#configuration.label} Bitcoin intent changed after review`
@@ -608,6 +595,9 @@ export class ThorchainBitcoinRouteAdapter implements CrossChainRouteAdapter {
         seed,
         await this.#submitOrReconcile(operation)
       )
+      if (submitted.status === 'failed') {
+        throw new Error(submitted.statusMessage)
+      }
       return {
         txHash: signed.txid,
         status:
@@ -657,7 +647,7 @@ export class ThorchainBitcoinRouteAdapter implements CrossChainRouteAdapter {
   }
 
   async #validateLiveVault(
-    internal: InternalThorchainBitcoinQuote
+    inboundAddress: string
   ): Promise<void> {
     const responses = await this.#runtime.inboundAddresses('BTC')
     const inbounds = responses.map((items) =>
@@ -671,7 +661,7 @@ export class ThorchainBitcoinRouteAdapter implements CrossChainRouteAdapter {
           inbound.halted ||
           inbound.global_trading_paused ||
           inbound.chain_trading_paused ||
-          inbound.address !== internal.intent.inboundAddress
+          inbound.address !== inboundAddress
       )
     ) {
       throw new Error(
@@ -682,7 +672,7 @@ export class ThorchainBitcoinRouteAdapter implements CrossChainRouteAdapter {
 
   async #validatePersisted(
     operation: UnifiedCrossChainSwapOperation
-  ): Promise<void> {
+  ): Promise<string> {
     if (operation.sourceTransaction.format !== 'utxo-hex') {
       throw new Error(
         `Persisted ${this.#configuration.label} Bitcoin source has the wrong format`
@@ -705,7 +695,7 @@ export class ThorchainBitcoinRouteAdapter implements CrossChainRouteAdapter {
       Buffer.from(transaction.outs[0].script),
       networks.bitcoin
     )
-    const memo = memoFromTransaction(transaction, this.#configuration.label)
+    const memo = readBitcoinSwapMemo(transaction, this.#configuration.label)
     const profile = (await this.#store.getState()).walletProfile
     if (!profile || profile.id !== operation.profileId) {
       throw new Error('Persisted cross-chain operation profile is unavailable')
@@ -742,12 +732,13 @@ export class ThorchainBitcoinRouteAdapter implements CrossChainRouteAdapter {
         `Persisted ${this.#configuration.label} Bitcoin intent differs from review`
       )
     }
+    return recipient
   }
 
   async #submitOrReconcile(
     initial: UnifiedCrossChainSwapOperation
   ): Promise<UnifiedCrossChainSwapOperation> {
-    await this.#validatePersisted(initial)
+    const inboundAddress = await this.#validatePersisted(initial)
     let operation = initial
     const status = await mempoolStatus(
       this.#transport,
@@ -781,7 +772,11 @@ export class ThorchainBitcoinRouteAdapter implements CrossChainRouteAdapter {
       }
       return operation
     }
-    if (Date.parse(operation.quoteDeadline) <= Date.now()) {
+    const deadline = Date.parse(operation.quoteDeadline)
+    if (Date.now() < deadline) {
+      await this.#validateLiveVault(inboundAddress)
+    }
+    if (!Number.isFinite(deadline) || Date.now() >= deadline) {
       const expired: UnifiedCrossChainSwapOperation = {
         ...operation,
         status: 'failed',

@@ -508,6 +508,11 @@ export interface RailgunWorkerNetworkResponse {
   readonly error?: string
 }
 
+export interface RailgunWorkerNetworkAbort {
+  readonly type: 'network-abort'
+  readonly id: number
+}
+
 export type RailgunWorkerEvent =
   | {
       readonly type: 'event'
@@ -521,6 +526,7 @@ export type RailgunWorkerEvent =
       readonly error?: string
     }
   | RailgunWorkerNetworkRequest
+  | RailgunWorkerNetworkAbort
 
 export const EMPTY_RAILGUN_BALANCES: AnonymousRailgunBucketBalances =
   Object.freeze({

@@ -59,8 +59,33 @@ import { isRetryableSolanaRpcError } from '../wallet/solanaRpc'
 const ORCA_DIRECT_COMPUTE_UNITS = 350_000
 const ORCA_TWO_HOP_COMPUTE_UNITS = 650_000
 const ORCA_MAX_POOLS_PER_PAIR = 3
+const ORCA_CONTEXT_CACHE_TTL_MS = 5 * 60_000
+const ORCA_CONTEXT_CACHE_MAX_ENTRIES = 16
+const ORCA_POOL_QUOTE_CONCURRENCY = 3
+const ORCA_TWO_HOP_CONCURRENCY = 2
 const ORCA_DEPLOYMENT_ID =
   'orca-whirlpools-sdk-0.21.0-54f7fd53'
+
+async function mapWithConcurrency<T, R>(
+  items: readonly T[],
+  concurrency: number,
+  worker: (item: T) => Promise<R>
+): Promise<R[]> {
+  if (items.length === 0) return []
+  const results = new Array<R>(items.length)
+  let nextIndex = 0
+  const limit = Math.max(1, Math.min(concurrency, items.length))
+  await Promise.all(
+    Array.from({ length: limit }, async () => {
+      while (nextIndex < items.length) {
+        const index = nextIndex
+        nextIndex += 1
+        results[index] = await worker(items[index])
+      }
+    })
+  )
+  return results
+}
 
 interface OrcaDeployment {
   readonly programId: PublicKey
@@ -260,7 +285,8 @@ async function quotePool(
   candidate: Pick<OrcaPoolLeg, 'deployment' | 'pool' | 'fetcher'>,
   fromAsset: SolanaSwapAsset,
   amountIn: bigint,
-  slippageBasisPoints: number
+  slippageBasisPoints: number,
+  fetchOption = PREFER_CACHE
 ): Promise<SwapQuote> {
   return swapQuoteByInputToken(
     candidate.pool,
@@ -269,7 +295,7 @@ async function quotePool(
     Percentage.fromFraction(slippageBasisPoints, 10_000),
     candidate.deployment.programId,
     candidate.fetcher,
-    PREFER_CACHE
+    fetchOption
   )
 }
 
@@ -321,33 +347,38 @@ async function quoteLegs(
         tickSpacing: data.tickSpacing
       }
     }),
-    PREFER_CACHE
+    IGNORE_CACHE
   )
-  const quoted: OrcaPoolLeg[] = []
-  for (const pool of pools) {
-    try {
-      const address = pool.getAddress()
-      const base = {
-        deployment,
-        address,
-        pool,
-        fetcher: context.fetcher,
-        fromAsset,
-        toAsset
+  const settled = await mapWithConcurrency(
+    pools,
+    ORCA_POOL_QUOTE_CONCURRENCY,
+    async (pool): Promise<OrcaPoolLeg | undefined> => {
+      try {
+        const address = pool.getAddress()
+        const base = {
+          deployment,
+          address,
+          pool,
+          fetcher: context.fetcher,
+          fromAsset,
+          toAsset
+        }
+        const quote = await quotePool(
+          base,
+          fromAsset,
+          amountIn,
+          slippageBasisPoints,
+          PREFER_CACHE
+        )
+        return { ...base, quote }
+      } catch (error) {
+        if (isRetryableSolanaRpcError(error)) throw error
+        // A stale/unquotable pool must not suppress other canonical pools.
+        return undefined
       }
-      const quote = await quotePool(
-        base,
-        fromAsset,
-        amountIn,
-        slippageBasisPoints
-      )
-      quoted.push({ ...base, quote })
-    } catch (error) {
-      if (isRetryableSolanaRpcError(error)) throw error
-      // A stale/unquotable pool must not suppress other canonical pools.
     }
-  }
-  return quoted
+  )
+  return settled.filter((leg): leg is OrcaPoolLeg => leg !== undefined)
 }
 
 function bestLeg(legs: readonly OrcaPoolLeg[]): OrcaPoolLeg | undefined {
@@ -649,8 +680,60 @@ function assertPublicRouteFees(
   }
 }
 
+interface CachedOrcaClient {
+  readonly context: WhirlpoolContext
+  readonly client: ReturnType<typeof buildWhirlpoolClient>
+  readonly setConnection: (next: Connection) => void
+  readonly expiresAt: number
+}
+
 export class OrcaWhirlpoolAdapter implements SolanaSwapVenueAdapter {
   readonly id = 'orca' as const
+  readonly #clientCache = new Map<string, CachedOrcaClient>()
+
+  #clientFor(
+    connection: Connection,
+    owner: PublicKey,
+    programId: PublicKey
+  ): {
+    readonly context: WhirlpoolContext
+    readonly client: ReturnType<typeof buildWhirlpoolClient>
+  } {
+    const now = Date.now()
+    for (const [key, entry] of this.#clientCache) {
+      if (entry.expiresAt <= now) this.#clientCache.delete(key)
+    }
+    const cacheKey = `${owner.toBase58()}:${programId.toBase58()}:${connection.rpcEndpoint}`
+    const cached = this.#clientCache.get(cacheKey)
+    if (cached && cached.expiresAt > now) {
+      cached.setConnection(connection)
+      return { context: cached.context, client: cached.client }
+    }
+    if (this.#clientCache.size >= ORCA_CONTEXT_CACHE_MAX_ENTRIES) {
+      const oldest = this.#clientCache.keys().next().value
+      if (oldest !== undefined) this.#clientCache.delete(oldest)
+    }
+    let activeConnection = connection
+    const proxiedConnection = new Proxy(connection, {
+      get(_target, property) {
+        const value = Reflect.get(activeConnection, property, activeConnection)
+        return typeof value === 'function'
+          ? value.bind(activeConnection)
+          : value
+      }
+    })
+    const context = contextFor(proxiedConnection, owner, programId)
+    const client = buildWhirlpoolClient(context)
+    this.#clientCache.set(cacheKey, {
+      context,
+      client,
+      setConnection: (next) => {
+        activeConnection = next
+      },
+      expiresAt: now + ORCA_CONTEXT_CACHE_TTL_MS
+    })
+    return { context, client }
+  }
 
   supports(fromAsset: SolanaSwapAsset, toAsset: SolanaSwapAsset): boolean {
     return fromAsset.optionId !== toAsset.optionId
@@ -673,8 +756,11 @@ export class OrcaWhirlpoolAdapter implements SolanaSwapVenueAdapter {
     // deployment and two-hop combination first only adds RPC load and can make
     // the visible quote expire behind unrelated fallback work.
     for (const deployment of ORCA_DEPLOYMENTS) {
-      const context = contextFor(connection, owner, deployment.programId)
-      const client = buildWhirlpoolClient(context)
+      const { context, client } = this.#clientFor(
+        connection,
+        owner,
+        deployment.programId
+      )
       const directLegs = await quoteLegs(
         connection,
         context,
@@ -696,47 +782,56 @@ export class OrcaWhirlpoolAdapter implements SolanaSwapVenueAdapter {
       if (directLegs.length > 0) break
     }
     if (candidates.length === 0) {
+      const intermediates = SOLANA_SWAP_ASSETS.filter(
+        (intermediateAsset) =>
+          intermediateAsset.optionId !== fromAsset.optionId &&
+          intermediateAsset.optionId !== toAsset.optionId
+      )
       for (const deployment of ORCA_DEPLOYMENTS) {
-        const context = contextFor(connection, owner, deployment.programId)
-        const client = buildWhirlpoolClient(context)
-        for (const intermediateAsset of SOLANA_SWAP_ASSETS) {
-          if (
-            intermediateAsset.optionId === fromAsset.optionId ||
-            intermediateAsset.optionId === toAsset.optionId
-          ) {
-            continue
-          }
-          const first = bestLeg(
-            await quoteLegs(
+        const { context, client } = this.#clientFor(
+          connection,
+          owner,
+          deployment.programId
+        )
+        const twoHopGroups = await mapWithConcurrency(
+          intermediates,
+          ORCA_TWO_HOP_CONCURRENCY,
+          async (intermediateAsset): Promise<OrcaTwoHopCandidate[]> => {
+            const first = bestLeg(
+              await quoteLegs(
+                connection,
+                context,
+                client,
+                deployment,
+                fromAsset,
+                intermediateAsset,
+                amountIn
+              )
+            )
+            if (!first) return []
+            const secondLegs = await quoteLegs(
               connection,
               context,
               client,
               deployment,
-              fromAsset,
               intermediateAsset,
-              amountIn
+              toAsset,
+              toBigInt(first.quote.estimatedAmountOut)
             )
-          )
-          if (!first) continue
-          const secondLegs = await quoteLegs(
-            connection,
-            context,
-            client,
-            deployment,
-            intermediateAsset,
-            toAsset,
-            toBigInt(first.quote.estimatedAmountOut)
-          )
-          for (const second of secondLegs) {
-            if (first.address.equals(second.address)) continue
-            candidates.push({
-              kind: 'two-hop',
-              deployment,
-              intermediateAsset,
-              legs: [first, second]
-            })
+            const matched: OrcaTwoHopCandidate[] = []
+            for (const second of secondLegs) {
+              if (first.address.equals(second.address)) continue
+              matched.push({
+                kind: 'two-hop',
+                deployment,
+                intermediateAsset,
+                legs: [first, second]
+              })
+            }
+            return matched
           }
-        }
+        )
+        for (const group of twoHopGroups) candidates.push(...group)
         if (candidates.length > 0) break
       }
     }
@@ -830,8 +925,11 @@ export class OrcaWhirlpoolAdapter implements SolanaSwapVenueAdapter {
     if (accounts.some((account) => !account)) {
       throw new Error('A quoted Orca pool no longer exists')
     }
-    const context = contextFor(request.connection, owner, programId)
-    const client = buildWhirlpoolClient(context)
+    const { context, client } = this.#clientFor(
+      request.connection,
+      owner,
+      programId
+    )
     const pools = await Promise.all(
       poolAddresses.map((address) => client.getPool(address, IGNORE_CACHE))
     )
@@ -856,7 +954,8 @@ export class OrcaWhirlpoolAdapter implements SolanaSwapVenueAdapter {
         legBase,
         request.quote.fromAsset,
         request.quote.amountIn,
-        request.slippageBasisPoints
+        request.slippageBasisPoints,
+        IGNORE_CACHE
       )
       const candidate: OrcaDirectCandidate = {
         kind: 'direct',
@@ -920,7 +1019,8 @@ export class OrcaWhirlpoolAdapter implements SolanaSwapVenueAdapter {
       firstBase,
       request.quote.fromAsset,
       request.quote.amountIn,
-      0
+      0,
+      IGNORE_CACHE
     )
     const secondBase = {
       deployment,
@@ -934,7 +1034,8 @@ export class OrcaWhirlpoolAdapter implements SolanaSwapVenueAdapter {
       secondBase,
       intermediateAsset,
       toBigInt(firstQuote.estimatedAmountOut),
-      request.slippageBasisPoints
+      request.slippageBasisPoints,
+      IGNORE_CACHE
     )
     const candidate: OrcaTwoHopCandidate = {
       kind: 'two-hop',

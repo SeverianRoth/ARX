@@ -60,6 +60,7 @@ interface BufferedHistoryRecord extends HistoryOrderKey {
   status: HistoryStatus
   gasFeeAtomic: string
   items: BufferedHistoryItem[]
+  balanceChangesTruncated?: true
 }
 
 interface HistoryStreamState {
@@ -334,7 +335,10 @@ function historyRecordForTransaction(
     timestampMs,
     status,
     gasFeeAtomic: gasFee.toString(),
-    items
+    items,
+    ...(transaction.balanceChangesTruncated
+      ? { balanceChangesTruncated: true as const }
+      : {})
   }
 }
 
@@ -350,7 +354,10 @@ function historyItemsForRecord(
     amountAtomic: item.amountAtomic,
     blockReference: record.checkpoint,
     timestamp: historyTimestamp(record.timestampMs),
-    metadata: { gasFeeAtomic: record.gasFeeAtomic }
+    metadata: {
+      gasFeeAtomic: record.gasFeeAtomic,
+      ...(record.balanceChangesTruncated ? { balanceChangesTruncated: true } : {})
+    }
   }))
 }
 
@@ -512,17 +519,23 @@ function parseBufferedItem(value: unknown): BufferedHistoryItem {
 function parseBufferedRecord(value: unknown): BufferedHistoryRecord {
   if (
     !isRecord(value) ||
-    !hasOnlyKeys(value, [
-      'digest',
-      'checkpoint',
-      'timestampMs',
-      'status',
-      'gasFeeAtomic',
-      'items'
-    ]) ||
+    !hasOnlyKeys(
+      value,
+      [
+        'digest',
+        'checkpoint',
+        'timestampMs',
+        'status',
+        'gasFeeAtomic',
+        'items'
+      ],
+      ['balanceChangesTruncated']
+    ) ||
     (value.status !== 'confirmed' && value.status !== 'failed') ||
     !Array.isArray(value.items) ||
-    value.items.length > MAX_HISTORY_ITEMS_PER_TRANSACTION
+    value.items.length > MAX_HISTORY_ITEMS_PER_TRANSACTION ||
+    (value.balanceChangesTruncated !== undefined &&
+      value.balanceChangesTruncated !== true)
   ) {
     throw invalidCursor()
   }
@@ -545,7 +558,10 @@ function parseBufferedRecord(value: unknown): BufferedHistoryRecord {
     ...key,
     status: value.status as HistoryStatus,
     gasFeeAtomic,
-    items
+    items,
+    ...(value.balanceChangesTruncated === true
+      ? { balanceChangesTruncated: true as const }
+      : {})
   }
 }
 

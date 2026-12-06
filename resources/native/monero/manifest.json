@@ -5,7 +5,7 @@
   "upstreamCommit": "4f92268d7c16741cfb41e5bbe2aa46cc260a9ea5",
   "archive": {
     "fileName": "monero-win-x64-v0.18.5.1.zip",
-    "url": "https://downloads.getmonero.org/cli/win64",
+    "url": "https://downloads.getmonero.org/cli/monero-win-x64-v0.18.5.1.zip",
     "sha256": "cf2ae8273977697d9ef2031c7337b781e6e5936578f602444b2990a173a2437d"
   },
   "files": {

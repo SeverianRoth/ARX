@@ -1,5 +1,36 @@
 # Changelog
 
+## 0.1.85 - 2026-12-06
+
+This Windows release includes all patches since the public 0.1.81 release.
+
+### 0.1.82 — Security hardening, multi-chain reliability, and smaller packages
+
+- Hardened the desktop runtime, navigation and webview containment, Content Security Policy headers, local proxy gateway, update verification, and IPC validation.
+- Tightened vault key handling, sensitive-buffer cleanup, transaction-journal durability, and profile state isolation across wallet startup, unlock, and switching.
+- Improved reliability across Bitcoin-family UTXO, Zcash, Monero, Solana, XRP, Stellar, Sui, Aptos, TON, TRON, THORChain, and MAYAChain adapters, including RPC failover, fee and amount validation, and sidecar lifecycle handling.
+- Added pre-broadcast destination and approval guards for EVM cross-chain swaps and bridges, improved Solana token-account handling, and expanded EVM outbound settlement verification to confirm ERC-20 and native payouts directly and report bounded outbound-fee shortfalls.
+- Hardened 0zk private-wallet synchronization, Waku proxy routing, journal serialization, and WalletConnect request handling and cleanup.
+- Fixed UI state leaks across profile switches and modal resets, added inline unlock prompts where needed, and cleaned up swap and private-transfer presentation.
+- Stripped unused build metadata, source maps, type declarations, and non-Windows native binaries from packaged builds, reducing the Windows installer from 452 MB to 336 MB.
+
+### 0.1.83 — BNB Smart Chain and EVM RPC failover
+
+- Fixed EVM RPC failover so transient connection failures, timeouts, and proxy-level network errors rotate cleanly across backup endpoints while keeping blocked-network errors fail-closed.
+- Disabled unsupported JSON-RPC batching on endpoints that reject batched requests and prioritized working official and public BNB Smart Chain endpoints.
+- Switched legacy-fee EVM networks such as BNB Smart Chain to direct gas-price queries instead of EIP-1559 fee queries.
+- Scoped packaged Content Security Policy response headers strictly to local application files so third-party RPC responses are unaffected.
+
+### 0.1.84 — THORChain and MAYAChain Bitcoin deposit recovery
+
+- Fixed Bitcoin swap memo parsing during submission, recovery, and settlement so payment outputs are no longer misread as `OP_RETURN` memos.
+- Updated Bitcoin explorer status checks to verify the full transaction record and transaction ID instead of relying on `/status` responses that can report unknown deposits as pending.
+- Expired unbroadcast Bitcoin deposits now transition cleanly to Failed and stop blocking new swaps, while still-valid deposits awaiting relay re-verify the live source vault and quote deadline.
+
+### 0.1.85 — Clipboard access fix
+
+- Restored clipboard read and write permissions for ARX's own application window after the 0.1.82 permission hardening blocked copying addresses and transaction IDs and pasting inside the app, while keeping all other browser permissions denied.
+
 ## 0.1.81 - 2026-11-22
 
 This Windows release includes all patches since the public 0.1.72 release.

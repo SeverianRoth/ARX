@@ -108,8 +108,9 @@ describe('BSC USDT to BTC completion notification recovery', () => {
           coins: [{ asset: 'BTC.BTC', amount: amountSats.toString() }] }]
       }
       else if (url === `https://blockstream.info/api/tx/${OUTBOUND_HASH}/hex`) return new Response(payout.toHex())
-      else if (url === `https://blockstream.info/api/tx/${OUTBOUND_HASH}/status`) response = {
-        confirmed: bitcoinConfirmed, ...(bitcoinConfirmed ? { block_height: 970_352, block_hash: 'ef'.repeat(32) } : {})
+      else if (url === `https://blockstream.info/api/tx/${OUTBOUND_HASH}`) response = {
+        txid: OUTBOUND_HASH,
+        status: { confirmed: bitcoinConfirmed, ...(bitcoinConfirmed ? { block_height: 970_352, block_hash: 'ef'.repeat(32) } : {}) }
       }
       else return new Response(JSON.stringify({ message: 'transaction does not exist' }), { status: 400 })
       return new Response(JSON.stringify(response), { headers: { 'content-type': 'application/json' } })

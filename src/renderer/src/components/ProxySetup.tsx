@@ -12,7 +12,7 @@ import {
   Wifi,
   X
 } from 'lucide-react'
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 
 import type {
   ARXConnectionMode,
@@ -20,6 +20,7 @@ import type {
   ARXProxyStatus,
   ARXSystemNetworkMode
 } from '../../../shared/proxy'
+import { stripIpcErrorPrefix } from '../features/ipcError'
 
 const Backdrop = styled.div`
   position: fixed;
@@ -414,13 +415,7 @@ const PROTOCOL_LABELS: Record<ARXProxyProtocol, string> = {
 }
 
 function errorMessage(error: unknown): string {
-  if (error instanceof Error) {
-    return error.message.replace(
-      /^Error invoking remote method '[^']+': Error: /u,
-      ''
-    )
-  }
-  return 'Connection setup failed'
+  return stripIpcErrorPrefix(error, 'Connection setup failed')
 }
 
 function successLabel(mode: ARXConnectionMode): string {
@@ -458,6 +453,19 @@ export function ProxySetup({
   const [working, setWorking] = useState(false)
   const [success, setSuccess] = useState<ARXProxyStatus | null>(null)
   const [error, setError] = useState<string | null>(status.error ?? null)
+  const mountedRef = useRef(true)
+  const finishTimerRef = useRef<number | null>(null)
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      if (finishTimerRef.current !== null) {
+        window.clearTimeout(finishTimerRef.current)
+        finishTimerRef.current = null
+      }
+    }
+  }, [])
 
   const sameSavedProxy =
     status.proxy?.protocol === protocol &&
@@ -485,8 +493,14 @@ export function ProxySetup({
 
   const finish = useCallback(
     (nextStatus: ARXProxyStatus): void => {
+      if (!mountedRef.current) return
       setSuccess(nextStatus)
-      window.setTimeout(() => {
+      if (finishTimerRef.current !== null) {
+        window.clearTimeout(finishTimerRef.current)
+      }
+      finishTimerRef.current = window.setTimeout(() => {
+        finishTimerRef.current = null
+        if (!mountedRef.current) return
         onComplete(nextStatus)
         onClose()
       }, 700)
@@ -517,8 +531,10 @@ export function ProxySetup({
       })
       finish(result.status)
     } catch (nextError) {
-      setError(errorMessage(nextError))
-      setWorking(false)
+      if (mountedRef.current) {
+        setError(errorMessage(nextError))
+        setWorking(false)
+      }
     }
   }, [
     finish,
@@ -543,8 +559,10 @@ export function ProxySetup({
         const result = await window.arxProxy.useSystemNetwork(mode)
         finish(result.status)
       } catch (nextError) {
-        setError(errorMessage(nextError))
-        setWorking(false)
+        if (mountedRef.current) {
+          setError(errorMessage(nextError))
+          setWorking(false)
+        }
       }
     },
     [finish, working]

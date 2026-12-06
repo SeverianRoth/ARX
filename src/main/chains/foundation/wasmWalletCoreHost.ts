@@ -333,9 +333,11 @@ export class WasmWalletCoreHost implements WalletCoreHost {
     >
   ): Uint8Array {
     const coin = this.#coin(core, request.coinType)
-    const signatures = core.DataVector.create()
-    const publicKeys = core.DataVector.create()
+    let signatures: ReturnType<WalletCore['DataVector']['create']> | null = null
+    let publicKeys: ReturnType<WalletCore['DataVector']['create']> | null = null
     try {
+      signatures = core.DataVector.create()
+      publicKeys = core.DataVector.create()
       for (const signature of request.signatures) signatures.add(signature)
       for (const publicKey of request.publicKeys) publicKeys.add(publicKey)
       const payload =
@@ -359,8 +361,8 @@ export class WasmWalletCoreHost implements WalletCoreHost {
             )
       return Uint8Array.from(payload)
     } finally {
-      publicKeys.delete()
-      signatures.delete()
+      publicKeys?.delete()
+      signatures?.delete()
     }
   }
 
@@ -371,7 +373,12 @@ export class WasmWalletCoreHost implements WalletCoreHost {
         'The Wallet Core host has been closed'
       )
     }
-    this.#core ??= loadPinnedWalletCore()
+    if (!this.#core) {
+      this.#core = loadPinnedWalletCore().catch((error: unknown) => {
+        this.#core = undefined
+        throw error
+      })
+    }
     return this.#core
   }
 }

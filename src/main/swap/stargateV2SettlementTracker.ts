@@ -33,7 +33,10 @@ import {
 } from './stargateV2Transaction'
 
 const DESTINATION_SCAN_CHUNK = 2_000
+const MAX_DESTINATION_SCAN_BLOCKS_PER_POLL = 20_000
+const SCAN_CURSOR_REORG_OVERLAP = 5
 const TIMESTAMP_SAFETY_SECONDS = 3_600
+const INITIAL_BACKWARD_SEARCH_STEP = 2_000
 
 function explorerUrl(networkId: keyof typeof EVM_NETWORKS, hash: string): string {
   return `${EVM_NETWORKS[networkId].explorerUrl}/tx/${hash}`
@@ -90,10 +93,33 @@ function historyItem(
 
 async function blockAtOrBefore(
   provider: JsonRpcProvider,
-  timestamp: number
+  timestamp: number,
+  latest: number
 ): Promise<number> {
-  let low = 0
-  let high = await provider.getBlockNumber()
+  const latestBlock = await provider.getBlock(latest)
+  if (!latestBlock) {
+    throw new Error('Destination RPC omitted the latest block during recovery')
+  }
+  if (latestBlock.timestamp <= timestamp) return latest
+
+  // Step backward exponentially from latest so recent cross-chain transfers
+  // bracket the target block in 1-3 RPC calls instead of binary searching from
+  // genesis (~25-29 RPC calls).
+  let high = latest
+  let low = latest
+  let step = INITIAL_BACKWARD_SEARCH_STEP
+  while (low > 0) {
+    const candidate = Math.max(0, low - step)
+    const block = await provider.getBlock(candidate)
+    if (!block) throw new Error('Destination RPC omitted a block during recovery')
+    if (block.timestamp <= timestamp) {
+      low = candidate
+      break
+    }
+    high = candidate
+    low = candidate
+    step *= 2
+  }
   while (low < high) {
     const middle = Math.ceil((low + high) / 2)
     const block = await provider.getBlock(middle)
@@ -111,15 +137,31 @@ async function findDestinationLog(input: {
   readonly guid: string
   readonly recipient: string
   readonly sourceTimestamp: number
-}): Promise<Log | undefined> {
+  readonly lastScannedBlock?: number
+}): Promise<{ readonly log?: Log; readonly lastScannedBlock: number }> {
   const latest = await input.provider.getBlockNumber()
-  const start = await blockAtOrBefore(
-    input.provider,
-    Math.max(0, input.sourceTimestamp - TIMESTAMP_SAFETY_SECONDS)
+  const start =
+    input.lastScannedBlock !== undefined
+      ? Math.max(0, input.lastScannedBlock - SCAN_CURSOR_REORG_OVERLAP)
+      : await blockAtOrBefore(
+          input.provider,
+          Math.max(0, input.sourceTimestamp - TIMESTAMP_SAFETY_SECONDS),
+          latest
+        )
+  if (start > latest) {
+    return { lastScannedBlock: latest }
+  }
+  const scanEnd = Math.min(
+    latest,
+    start + MAX_DESTINATION_SCAN_BLOCKS_PER_POLL - 1
   )
   const recipientTopic = zeroPadValue(getAddress(input.recipient), 32)
-  for (let fromBlock = start; fromBlock <= latest; fromBlock += DESTINATION_SCAN_CHUNK) {
-    const toBlock = Math.min(latest, fromBlock + DESTINATION_SCAN_CHUNK - 1)
+  for (
+    let fromBlock = start;
+    fromBlock <= scanEnd;
+    fromBlock += DESTINATION_SCAN_CHUNK
+  ) {
+    const toBlock = Math.min(scanEnd, fromBlock + DESTINATION_SCAN_CHUNK - 1)
     const logs = await input.provider.getLogs({
       address: getAddress(input.address),
       topics: [input.topic, input.guid, recipientTopic],
@@ -129,9 +171,11 @@ async function findDestinationLog(input: {
     if (logs.length > 1) {
       throw new Error('Stargate recovery found duplicate destination deliveries')
     }
-    if (logs.length === 1) return logs[0]
+    if (logs.length === 1) {
+      return { log: logs[0], lastScannedBlock: toBlock }
+    }
   }
-  return undefined
+  return { lastScannedBlock: scanEnd }
 }
 
 export function validateStargateV2SourceReceiptFacts(
@@ -257,6 +301,8 @@ export function validateStargateV2SourceReceiptFacts(
 export class StargateV2SettlementTracker {
   readonly #transport: NetworkTransport
   readonly #store: PublicStateStore
+  readonly #scanCursors = new Map<string, number>()
+  readonly #sourceTimestamps = new Map<string, number>()
 
   constructor(transport: NetworkTransport, store: PublicStateStore) {
     this.#transport = transport
@@ -307,7 +353,10 @@ export class StargateV2SettlementTracker {
           initial.sourceTransaction.txHash
         )
         if (!receipt) return initial
+        const cursorKey = `${initial.id}:${destinationAsset.networkId}`
         if (receipt.status !== 1) {
+          this.#scanCursors.delete(cursorKey)
+          this.#sourceTimestamps.delete(initial.id)
           const failed: UnifiedCrossChainSwapOperation = {
             ...initial,
             status: 'failed',
@@ -323,8 +372,15 @@ export class StargateV2SettlementTracker {
           receipt,
           initial
         )
-        const sourceBlock = await sourceProvider.getBlock(receipt.blockNumber)
-        if (!sourceBlock) throw new Error('Source RPC omitted the Stargate block')
+        let sourceTimestamp = this.#sourceTimestamps.get(initial.id)
+        if (sourceTimestamp === undefined) {
+          const sourceBlock = await sourceProvider.getBlock(receipt.blockNumber)
+          if (!sourceBlock) {
+            throw new Error('Source RPC omitted the Stargate block')
+          }
+          sourceTimestamp = sourceBlock.timestamp
+          this.#sourceTimestamps.set(initial.id, sourceTimestamp)
+        }
         let current = initial
         if (initial.recovery.secondaryId !== sourceEvent.guid) {
           current = {
@@ -344,14 +400,17 @@ export class StargateV2SettlementTracker {
           async (destinationProvider) => {
             const event = destination.poolInterface.getEvent('OFTReceived')
             if (!event) throw new Error('Official Stargate ABI omitted OFTReceived')
-            const log = await findDestinationLog({
+            const scan = await findDestinationLog({
               provider: destinationProvider,
               address: destination.poolAddress,
               topic: event.topicHash,
               guid: sourceEvent.guid,
               recipient: initial.destinationAddress,
-              sourceTimestamp: sourceBlock.timestamp
+              sourceTimestamp,
+              lastScannedBlock: this.#scanCursors.get(cursorKey)
             })
+            this.#scanCursors.set(cursorKey, scan.lastScannedBlock)
+            const log = scan.log
             if (!log) return current
             const destinationReceipt = await destinationProvider.getTransactionReceipt(
               log.transactionHash
@@ -405,6 +464,8 @@ export class StargateV2SettlementTracker {
               updatedAt: new Date().toISOString(),
               completedAt: new Date().toISOString()
             }
+            this.#scanCursors.delete(cursorKey)
+            this.#sourceTimestamps.delete(initial.id)
             await this.persist(completed)
             return completed
           }

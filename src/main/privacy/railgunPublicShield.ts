@@ -45,6 +45,9 @@ const PREVIEW_TTL_MS = 5 * 60_000
 const CONFIRMATION_TIMEOUT_MS = 180_000
 const GAS_MARGIN_NUMERATOR = 125n
 const GAS_MARGIN_DENOMINATOR = 100n
+const FEE_HEADROOM_NUMERATOR = 125n
+const FEE_HEADROOM_DENOMINATOR = 100n
+const EXACT_APPROVAL_GAS_FALLBACK = 50_000n
 
 // A live Ethereum V2 shield can exceed 750k gas after the required 25% signing
 // margin. This remains a fail-closed per-transaction ceiling; the planner and
@@ -137,6 +140,16 @@ function gasLimitWithMargin(estimate: bigint): bigint {
   return (
     (estimate * GAS_MARGIN_NUMERATOR + GAS_MARGIN_DENOMINATOR - 1n) /
     GAS_MARGIN_DENOMINATOR
+  )
+}
+
+export function reviewedShieldFeeLimit(feePerGas: bigint): bigint {
+  if (feePerGas <= 0n) {
+    throw new Error('Ethereum RPC returned an invalid gas fee limit')
+  }
+  return (
+    (feePerGas * FEE_HEADROOM_NUMERATOR + FEE_HEADROOM_DENOMINATOR - 1n) /
+    FEE_HEADROOM_DENOMINATOR
   )
 }
 
@@ -389,12 +402,14 @@ export class RailgunPublicShieldPlanner {
             })
           : undefined,
         approvalRequired
-          ? provider.estimateGas({
-              from: owner,
-              to: tokenAddress,
-              data: approvalData,
-              value: 0n
-            })
+          ? resetRequired
+            ? EXACT_APPROVAL_GAS_FALLBACK
+            : provider.estimateGas({
+                from: owner,
+                to: tokenAddress,
+                data: approvalData,
+                value: 0n
+              })
           : undefined,
         deferGasEstimateUntilExecutable
           ? undefined
@@ -781,13 +796,20 @@ export class RailgunPublicShieldExecutor {
     if (gasLimit <= 0n || maxFeePerGas <= 0n) {
       throw new Error(`Anonymous funding ${kind} has invalid reviewed fee limits`)
     }
+    const maxPriorityFeePerGas =
+      plan.maxPriorityFeePerGasAtomic === undefined
+        ? undefined
+        : BigInt(plan.maxPriorityFeePerGasAtomic)
     return {
       gasLimit,
-      maxFeePerGas,
-      ...(plan.maxPriorityFeePerGasAtomic === undefined
+      maxFeePerGas: reviewedShieldFeeLimit(maxFeePerGas),
+      ...(maxPriorityFeePerGas === undefined
         ? {}
         : {
-            maxPriorityFeePerGas: BigInt(plan.maxPriorityFeePerGasAtomic)
+            maxPriorityFeePerGas:
+              maxPriorityFeePerGas > 0n
+                ? reviewedShieldFeeLimit(maxPriorityFeePerGas)
+                : 0n
           })
     }
   }

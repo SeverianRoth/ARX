@@ -210,6 +210,10 @@ export class TronAdapter implements ChainAdapter<TronAdapterTypeMap> {
   readonly #context: ChainAdapterContext
   readonly #networks: ReadonlyMap<string, TronNetworkConfig>
   readonly #signingKeys = new Map<string, SigningKeyReference>()
+  readonly #validatedTokenMetadata = new Map<
+    string,
+    { readonly name: string; readonly symbol: string; readonly decimals: number }
+  >()
 
   constructor(
     context: ChainAdapterContext,
@@ -938,6 +942,21 @@ export class TronAdapter implements ChainAdapter<TronAdapterTypeMap> {
     owner: TronPublicAccount,
     token: TronTokenDefinition
   ): Promise<void> {
+    const cacheKey = `${owner.networkId}\0${decodeTronAddress(token.contractAddress).hex}`
+    const cached = this.#validatedTokenMetadata.get(cacheKey)
+    if (cached) {
+      if (
+        cached.name !== token.name ||
+        cached.symbol !== token.symbol ||
+        cached.decimals !== token.decimals
+      ) {
+        throw new ChainAdapterError(
+          'verification_failed',
+          `${token.symbol} contract metadata does not match the configured asset`
+        )
+      }
+      return
+    }
     const name = await this.#constantCall(client, owner, token, 'name()')
     const symbol = await this.#constantCall(client, owner, token, 'symbol()')
     const decimals = await this.#constantCall(client, owner, token, 'decimals()')
@@ -952,6 +971,11 @@ export class TronAdapter implements ChainAdapter<TronAdapterTypeMap> {
         `${token.symbol} contract metadata does not match the configured asset`
       )
     }
+    this.#validatedTokenMetadata.set(cacheKey, {
+      name: actual.name,
+      symbol: actual.symbol,
+      decimals: actual.decimals
+    })
   }
 
   async #tokenBalance(

@@ -4,9 +4,11 @@ import { TW } from '@trustwallet/wallet-core'
 import { PubKey } from 'cosmjs-types/cosmos/crypto/secp256k1/keys'
 import {
   AuthInfo,
+  SignDoc,
   TxBody,
   TxRaw
 } from 'cosmjs-types/cosmos/tx/v1beta1/tx'
+import * as ecc from 'tiny-secp256k1'
 
 import type { PreparedTransaction } from '../foundation/preparedTransaction'
 import { ChainAdapterError } from '../foundation/errors'
@@ -380,6 +382,16 @@ export function verifySignedThorMayaTransaction(input: {
         !sameBytes(signature, input.expectedSignature.subarray(0, 64)))
     ) {
       throw new Error('signed envelope fields changed')
+    }
+    const signDocBytes = SignDoc.encode({
+      bodyBytes: raw.bodyBytes,
+      authInfoBytes: raw.authInfoBytes,
+      chainId: transaction.chainData.protocolChainId,
+      accountNumber: BigInt(transaction.chainData.accountNumber)
+    }).finish()
+    const signDocDigest = createHash('sha256').update(signDocBytes).digest()
+    if (!ecc.verify(signDocDigest, expectedPublicKey, signature)) {
+      throw new Error('signed envelope secp256k1 signature is invalid')
     }
     const any = body.messages[0]
     if (transaction.chainData.transactionKind === 'deposit') {

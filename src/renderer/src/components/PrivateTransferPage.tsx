@@ -27,7 +27,13 @@ import type {
   WithdrawalActivityReport
 } from '../../../shared/privacy'
 import type { OperationalWalletProfileKind } from '../../../shared/wallet'
-import { formatTokenAmount } from '../features/wallet/format'
+import { stripIpcErrorPrefix } from '../features/ipcError'
+import { formatPlainDecimal, formatTokenAmount } from '../features/wallet/format'
+import {
+  selectPortfolioRefreshing,
+  selectRuntimeError,
+  selectWalletAssets
+} from '../features/wallet/selectors'
 import { useAppSelector } from '../hooks'
 import {
   formatAtomicAmount,
@@ -262,7 +268,8 @@ const CloseAction = styled.button`
   background: transparent;
   font-size: 11px;
 
-  &:hover { color: #ededed; }
+  &:hover:not(:disabled) { color: #ededed; }
+  &:disabled { cursor: default; opacity: 0.4; }
 `
 
 const FormGrid = styled.div`
@@ -382,6 +389,11 @@ const SourceButton = styled.button`
   &[data-active='true'] {
     color: #ededed;
     background: #181818;
+  }
+
+  &:disabled {
+    cursor: default;
+    opacity: 0.45;
   }
 `
 
@@ -695,9 +707,7 @@ interface PrivateAssetViewProps {
 }
 
 function displayError(error: unknown): { summary: string; detail: string } {
-  const detail = error instanceof Error
-    ? error.message.replace(/^Error invoking remote method '[^']+': Error: /u, '')
-    : 'The private action failed'
+  const detail = stripIpcErrorPrefix(error, 'The private action failed')
   const missingRuntimeDependency =
     /Cannot find module ['"]\.\/get-arguments-with-directives\.js['"]/u.test(detail)
   const firstLine = detail.split('\n')[0].trim()
@@ -715,10 +725,8 @@ function positiveDecimal(value: string): boolean {
 
 function decimalInput(value: number, maximumFractionDigits: number): string {
   if (!Number.isFinite(value) || value <= 0) return ''
-  return new Intl.NumberFormat('en-US', {
-    useGrouping: false,
-    maximumFractionDigits
-  }).format(value)
+  const formatted = formatPlainDecimal(value, maximumFractionDigits)
+  return formatted === '0' ? '' : formatted
 }
 
 function decimalAtomic(value: string, decimals: number): bigint | null {
@@ -821,6 +829,45 @@ function newestActivityFirst(
   return right.sortBlock - left.sortBlock
 }
 
+function PoiAvailabilityLine({
+  operation
+}: {
+  operation: AnonymousFundingOperation
+}): React.JSX.Element {
+  const needsCountdown =
+    operation.stage === 'shield-confirmed' ||
+    operation.stage === 'poi-standby'
+  const [nowMilliseconds, setNowMilliseconds] = useState(() => Date.now())
+
+  useEffect(() => {
+    if (!needsCountdown) return
+    const tick = (): void => {
+      if (!document.hidden) setNowMilliseconds(Date.now())
+    }
+    tick()
+    const timer = window.setInterval(tick, 1_000)
+    const onVisibilityChange = (): void => tick()
+    document.addEventListener('visibilitychange', onVisibilityChange)
+    return () => {
+      window.clearInterval(timer)
+      document.removeEventListener('visibilitychange', onVisibilityChange)
+    }
+  }, [needsCountdown])
+
+  return (
+    <PoiAvailability
+      data-ready={operation.stage === 'spendable'}
+      data-failed={operation.stage === 'failed'}
+    >
+      <Clock3 size={12} />
+      {privateTransferPoiAvailabilityLabel(operation, nowMilliseconds)}
+      {operation.eligibilityBlock
+        ? ` · eligibility block ${operation.eligibilityBlock}`
+        : ''}
+    </PoiAvailability>
+  )
+}
+
 export function PrivateAssetView({
   activeProfile,
   asset,
@@ -828,11 +875,9 @@ export function PrivateAssetView({
   onBack,
   onTransactionFlowChange
 }: PrivateAssetViewProps): React.JSX.Element {
-  const {
-    assets: publicAssets,
-    portfolioRefreshing,
-    runtimeError: publicWalletError
-  } = useAppSelector((state) => state.wallet)
+  const publicAssets = useAppSelector(selectWalletAssets)
+  const portfolioRefreshing = useAppSelector(selectPortfolioRefreshing)
+  const publicWalletError = useAppSelector(selectRuntimeError)
   const isUsdt = asset === '0zk-usdt'
   const decimals = isUsdt ? 6 : 18
   const symbol = isUsdt ? '0zk USDT' : '0zk ETH'
@@ -861,16 +906,42 @@ export function PrivateAssetView({
   const [loadError, setLoadError] =
     useState<{ summary: string; detail: string } | null>(null)
   const [copied, setCopied] = useState(false)
-  const loadInFlight = useRef<Promise<void> | null>(null)
+  const loadInFlight = useRef<Map<AnonymousPrivateAsset, Promise<void>>>(new Map())
+  const mountedRef = useRef(true)
+  const activeAssetRef = useRef<AnonymousPrivateAsset>(asset)
+  const reviewRequestIdRef = useRef(0)
+  const busyRef = useRef<'refresh' | 'review' | 'authorize' | null>(null)
+  const copyAddressTimerRef = useRef<number | null>(null)
+
+  activeAssetRef.current = asset
+  busyRef.current = busy
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      reviewRequestIdRef.current += 1
+      if (copyAddressTimerRef.current !== null) {
+        window.clearTimeout(copyAddressTimerRef.current)
+        copyAddressTimerRef.current = null
+      }
+      onTransactionFlowChange(false)
+    }
+  }, [onTransactionFlowChange])
 
   const load = useCallback((strict = false): Promise<void> => {
-    if (loadInFlight.current) return loadInFlight.current
+    const existing = loadInFlight.current.get(asset)
+    if (existing) return existing
+    const targetAsset = asset
+    const isCurrent = (): boolean =>
+      mountedRef.current && activeAssetRef.current === targetAsset
     const task = (async (): Promise<void> => {
       let nextLoadError: { summary: string; detail: string } | null = null
       let statusFailure: unknown | null = null
       let nextStatus: AnonymousRailgunStatus | null = null
       try {
         nextStatus = await window.arxAnonymous.getStatus()
+        if (!isCurrent()) return
         setStatus(nextStatus)
         if (nextStatus.error) {
           nextLoadError = displayError(new Error(nextStatus.error))
@@ -880,6 +951,7 @@ export function PrivateAssetView({
           )
         }
       } catch (error) {
+        if (!isCurrent()) return
         statusFailure = error
         nextLoadError = displayError(error)
       }
@@ -891,12 +963,13 @@ export function PrivateAssetView({
         ? window.arxAnonymous.getPrivateHistory()
         : Promise.resolve(null)
       const secondaryResults = Promise.allSettled([
-        window.arxAnonymous.getWithdrawalActivity(asset),
+        window.arxAnonymous.getWithdrawalActivity(targetAsset),
         historyRequest,
         window.arxAnonymous.listPrivateOperations(),
         window.arxPrivateTransfer.listOperations()
       ])
       const results = await secondaryResults
+      if (!isCurrent()) return
       if (results[0].status === 'fulfilled') setActivity(results[0].value ?? null)
       if (results[1].status === 'fulfilled' && results[1].value !== null) {
         setHistory(results[1].value)
@@ -911,15 +984,18 @@ export function PrivateAssetView({
         throw statusFailure ?? failure?.reason
       }
     })()
-    loadInFlight.current = task
+    loadInFlight.current.set(targetAsset, task)
     const clear = (): void => {
-      if (loadInFlight.current === task) loadInFlight.current = null
+      if (loadInFlight.current.get(targetAsset) === task) {
+        loadInFlight.current.delete(targetAsset)
+      }
     }
     void task.then(clear, clear)
     return task
   }, [asset])
 
   useEffect(() => {
+    reviewRequestIdRef.current += 1
     setAction(null)
     setSourceAsset(isUsdt ? 'usdt' : 'eth')
     setShieldOutReceiveAsset(isUsdt ? 'usdt' : 'eth')
@@ -927,6 +1003,7 @@ export function PrivateAssetView({
     setRecipient('')
     setFundingPreview(null)
     setPrivatePreview(null)
+    setActivity(null)
     setError(null)
     setLoadError(null)
     void load().catch(() => undefined)
@@ -934,16 +1011,24 @@ export function PrivateAssetView({
 
   useEffect(() => {
     if (!unlocked) return
-    const timer = window.setInterval(
-      () => void load().catch(() => undefined),
-      POLL_MS
-    )
-    return () => window.clearInterval(timer)
+    const poll = (): void => {
+      if (!document.hidden) void load().catch(() => undefined)
+    }
+    const timer = window.setInterval(poll, POLL_MS)
+    const onVisibilityChange = (): void => poll()
+    document.addEventListener('visibilitychange', onVisibilityChange)
+    return () => {
+      window.clearInterval(timer)
+      document.removeEventListener('visibilitychange', onVisibilityChange)
+    }
   }, [load, unlocked])
 
   useEffect(() => {
     const close = (event: KeyboardEvent): void => {
       if (event.key === 'Escape') {
+        if (busyRef.current !== null || document.querySelector('[role="dialog"]')) {
+          return
+        }
         event.preventDefault()
         onBack()
       }
@@ -1006,26 +1091,20 @@ export function PrivateAssetView({
       }))
     ].sort(newestActivityFirst)
   }, [assetHistory, assetPrivateOperations])
-  const [nowMilliseconds, setNowMilliseconds] = useState(() => Date.now())
-  const hasPoiCountdown = assetFundingOperations.some(
-    (operation) => operation.stage === 'shield-confirmed' ||
-      operation.stage === 'poi-standby'
+  const publicEthBalance = useMemo(
+    () =>
+      publicAssets
+        .find((item) => item.id === 'eth')
+        ?.networks.find((network) => network.id === 'ethereum')?.balance ?? 0,
+    [publicAssets]
   )
-  useEffect(() => {
-    if (!hasPoiCountdown) return
-    setNowMilliseconds(Date.now())
-    const timer = window.setInterval(
-      () => setNowMilliseconds(Date.now()),
-      1_000
-    )
-    return () => window.clearInterval(timer)
-  }, [hasPoiCountdown])
-  const publicEthBalance = publicAssets
-    .find((item) => item.id === 'eth')
-    ?.networks.find((network) => network.id === 'ethereum')?.balance ?? 0
-  const publicUsdtBalance = publicAssets
-    .find((item) => item.id === 'usdt')
-    ?.networks.find((network) => network.id === 'ethereum')?.balance ?? 0
+  const publicUsdtBalance = useMemo(
+    () =>
+      publicAssets
+        .find((item) => item.id === 'usdt')
+        ?.networks.find((network) => network.id === 'ethereum')?.balance ?? 0,
+    [publicAssets]
+  )
   const shieldSourceAsset = isUsdt ? sourceAsset : 'eth'
   const publicSourceBalance = shieldSourceAsset === 'usdt'
     ? publicUsdtBalance
@@ -1054,12 +1133,14 @@ export function PrivateAssetView({
     amountWithinBalance &&
     (action !== 'send' || /^0zk[0-9a-z]+$/u.test(recipient))
   const resetReview = (): void => {
+    reviewRequestIdRef.current += 1
     setFundingPreview(null)
     setPrivatePreview(null)
     setError(null)
   }
 
   const chooseAction = (next: AssetAction): void => {
+    if (busyRef.current !== null) return
     setAction((current) => current === next ? null : next)
     setAmount('')
     setRecipient('')
@@ -1067,7 +1148,14 @@ export function PrivateAssetView({
   }
 
   const review = async (): Promise<void> => {
-    if (!action || !canReview) return
+    if (!action || !canReview || busyRef.current !== null) return
+    const requestId = ++reviewRequestIdRef.current
+    const targetAsset = asset
+    const isCurrent = (): boolean =>
+      mountedRef.current &&
+      reviewRequestIdRef.current === requestId &&
+      activeAssetRef.current === targetAsset
+    busyRef.current = 'review'
     setBusy('review')
     setError(null)
     onTransactionFlowChange(true)
@@ -1076,20 +1164,21 @@ export function PrivateAssetView({
         const next = await window.arxPrivateTransfer.preview({
           sourceAsset: isUsdt ? sourceAsset : 'eth',
           sourceAmount: amount,
-          targetAsset: asset
+          targetAsset
         })
+        if (!isCurrent()) return
         setFundingPreview(next)
         setPrivatePreview(null)
       } else {
         const next = action === 'swap'
           ? await window.arxAnonymous.previewPrivateSwap({
-              inputAsset: asset,
+              inputAsset: targetAsset,
               amount
             })
           : action === 'send'
             ? await window.arxAnonymous.previewPrivateTransfer({
                 recipientRailgunAddress: recipient,
-                asset,
+                asset: targetAsset,
                 amount
               })
             : isUsdt && shieldOutReceiveAsset === 'eth'
@@ -1101,6 +1190,7 @@ export function PrivateAssetView({
                   kind: isUsdt ? 'usdt' : 'weth-to-native-eth',
                   amount
                 })
+        if (!isCurrent()) return
         setPrivatePreview(next)
         setFundingPreview(null)
         if (next.withdrawalActivity) setActivity(next.withdrawalActivity)
@@ -1108,16 +1198,21 @@ export function PrivateAssetView({
       setTab(action === 'shield' ? 'route' : 'activity')
       await load()
     } catch (nextError) {
-      resetReview()
-      setError(displayError(nextError))
+      if (isCurrent()) {
+        resetReview()
+        setError(displayError(nextError))
+      }
     } finally {
       onTransactionFlowChange(false)
-      setBusy(null)
+      if (busyRef.current === 'review') busyRef.current = null
+      if (mountedRef.current) setBusy(null)
     }
   }
 
   const authorize = async (): Promise<void> => {
-    if (!fundingPreview && !privatePreview) return
+    if ((!fundingPreview && !privatePreview) || busyRef.current !== null) return
+    const targetAsset = asset
+    busyRef.current = 'authorize'
     setBusy('authorize')
     setError(null)
     onTransactionFlowChange(true)
@@ -1127,6 +1222,7 @@ export function PrivateAssetView({
       } else if (privatePreview) {
         await window.arxAnonymous.authorizePrivateOperation(privatePreview.id)
       }
+      if (!mountedRef.current || activeAssetRef.current !== targetAsset) return
       setFundingPreview(null)
       setPrivatePreview(null)
       setAction(null)
@@ -1134,30 +1230,47 @@ export function PrivateAssetView({
       setRecipient('')
       await load(true)
     } catch (nextError) {
-      setError(displayError(nextError))
+      if (mountedRef.current && activeAssetRef.current === targetAsset) {
+        setError(displayError(nextError))
+      }
     } finally {
       onTransactionFlowChange(false)
-      setBusy(null)
+      if (busyRef.current === 'authorize') busyRef.current = null
+      if (mountedRef.current) setBusy(null)
     }
   }
 
   const refresh = async (): Promise<void> => {
+    if (busyRef.current !== null) return
+    busyRef.current = 'refresh'
     setBusy('refresh')
     setLoadError(null)
     try {
       await load(true)
     } catch (nextError) {
-      setLoadError(displayError(nextError))
+      if (mountedRef.current) setLoadError(displayError(nextError))
     } finally {
-      setBusy(null)
+      if (busyRef.current === 'refresh') busyRef.current = null
+      if (mountedRef.current) setBusy(null)
     }
   }
 
   const copyAddress = async (): Promise<void> => {
     if (!status?.railgunAddress) return
-    await navigator.clipboard.writeText(status.railgunAddress)
-    setCopied(true)
-    window.setTimeout(() => setCopied(false), 1_400)
+    try {
+      await navigator.clipboard.writeText(status.railgunAddress)
+      if (!mountedRef.current) return
+      setCopied(true)
+      if (copyAddressTimerRef.current !== null) {
+        window.clearTimeout(copyAddressTimerRef.current)
+      }
+      copyAddressTimerRef.current = window.setTimeout(() => {
+        copyAddressTimerRef.current = null
+        if (mountedRef.current) setCopied(false)
+      }, 1_400)
+    } catch {
+      // Clipboard access can be denied in restricted environments.
+    }
   }
 
   const shieldOutPublicSymbol =
@@ -1244,13 +1357,13 @@ export function PrivateAssetView({
         )}
 
         <Actions aria-label={`${symbol} actions`}>
-          <ActionButton type="button" data-active={action === 'shield'} onClick={() => chooseAction('shield')}>
+          <ActionButton type="button" disabled={busy !== null} data-active={action === 'shield'} onClick={() => chooseAction('shield')}>
             <ArrowDownToLine size={17} /> Shield in
           </ActionButton>
-          <ActionButton type="button" data-active={action === 'out'} onClick={() => chooseAction('out')}>
+          <ActionButton type="button" disabled={busy !== null} data-active={action === 'out'} onClick={() => chooseAction('out')}>
             <ArrowUpFromLine size={17} /> Shield out
           </ActionButton>
-          <ActionButton type="button" data-active={action === 'send'} onClick={() => chooseAction('send')}>
+          <ActionButton type="button" disabled={busy !== null} data-active={action === 'send'} onClick={() => chooseAction('send')}>
             <Send size={16} /> Private send
           </ActionButton>
         </Actions>
@@ -1270,7 +1383,16 @@ export function PrivateAssetView({
                       : 'This is a separate, explicitly authorized private operation.'}
                 </PanelMeta>
               </div>
-              <CloseAction type="button" onClick={() => setAction(null)}>Close</CloseAction>
+              <CloseAction
+                type="button"
+                disabled={busy !== null}
+                onClick={() => {
+                  setAction(null)
+                  resetReview()
+                }}
+              >
+                Close
+              </CloseAction>
             </PanelHeader>
             {action === 'shield' && isUsdt && (
               <SourceToggle aria-label="Public source asset">
@@ -1278,6 +1400,7 @@ export function PrivateAssetView({
                   <SourceButton
                     key={source}
                     type="button"
+                    disabled={busy !== null}
                     data-active={sourceAsset === source}
                     onClick={() => {
                       setSourceAsset(source)
@@ -1539,11 +1662,7 @@ export function PrivateAssetView({
                         <span>{operation.sourceAmount} {operation.sourceAsset.toUpperCase()} → {operation.terminalAsset === '0zk-weth' ? '0zk ETH' : '0zk USDT'}</span>
                         <span>{operation.shieldHash ?? operation.publicSwapHash ?? operation.id}</span>
                       </OperationMeta>
-                      <PoiAvailability data-ready={operation.stage === 'spendable'} data-failed={operation.stage === 'failed'}>
-                        <Clock3 size={12} />
-                        {privateTransferPoiAvailabilityLabel(operation, nowMilliseconds)}
-                        {operation.eligibilityBlock ? ` · eligibility block ${operation.eligibilityBlock}` : ''}
-                      </PoiAvailability>
+                      <PoiAvailabilityLine operation={operation} />
                     </OperationCard>
                   ))}
                 </List>

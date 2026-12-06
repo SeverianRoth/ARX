@@ -79,7 +79,7 @@ describe('native THORChain and MAYAChain wallet vertical slice', () => {
         if (url.pathname.includes('/cosmos/bank/v1beta1/balances/')) {
           return new Response(
             JSON.stringify({
-              balances: [{ denom: config.denom, amount: '123456789' }],
+              balances: [{ denom: config.denom, amount: '50000000000' }],
               pagination: { next_key: null, total: '1' }
             }),
             { status: 200, headers }
@@ -227,7 +227,7 @@ describe('native THORChain and MAYAChain wallet vertical slice', () => {
           assetId,
           symbol: config.symbol,
           decimals: config.decimals,
-          amountAtomic: '123456789'
+          amountAtomic: '50000000000'
         })
       ])
       const recipient =

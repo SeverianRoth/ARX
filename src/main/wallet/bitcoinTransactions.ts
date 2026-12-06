@@ -47,7 +47,8 @@ import { parseNonnegativeDecimalUnits } from './amounts'
 import {
   deriveBtcAddressFromXpub,
   deriveBtcPrivateNode,
-  deriveBtcPublicKeyFromXpub
+  deriveBtcPublicKeyFromXpub,
+  wipeBtcPrivateNode
 } from './derivation'
 import { addressToElectrumScriptHash, ElectrumClient } from './electrum'
 import {
@@ -386,14 +387,14 @@ export function selectBitcoinCoins(
     selected.push(utxo)
     total += utxo.value
     const withChangeFee = estimateFee(selected, [recipient, changeAddress], feeRate, network)
-    if (total < amount + withChangeFee) continue
-
-    const change = total - amount - withChangeFee
-    if (change >= DUST_LIMIT) {
-      return {
-        inputs: selected,
-        fee: withChangeFee,
-        change
+    if (total >= amount + withChangeFee) {
+      const change = total - amount - withChangeFee
+      if (change >= DUST_LIMIT) {
+        return {
+          inputs: selected,
+          fee: withChangeFee,
+          change
+        }
       }
     }
 
@@ -1272,12 +1273,16 @@ export async function prepareBitcoinDataTransfer(input: {
     getFeeRate(input.transport)
   ])
   const requestedRate = input.minimumFeeRateSatsPerVbyte ?? 0
-  if (!Number.isFinite(requestedRate) || requestedRate < 0) {
+  if (
+    !Number.isFinite(requestedRate) ||
+    requestedRate < 0 ||
+    requestedRate > 1_000
+  ) {
     throw new Error('Protocol Bitcoin fee rate is invalid')
   }
-  const feeRateSatsPerVbyte = Math.max(
-    discoveredFeeRate,
-    Math.ceil(requestedRate)
+  const feeRateSatsPerVbyte = Math.min(
+    1_000,
+    Math.max(discoveredFeeRate, Math.ceil(requestedRate))
   )
   const selected = selectBitcoinMemoCoins(
     [...receiving.utxos, ...change.utxos],
@@ -1391,19 +1396,22 @@ export function signBitcoinDataTransfer(
       inputKey.index
     )
     const privateKey = node.privateKey ? Buffer.from(node.privateKey) : undefined
-    if (!privateKey) throw new Error('Bitcoin derivation omitted the private key')
-    const signer = ECPair.fromPrivateKey(privateKey, { network: networks.bitcoin })
-    privateKey.fill(0)
-    node.privateKey?.fill(0)
     try {
-      const tweaked = tweakTaprootSigner(signer, networks.bitcoin)
+      if (!privateKey) throw new Error('Bitcoin derivation omitted the private key')
+      const signer = ECPair.fromPrivateKey(privateKey, { network: networks.bitcoin })
       try {
-        psbt.signTaprootInput(index, tweaked)
+        const tweaked = tweakTaprootSigner(signer, networks.bitcoin)
+        try {
+          psbt.signTaprootInput(index, tweaked)
+        } finally {
+          tweaked.privateKey?.fill(0)
+        }
       } finally {
-        tweaked.privateKey?.fill(0)
+        signer.privateKey?.fill(0)
       }
     } finally {
-      signer.privateKey?.fill(0)
+      privateKey?.fill(0)
+      wipeBtcPrivateNode(node)
     }
   })
   if (
@@ -1416,7 +1424,7 @@ export function signBitcoinDataTransfer(
     throw new Error('Protocol Bitcoin PSBT signature validation failed')
   }
   psbt.finalizeAllInputs()
-  const transaction = psbt.extractTransaction(true)
+  const transaction = psbt.extractTransaction()
   const outputs = transaction.outs
   const recipientScript = address.toOutputScript(plan.recipient, networks.bitcoin)
   const changeScript = address.toOutputScript(plan.changeAddress, networks.bitcoin)
@@ -1507,13 +1515,15 @@ export function createBitcoinChainAdapter(context: ChainAdapterContext): ChainAd
   const transport = legacyNetworkTransport(context.transport, 'node')
   const pendingSnapshots = new Map<string, Promise<Awaited<ReturnType<typeof getBtcSnapshot>>>>()
   const getSnapshot = (
-    account: BitcoinChainAccount
+    account: BitcoinChainAccount,
+    includeHistory: boolean
   ): Promise<Awaited<ReturnType<typeof getBtcSnapshot>>> => {
     const key = [
       account.accountId,
       account.networkId,
       account.metadata.addressType,
-      account.metadata.xpub
+      account.metadata.xpub,
+      includeHistory ? 'full' : 'balance'
     ].join(':')
     let pending = pendingSnapshots.get(key)
     if (!pending) {
@@ -1523,7 +1533,8 @@ export function createBitcoinChainAdapter(context: ChainAdapterContext): ChainAd
           client: await bitcoinClient(context, account.networkId),
           network: runtime.network,
           networkId: account.networkId as WalletNetworkId,
-          mempoolApi: runtime.mempoolApi
+          mempoolApi: runtime.mempoolApi,
+          includeHistory
         })
       })()
       pendingSnapshots.set(key, pending)
@@ -1596,7 +1607,7 @@ export function createBitcoinChainAdapter(context: ChainAdapterContext): ChainAd
       if (account.networkId !== request.networkId) {
         throw new ChainAdapterError('chain_mismatch', 'Bitcoin account network mismatch')
       }
-      const snapshot = await getSnapshot(account)
+      const snapshot = await getSnapshot(account, false)
       return {
         chainId: 'bitcoin',
         networkId: request.networkId,
@@ -1617,7 +1628,7 @@ export function createBitcoinChainAdapter(context: ChainAdapterContext): ChainAd
       if (account.networkId !== request.networkId) {
         throw new ChainAdapterError('chain_mismatch', 'Bitcoin account network mismatch')
       }
-      return snapshotHistory({ ...request, account }, await getSnapshot(account))
+      return snapshotHistory({ ...request, account }, await getSnapshot(account, true))
     },
     async getReceiveAddress(request): Promise<ReceiveAddress> {
       const account = bitcoinAccount(request.account)

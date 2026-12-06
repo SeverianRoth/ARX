@@ -417,7 +417,9 @@ function notificationTone(
 }
 
 function relativeTime(timestamp: string): string {
-  const elapsed = Math.max(0, Date.now() - Date.parse(timestamp))
+  const parsed = Date.parse(timestamp)
+  if (!Number.isFinite(parsed)) return 'Recently'
+  const elapsed = Math.max(0, Date.now() - parsed)
   if (elapsed < 60_000) return 'Just now'
   const minutes = Math.floor(elapsed / 60_000)
   if (minutes < 60) return `${minutes}m ago`
@@ -425,7 +427,7 @@ function relativeTime(timestamp: string): string {
   if (hours < 24) return `${hours}h ago`
   const days = Math.floor(hours / 24)
   if (days < 7) return `${days}d ago`
-  return new Date(timestamp).toLocaleDateString()
+  return new Date(parsed).toLocaleDateString()
 }
 
 export function HeaderNotifications(): React.JSX.Element {
@@ -440,17 +442,25 @@ export function HeaderNotifications(): React.JSX.Element {
     captureView === 'notification-settings'
   )
   const wrapRef = useRef<HTMLDivElement>(null)
+  const mountedRef = useRef(true)
+  const stateSeqRef = useRef(0)
 
   useEffect(() => {
-    let mounted = true
-    void window.arxNotifications.getState().then((next) => {
-      if (mounted) setState(next)
-    })
+    mountedRef.current = true
+    let receivedPush = false
     const unsubscribe = window.arxNotifications.onState((next) => {
-      if (mounted) setState(next)
+      receivedPush = true
+      stateSeqRef.current += 1
+      if (mountedRef.current) setState(next)
     })
+    void window.arxNotifications
+      .getState()
+      .then((next) => {
+        if (mountedRef.current && !receivedPush) setState(next)
+      })
+      .catch(() => undefined)
     return () => {
-      mounted = false
+      mountedRef.current = false
       unsubscribe()
     }
   }, [])
@@ -478,9 +488,19 @@ export function HeaderNotifications(): React.JSX.Element {
   }, [open])
 
   const updateState = (promise: Promise<ARXNotificationState>): void => {
-    void promise.then(setState).catch(() => {
-      void window.arxNotifications.getState().then(setState)
-    })
+    const seq = ++stateSeqRef.current
+    void promise
+      .then((next) => {
+        if (mountedRef.current && stateSeqRef.current === seq) setState(next)
+      })
+      .catch(() => {
+        void window.arxNotifications
+          .getState()
+          .then((next) => {
+            if (mountedRef.current && stateSeqRef.current === seq) setState(next)
+          })
+          .catch(() => undefined)
+      })
   }
 
   const unreadCount = state?.unreadCount ?? 0

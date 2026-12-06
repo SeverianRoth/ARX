@@ -195,6 +195,7 @@ export function createIssuedAsset(options: {
   network: XrpNetworkConfig
   symbol?: string
   name?: string
+  allowUnverifiedRlusd?: boolean
 }): XrpIssuedAsset {
   const currency = normalizeIssuedCurrency(options.currency)
   const issuer = decodeXrpAddress(options.issuer, options.network)
@@ -211,10 +212,20 @@ export function createIssuedAsset(options: {
   const exactRlusd =
     currency === XRP_RLUSD_CURRENCY && issuer.classicAddress === options.network.rlusdIssuer
   if (claimsRlusd && !exactRlusd) {
-    throw new ChainAdapterError(
-      'verification_failed',
-      'RLUSD metadata does not match Ripple\'s official currency and issuer'
-    )
+    if (!options.allowUnverifiedRlusd) {
+      throw new ChainAdapterError(
+        'verification_failed',
+        'RLUSD metadata does not match Ripple\'s official currency and issuer'
+      )
+    }
+    return Object.freeze({
+      assetId: issuedAssetId(currency, issuer.classicAddress),
+      currency,
+      issuer: issuer.classicAddress,
+      symbol: currency,
+      name: undefined,
+      verifiedRlusd: false
+    })
   }
   return Object.freeze({
     assetId: issuedAssetId(currency, issuer.classicAddress),

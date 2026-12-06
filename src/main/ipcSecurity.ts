@@ -1,6 +1,18 @@
-import { BrowserWindow, type IpcMainEvent, type IpcMainInvokeEvent } from 'electron'
+import {
+  BrowserWindow,
+  type IpcMainEvent,
+  type IpcMainInvokeEvent,
+  type WebContents
+} from 'electron'
 
 const trustedRendererUrls = new WeakMap<BrowserWindow, string>()
+const registeredRendererUrls = new Set<string>()
+
+const ALLOWED_RENDERER_PERMISSIONS = new Set([
+  'clipboard-read',
+  'clipboard-sanitized-write',
+  'deprecated-sync-clipboard-read'
+])
 
 function comparableRendererUrl(value: string): string | undefined {
   try {
@@ -24,7 +36,42 @@ export function registerTrustedMainWindowIpcSender(
   if (url.username || url.password) {
     throw new Error('The trusted ARX renderer URL cannot contain credentials')
   }
-  trustedRendererUrls.set(window, comparableRendererUrl(url.toString())!)
+  const comparable = comparableRendererUrl(url.toString())!
+  trustedRendererUrls.set(window, comparable)
+  registeredRendererUrls.add(comparable)
+}
+
+export function isTrustedRendererPermission(
+  webContents: WebContents | null,
+  permission: string,
+  details?: {
+    readonly isMainFrame?: boolean
+    readonly requestingUrl?: string
+  }
+): boolean {
+  if (!ALLOWED_RENDERER_PERMISSIONS.has(permission)) return false
+  if (details?.isMainFrame === false) return false
+  const requestedUrl = details?.requestingUrl
+    ? comparableRendererUrl(details.requestingUrl)
+    : undefined
+  if (details?.requestingUrl && !requestedUrl) return false
+  if (!webContents) {
+    return Boolean(requestedUrl && registeredRendererUrls.has(requestedUrl))
+  }
+  if (webContents.isDestroyed()) return false
+  const parent = BrowserWindow.fromWebContents(webContents)
+  const expectedUrl = parent ? trustedRendererUrls.get(parent) : undefined
+  if (!expectedUrl) return false
+  const currentUrl = comparableRendererUrl(webContents.getURL())
+  if (currentUrl !== expectedUrl) return false
+  if (
+    requestedUrl &&
+    requestedUrl !== expectedUrl &&
+    !(expectedUrl.startsWith('file:///') && requestedUrl === 'file:///')
+  ) {
+    return false
+  }
+  return true
 }
 
 export function assertMainFrameIpcSender(

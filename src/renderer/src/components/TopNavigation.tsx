@@ -21,7 +21,10 @@ import type {
 } from '../../../shared/wallet'
 import { formatCurrency } from '../features/wallet/format'
 import { walletProfileSwitcherOptions } from '../features/wallet/profilePresentation'
-import { getPortfolioFiatBalance } from '../features/wallet/walletMath'
+import {
+  selectPortfolioFiatBalance,
+  selectRuntimeStatus
+} from '../features/wallet/selectors'
 import { useAppSelector } from '../hooks'
 import { HeaderUpdateAction } from './HeaderUpdateAction'
 import { HeaderNotifications } from './HeaderNotifications'
@@ -354,9 +357,8 @@ export function TopNavigation({
   onCreateAnonymousWallet,
   onProfileVisibilityChange
 }: TopNavigationProps): React.JSX.Element {
-  const assets = useAppSelector((state) => state.wallet.assets)
-  const runtimeStatus = useAppSelector((state) => state.wallet.runtimeStatus)
-  const total = getPortfolioFiatBalance(assets)
+  const total = useAppSelector(selectPortfolioFiatBalance)
+  const runtimeStatus = useAppSelector(selectRuntimeStatus)
   const [maximized, setMaximized] = useState(false)
   const [fullScreen, setFullScreen] = useState(false)
   const [appVersion, setAppVersion] = useState<string | null>(null)

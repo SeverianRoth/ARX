@@ -53,6 +53,12 @@ import {
   type ChainlinkCcipTopology
 } from './chainlinkCcipValidation'
 import { getDirectEvmSwapRuntime } from './directEvmSwapServices'
+import {
+  erc20SourceBalanceCheck,
+  recoverEvmCrossChainSourceOperation,
+  reviewedCrossChainGasFeeCapAtomic,
+  runEvmCrossChainExclusiveWithProviders
+} from './evmCrossChainGuard'
 import type { WormholeAutomaticAsset } from './wormholeAutomaticConfig'
 
 const QUOTE_TTL_MS = 60_000
@@ -163,16 +169,18 @@ export class ChainlinkCcipEvmRouteAdapter
   readonly supportedNetworkIds: ReadonlySet<ChainlinkCcipNetworkId>
   readonly #transport: NetworkTransport
   readonly #store: PublicStateStore
+  readonly #evmTransactions: EvmTransactionCoordinator
   readonly #settlement: ChainlinkCcipSettlementTracker
   readonly #quotes = new Map<string, InternalChainlinkCcipQuote>()
 
   constructor(
     transport: NetworkTransport,
     store: PublicStateStore,
-    _evmTransactions: EvmTransactionCoordinator
+    evmTransactions: EvmTransactionCoordinator
   ) {
     this.#transport = transport
     this.#store = store
+    this.#evmTransactions = evmTransactions
     this.#settlement = new ChainlinkCcipSettlementTracker(transport, store)
     const sourceOptions = new Set(
       CHAINLINK_CCIP_ASSETS.filter((asset) => asset.networkId !== 'solana').map(
@@ -429,9 +437,22 @@ export class ChainlinkCcipEvmRouteAdapter
       >
       const runtime = getDirectEvmSwapRuntime(sourceNetworkId)
       let durable = false
-      return this.#withExecutionProviders(
+      const reviewedMaxGasFeeAtomic = reviewedCrossChainGasFeeCapAtomic(
+        internal.publicQuote
+      )
+      const tokenBalanceCheck = erc20SourceBalanceCheck({
+        isNative: internal.sourceAsset.native,
+        tokenAddress: internal.sourceAsset.token,
+        requiredAmount: internal.amountInAtomic,
+        tokenSymbol: internal.sourceAsset.symbol
+      })
+      const next = await runEvmCrossChainExclusiveWithProviders({
+        evmTransactions: this.#evmTransactions,
         runtime,
-        async (publicProvider, privateProvider) => {
+        transport: this.#transport,
+        owner: signer.address,
+        shouldRetry: () => !durable,
+        operation: async (publicProvider, privateProvider) => {
           const sourceChain = createChainlinkCcipEvmChain(
             publicProvider,
             sourceNetworkId,
@@ -519,7 +540,11 @@ export class ChainlinkCcipEvmRouteAdapter
             authorizations: authorization.intents,
             sourceTransaction: internal.sourceTransaction,
             sourceGasLimit: internal.sourceGasLimit,
-            sourceExpiresAt: internal.publicQuote.expiresAt
+            sourceExpiresAt: internal.publicQuote.expiresAt,
+            ...(tokenBalanceCheck ? { tokenBalanceCheck } : {}),
+            ...(reviewedMaxGasFeeAtomic !== undefined
+              ? { reviewedMaxGasFeeAtomic }
+              : {})
           })
           const now = new Date().toISOString()
           const operation: UnifiedCrossChainSwapOperation = {
@@ -568,11 +593,11 @@ export class ChainlinkCcipEvmRouteAdapter
             runtime,
             publicProvider,
             privateProvider,
-            persist: (next) => this.#settlement.persist(next),
+            persist: (nextOp) => this.#settlement.persist(nextOp),
             validateSource: (transaction) =>
               this.#validatePersistedSource(transaction, operation)
           })
-          const next =
+          const settled =
             submitted.status === 'source-confirmed'
               ? ({
                   ...submitted,
@@ -582,55 +607,54 @@ export class ChainlinkCcipEvmRouteAdapter
                   updatedAt: new Date().toISOString()
                 } satisfies UnifiedCrossChainSwapOperation)
               : submitted
-          if (next !== submitted) await this.#settlement.persist(next)
-          const reconciled =
-            next.status === 'settling'
-              ? await this.#settlement.track(next).catch(() => next)
-              : next
-          return {
-            txHash: reconciled.sourceTransaction.txHash,
-            status:
-              reconciled.status === 'source-confirmed' ||
-              reconciled.status === 'settling' ||
-              reconciled.status === 'completed'
-                ? 'confirmed'
-                : 'submitted',
-            explorerUrl: explorerUrl(
-              sourceNetworkId,
-              reconciled.sourceTransaction.txHash
-            ),
-            ...(reconciled.sourceBlockNumber !== undefined
-              ? { blockNumber: reconciled.sourceBlockNumber }
-              : {}),
-            ...(reconciled.destinationTxHash
-              ? {
-                  destinationTxHash: reconciled.destinationTxHash,
-                  destinationExplorerUrl:
-                    reconciled.destinationExplorerUrl
-                }
-              : {}),
-            ...(reconciled.authorizationTransactions.find(
-              (entry) => entry.kind === 'reset'
-            )
-              ? {
-                  resetTxHash: reconciled.authorizationTransactions.find(
-                    (entry) => entry.kind === 'reset'
-                  )!.txHash
-                }
-              : {}),
-            ...(reconciled.authorizationTransactions.find(
-              (entry) => entry.kind === 'approval'
-            )
-              ? {
-                  approvalTxHash: reconciled.authorizationTransactions.find(
-                    (entry) => entry.kind === 'approval'
-                  )!.txHash
-                }
-              : {})
-          }
-        },
-        () => !durable
-      )
+          if (settled !== submitted) await this.#settlement.persist(settled)
+          return settled
+        }
+      })
+      const reconciled =
+        next.status === 'settling'
+          ? await this.#settlement.track(next).catch(() => next)
+          : next
+      return {
+        txHash: reconciled.sourceTransaction.txHash,
+        status:
+          reconciled.status === 'source-confirmed' ||
+          reconciled.status === 'settling' ||
+          reconciled.status === 'completed'
+            ? 'confirmed'
+            : 'submitted',
+        explorerUrl: explorerUrl(
+          sourceNetworkId,
+          reconciled.sourceTransaction.txHash
+        ),
+        ...(reconciled.sourceBlockNumber !== undefined
+          ? { blockNumber: reconciled.sourceBlockNumber }
+          : {}),
+        ...(reconciled.destinationTxHash
+          ? {
+              destinationTxHash: reconciled.destinationTxHash,
+              destinationExplorerUrl: reconciled.destinationExplorerUrl
+            }
+          : {}),
+        ...(reconciled.authorizationTransactions.find(
+          (entry) => entry.kind === 'reset'
+        )
+          ? {
+              resetTxHash: reconciled.authorizationTransactions.find(
+                (entry) => entry.kind === 'reset'
+              )!.txHash
+            }
+          : {}),
+        ...(reconciled.authorizationTransactions.find(
+          (entry) => entry.kind === 'approval'
+        )
+          ? {
+              approvalTxHash: reconciled.authorizationTransactions.find(
+                (entry) => entry.kind === 'approval'
+              )!.txHash
+            }
+          : {})
+      }
     } finally {
       seed.fill(0)
     }
@@ -643,27 +667,6 @@ export class ChainlinkCcipEvmRouteAdapter
 
   dispose(): void {
     this.#quotes.clear()
-  }
-
-  async #withExecutionProviders<T>(
-    runtime: ReturnType<typeof getDirectEvmSwapRuntime>,
-    operation: (
-      publicProvider: JsonRpcProvider,
-      privateProvider: JsonRpcProvider
-    ) => Promise<T>,
-    shouldRetry: () => boolean
-  ): Promise<T> {
-    return withEvmProvider(
-      runtime.network,
-      this.#transport,
-      (publicProvider) =>
-        runtime.withPrivateProvider(
-          this.#transport,
-          (privateProvider) => operation(publicProvider, privateProvider),
-          { shouldRetryOperation: shouldRetry }
-        ),
-      { shouldRetryOperation: shouldRetry }
-    )
   }
 
   #validatePersistedSource(
@@ -720,30 +723,18 @@ export class ChainlinkCcipEvmRouteAdapter
         const sourceAsset = getChainlinkCcipAsset(initial.fromAssetOptionId)
         if (!sourceAsset || sourceAsset.networkId === 'solana') continue
         const runtime = getDirectEvmSwapRuntime(sourceAsset.networkId)
-        let current = await this.#withExecutionProviders(
+        const current = await recoverEvmCrossChainSourceOperation({
+          evmTransactions: this.#evmTransactions,
+          store: this.#store,
           runtime,
-          (publicProvider, privateProvider) =>
-            submitSignedEvmCrossChainOperation({
-              operation: initial,
-              runtime,
-              publicProvider,
-              privateProvider,
-              persist: (next) => this.#settlement.persist(next),
-              validateSource: (transaction) =>
-                this.#validatePersistedSource(transaction, initial)
-            }),
-          () => false
-        )
-        if (current.status === 'source-confirmed') {
-          current = {
-            ...current,
-            status: 'settling',
-            statusMessage:
-              'Source confirmed; Chainlink CCIP delivery is in progress',
-            updatedAt: new Date().toISOString()
-          }
-          await this.#settlement.persist(current)
-        }
+          transport: this.#transport,
+          initial,
+          settlingMessage:
+            'Source confirmed; Chainlink CCIP delivery is in progress',
+          persist: (next) => this.#settlement.persist(next),
+          validateSource: (transaction, operation) =>
+            this.#validatePersistedSource(transaction, operation)
+        })
         if (current.status === 'settling') await this.#settlement.track(current)
       } catch {
         // Signed bytes and CCIP message locator remain durable for retry.

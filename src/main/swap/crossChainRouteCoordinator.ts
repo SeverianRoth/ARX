@@ -16,10 +16,12 @@ import {
   type SwapWalletKeyMaterial
 } from './swapWalletAccess'
 import { isLongSwapRouteDuration } from '../../shared/wallet'
-import {
-  swapRecommendationDurationsAreSimilar,
-  swapRecommendationValueDifferenceIsMaterial
-} from '../../shared/swapRecommendation'
+import { SWAP_RECOMMENDATION_VALUE_TOLERANCE_BASIS_POINTS } from '../../shared/swapRecommendation'
+
+const DEFAULT_QUOTE_ROUND_TIMEOUT_MS = 20_000
+const DURATION_PENALTY_GRACE_SECONDS = 30
+const DURATION_PENALTY_RAMP_SECONDS = 600
+const BASIS_POINTS_DENOMINATOR = 10_000n
 
 export interface CrossChainRouteAdapter {
   readonly providerId: CrossChainSwapProviderId
@@ -110,16 +112,50 @@ function compareDecimal(left: string, right: string): number {
   return aFraction < bFraction ? -1 : 1
 }
 
-function alignedDecimalValues(
-  left: string,
-  right: string
-): readonly [bigint, bigint] {
-  const a = decimalParts(left, 'amount')
-  const b = decimalParts(right, 'amount')
-  const width = Math.max(a.fraction.length, b.fraction.length)
-  const value = (parts: DecimalParts): bigint =>
-    BigInt(`${parts.whole}${parts.fraction.padEnd(width, '0')}`)
-  return [value(a), value(b)]
+function scaledDecimalValue(value: string, fractionWidth: number): bigint {
+  const parts = decimalParts(value, 'amount')
+  return BigInt(`${parts.whole}${parts.fraction.padEnd(fractionWidth, '0')}`)
+}
+
+function durationPenaltyBasisPoints(maximumDurationSeconds: number): bigint {
+  if (!Number.isFinite(maximumDurationSeconds) || maximumDurationSeconds <= DURATION_PENALTY_GRACE_SECONDS) {
+    return 0n
+  }
+  const excessSeconds = Math.floor(
+    maximumDurationSeconds - DURATION_PENALTY_GRACE_SECONDS
+  )
+  const scaled =
+    (BigInt(excessSeconds) * SWAP_RECOMMENDATION_VALUE_TOLERANCE_BASIS_POINTS) /
+    BigInt(DURATION_PENALTY_RAMP_SECONDS)
+  return scaled > SWAP_RECOMMENDATION_VALUE_TOLERANCE_BASIS_POINTS
+    ? SWAP_RECOMMENDATION_VALUE_TOLERANCE_BASIS_POINTS
+    : scaled
+}
+
+async function withQuoteRoundTimeout<T>(
+  operation: Promise<T>,
+  timeoutMs: number,
+  providerId: CrossChainSwapProviderId
+): Promise<T> {
+  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) return operation
+  let timer: ReturnType<typeof setTimeout> | null = null
+  try {
+    return await Promise.race([
+      operation,
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => {
+          reject(
+            new Error(
+              `Cross-chain provider ${providerId} timed out while quoting`
+            )
+          )
+        }, timeoutMs)
+        timer.unref?.()
+      })
+    ])
+  } finally {
+    if (timer !== null) clearTimeout(timer)
+  }
 }
 
 function validateQuote(
@@ -199,6 +235,10 @@ export function crossChainPairKey(
   return `${request.fromAssetOptionId}->${request.toAssetOptionId}`
 }
 
+export interface CrossChainRouteCoordinatorOptions {
+  readonly quoteTimeoutMs?: number
+}
+
 /**
  * Owns provider selection and quote ownership only. Protocol adapters retain
  * construction, validation, signing, persistence, and recovery responsibility.
@@ -209,8 +249,12 @@ export class CrossChainRouteCoordinator {
     CrossChainRouteAdapter
   >
   readonly #quoteOwners = new Map<string, QuoteOwner>()
+  readonly #quoteTimeoutMs: number
 
-  constructor(adapters: readonly CrossChainRouteAdapter[]) {
+  constructor(
+    adapters: readonly CrossChainRouteAdapter[],
+    options: CrossChainRouteCoordinatorOptions = {}
+  ) {
     const byId = new Map<CrossChainSwapProviderId, CrossChainRouteAdapter>()
     for (const adapter of adapters) {
       if (byId.has(adapter.providerId)) {
@@ -219,6 +263,8 @@ export class CrossChainRouteCoordinator {
       byId.set(adapter.providerId, adapter)
     }
     this.#adapters = byId
+    this.#quoteTimeoutMs =
+      options.quoteTimeoutMs ?? DEFAULT_QUOTE_ROUND_TIMEOUT_MS
   }
 
   getCapabilities(): SwapCapabilities {
@@ -288,7 +334,11 @@ export class CrossChainRouteCoordinator {
           ? cloneSwapWalletKeyMaterial(keyMaterial)
           : undefined
         try {
-          const quote = await adapter.quote(profile, request, scoped)
+          const quote = await withQuoteRoundTimeout(
+            adapter.quote(profile, request, scoped),
+            this.#quoteTimeoutMs,
+            adapter.providerId
+          )
           validateQuote(adapter, request, quote)
           return { adapter, quote }
         } finally {
@@ -296,52 +346,63 @@ export class CrossChainRouteCoordinator {
         }
       })
     )
+    const settledAt = Date.now()
     const quotes = results.flatMap((result) =>
-      result.status === 'fulfilled' ? [result.value] : []
+      result.status === 'fulfilled' &&
+      Date.parse(result.value.quote.expiresAt) > settledAt
+        ? [result.value]
+        : []
     )
     if (quotes.length === 0) {
+      const hadExpiredFulfilled = results.some(
+        (result) => result.status === 'fulfilled'
+      )
+      if (hadExpiredFulfilled) {
+        throw new Error('Cross-chain quote expired before route selection completed')
+      }
       const firstFailure = results.find(
         (result): result is PromiseRejectedResult => result.status === 'rejected'
       )
       if (firstFailure?.reason instanceof Error) throw firstFailure.reason
       throw new Error('No connected cross-chain route is currently available')
     }
-    quotes.sort((left, right) => {
-      const durationTier =
-        Number(
-          isLongSwapRouteDuration(left.quote.estimatedDurationSeconds)
-        ) -
-        Number(
-          isLongSwapRouteDuration(right.quote.estimatedDurationSeconds)
+    const fractionWidth = quotes.reduce(
+      (maxWidth, entry) =>
+        Math.max(
+          maxWidth,
+          decimalParts(entry.quote.amountOut, 'amount').fraction.length
+        ),
+      0
+    )
+    const scored = quotes.map((entry) => {
+      const scaledOut = scaledDecimalValue(entry.quote.amountOut, fractionWidth)
+      const penaltyBps = durationPenaltyBasisPoints(
+        entry.quote.estimatedDurationSeconds.maximum
       )
-      if (durationTier !== 0) return durationTier
-      const durationComparison =
-        left.quote.estimatedDurationSeconds.maximum -
-        right.quote.estimatedDurationSeconds.maximum
-      const received = compareDecimal(
-        right.quote.amountOut,
-        left.quote.amountOut
-      )
-      if (received === 0) return durationComparison
-      const [leftReceived, rightReceived] = alignedDecimalValues(
-        left.quote.amountOut,
-        right.quote.amountOut
-      )
-      if (
-        swapRecommendationDurationsAreSimilar(
-          left.quote.estimatedDurationSeconds.maximum,
-          right.quote.estimatedDurationSeconds.maximum
-        ) ||
-        swapRecommendationValueDifferenceIsMaterial(
-          leftReceived,
-          rightReceived
-        )
-      ) {
-        return received
+      return {
+        ...entry,
+        isLong: isLongSwapRouteDuration(entry.quote.estimatedDurationSeconds)
+          ? 1
+          : 0,
+        effectiveScore: scaledOut * (BASIS_POINTS_DENOMINATOR - penaltyBps),
+        maxDuration: entry.quote.estimatedDurationSeconds.maximum,
+        scaledOut
       }
-      return durationComparison || received
     })
-    const { adapter, quote } = quotes[0]
+    scored.sort((left, right) => {
+      if (left.isLong !== right.isLong) return left.isLong - right.isLong
+      if (left.effectiveScore !== right.effectiveScore) {
+        return right.effectiveScore > left.effectiveScore ? 1 : -1
+      }
+      if (left.maxDuration !== right.maxDuration) {
+        return left.maxDuration - right.maxDuration
+      }
+      if (left.scaledOut !== right.scaledOut) {
+        return right.scaledOut > left.scaledOut ? 1 : -1
+      }
+      return left.adapter.providerId.localeCompare(right.adapter.providerId)
+    })
+    const { adapter, quote } = scored[0]
     if (this.#quoteOwners.has(quote.id)) {
       throw new Error('Cross-chain adapter returned a duplicate quote identifier')
     }

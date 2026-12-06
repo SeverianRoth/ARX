@@ -9,6 +9,8 @@ import type {
 
 import {
   BLOCKED_NETWORK_TRANSPORT,
+  DEFAULT_NETWORK_FETCH_TIMEOUT_MS,
+  type NetworkFetchInit,
   type NetworkTransport
 } from '../../network/transport'
 import { ChainAdapterError } from './errors'
@@ -44,7 +46,7 @@ export interface ChainTransport {
   fetch(
     endpointClass: ChainEndpointClass,
     input: string | URL,
-    init?: RequestInit
+    init?: NetworkFetchInit
   ): Promise<Response>
   getEthersUrl(
     request: FetchRequest,
@@ -112,13 +114,26 @@ class BoundChainTransport implements ChainTransport {
   async fetch(
     _endpointClass: ChainEndpointClass,
     input: string | URL,
-    init?: RequestInit
+    init?: NetworkFetchInit
   ): Promise<Response> {
     const url = parseNetworkUrl(input)
+    const timeoutMs = init?.timeoutMs ?? DEFAULT_NETWORK_FETCH_TIMEOUT_MS
+    const controller =
+      !init?.signal && Number.isFinite(timeoutMs) && timeoutMs > 0
+        ? new AbortController()
+        : null
+    const timer = controller
+      ? setTimeout(() => controller.abort(), timeoutMs)
+      : null
     try {
-      return await this.#delegate.fetch(url.toString(), init)
+      return await this.#delegate.fetch(
+        url.toString(),
+        controller ? { ...init, signal: controller.signal } : init
+      )
     } catch (error) {
       throw networkFailure(error)
+    } finally {
+      if (timer !== null) clearTimeout(timer)
     }
   }
 

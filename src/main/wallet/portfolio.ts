@@ -525,6 +525,7 @@ export async function getBtcSnapshot(
     network?: BitcoinNetwork
     networkId?: WalletNetworkId
     mempoolApi?: string
+    includeHistory?: boolean
   } = {}
 ): Promise<WalletNetworkSnapshot> {
   const client = options.client ?? new ElectrumClient(transport)
@@ -536,27 +537,31 @@ export async function getBtcSnapshot(
     (total, item) => total + item.confirmed + item.unconfirmed,
     0n
   )
-  const ownedAddresses = new Set(addresses.map((item) => item.address))
-  const recentTxids = orderBitcoinHistoryTxids(
-    addresses.flatMap((item) => item.history)
-  )
   const activity: WalletActivityItem[] = []
-  let activityFetchComplete = true
-  for (const [index, txid] of recentTxids.entries()) {
-    if (index > 0) {
-      await new Promise<void>((resolve) => setTimeout(resolve, 50))
+  let activityComplete = false
+  if (options.includeHistory !== false) {
+    const ownedAddresses = new Set(addresses.map((item) => item.address))
+    const recentTxids = orderBitcoinHistoryTxids(
+      addresses.flatMap((item) => item.history)
+    )
+    let activityFetchComplete = true
+    for (const [index, txid] of recentTxids.entries()) {
+      if (index > 0) {
+        await new Promise<void>((resolve) => setTimeout(resolve, 50))
+      }
+      try {
+        const transaction = await fetchJson<MempoolTransaction>(
+          transport,
+          `${options.mempoolApi ?? MEMPOOL_API}/tx/${encodeURIComponent(txid)}`,
+          { rateLimitRetries: 2 }
+        )
+        const item = toBtcActivity(transaction, ownedAddresses)
+        if (item) activity.push(item)
+      } catch {
+        activityFetchComplete = false
+      }
     }
-    try {
-      const transaction = await fetchJson<MempoolTransaction>(
-        transport,
-        `${options.mempoolApi ?? MEMPOOL_API}/tx/${encodeURIComponent(txid)}`,
-        { rateLimitRetries: 2 }
-      )
-      const item = toBtcActivity(transaction, ownedAddresses)
-      if (item) activity.push(item)
-    } catch {
-      activityFetchComplete = false
-    }
+    activityComplete = recentTxids.length < 20 && activityFetchComplete
   }
 
   return {
@@ -565,7 +570,7 @@ export async function getBtcSnapshot(
       options.networkId ?? BTC_ADDRESS_TYPE_NETWORK_IDS[account.addressType],
     balance: formatDecimalUnits(satoshis, 8),
     activity,
-    activityComplete: recentTxids.length < 20 && activityFetchComplete,
+    activityComplete,
     updatedAt: now()
   }
 }
@@ -901,7 +906,20 @@ export class PortfolioService {
       ASSET_NETWORKS[assetId].filter(
         (networkId) => !requestedNetworkIds || requestedNetworkIds.has(networkId)
       )
-    const privacyBalanceRefreshes = new Map<
+    const groupedAssetsByNetwork = new Map<WalletNetworkId, Set<string>>()
+    for (const assetId of assetIds) {
+      for (const networkId of networksForAsset(assetId)) {
+        let set = groupedAssetsByNetwork.get(networkId)
+        if (!set) {
+          set = new Set<string>()
+          groupedAssetsByNetwork.set(networkId, set)
+        }
+        for (const balanceAssetId of walletBalanceAssetIds(assetId, networkId)) {
+          set.add(balanceAssetId)
+        }
+      }
+    }
+    const sharedBalanceRefreshes = new Map<
       WalletNetworkId,
       Promise<BalanceSnapshot>
     >()
@@ -936,11 +954,23 @@ export class PortfolioService {
         const utxoNetwork = isUtxoProductNetworkId(networkId)
           ? getUtxoProductNetwork(networkId)
           : undefined
+        const canShareNetworkBalances =
+          isPrivacyWalletNetworkId(networkId) ||
+          isTronWalletNetworkId(networkId) ||
+          chainId === 'evm' ||
+          chainId === 'solana'
         const refreshBalances = (): Promise<BalanceSnapshot> => {
-          const refresh = () => adapter.refreshBalances({
+          if (canShareNetworkBalances) {
+            const existing = sharedBalanceRefreshes.get(networkId)
+            if (existing) return existing
+          }
+          const assetsToRequest = canShareNetworkBalances
+            ? [...(groupedAssetsByNetwork.get(networkId) ?? balanceAssetIds)]
+            : balanceAssetIds
+          const pending = adapter.refreshBalances({
             networkId,
             account: resolvedAccount,
-            assets: balanceAssetIds,
+            assets: assetsToRequest,
             ...(utxoNetwork
               ? {
                   ...(utxoNetwork.endpoint
@@ -953,11 +983,9 @@ export class PortfolioService {
                 }
               : {})
           })
-          if (!isPrivacyWalletNetworkId(networkId)) return refresh()
-          const existing = privacyBalanceRefreshes.get(networkId)
-          if (existing) return existing
-          const pending = refresh()
-          privacyBalanceRefreshes.set(networkId, pending)
+          if (canShareNetworkBalances) {
+            sharedBalanceRefreshes.set(networkId, pending)
+          }
           return pending
         }
         const refreshHistory = (): Promise<HistorySnapshot> => {

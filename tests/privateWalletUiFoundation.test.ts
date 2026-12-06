@@ -282,7 +282,8 @@ describe('shared 0zk Wallet presentation', () => {
       "finalStatus === connectedStatus || finalStatus === 'AllUnavailable'"
     )
     expect(worker).toContain('waitForRailgunBroadcasterSelection(')
-    expect(worker.match(/await currentBroadcaster\(/gu)).toHaveLength(3)
+    expect(worker.match(/await currentBroadcaster\(/gu)).toHaveLength(2)
+    expect(worker.match(/await resolveBroadcasterAndEstimate\(/gu)).toHaveLength(2)
   })
 
   it('retries an official incomplete RAILGUN scan without renderer intervention', () => {

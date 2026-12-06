@@ -53,13 +53,17 @@ const SIDE_CAR_PROTOCOL_VERSION = 1
 const PREVIEW_TTL_MS = 5 * 60_000
 const SYNC_TIMEOUT_MS = 10 * 60_000
 const SEND_TIMEOUT_MS = 10 * 60_000
+const DEFAULT_IDLE_GRACE_MS = 60_000
+const VALIDATION_IDLE_GRACE_MS = 30_000
 const MAX_STATE_BYTES = 384 * 1024 * 1024
 const MAX_PREPARED_BYTES = 16 * 1024 * 1024
 const UINT64_MAX = 0xffff_ffff_ffff_ffffn
-// Zingo 5.0's official mainnet library birthday. ARX-generated wallets cannot
-// predate this pinned upstream release; imported wallets still scan from the
-// conservative Sapling boundary.
+// Zingo 5.0's official mainnet library birthday. Only ARX-generated wallets
+// created on/after this release boundary may use this birthday or migrate an
+// earlier over-conservative birthday; pre-boundary and imported wallets must
+// never have their persisted state replaced or fast-forwarded.
 const ZINGO_GENERATED_MAINNET_BIRTHDAY = 3_411_499
+const ZINGO_GENERATED_MAINNET_BIRTHDAY_MIN_MS = Date.UTC(2026, 7, 1)
 const EXPECTED_PATCH_SHA256 =
   '4530f3c830f3e68fb3752c105f39bf670760ab9c1a63333cc1bfc20a0976451d'
 const EXPECTED_SOURCE_SHA256 =
@@ -102,6 +106,8 @@ interface ZcashWalletHostOptions {
   stateDirectory: string
   getProxyStatus: () => ARXProxyStatus
   now?: () => number
+  idleGraceMs?: number
+  validationIdleGraceMs?: number
   startSidecar?: (executable: string, runtimeDirectory: string) => ZcashNativeClient
   stateStore?: ZcashStateStore
 }
@@ -361,7 +367,10 @@ function walletKey(context: ZcashStateContext): string {
   )
 }
 
-function scanPolicyOpenParameters(policy: PrivacyWalletScanPolicy | undefined): {
+function scanPolicyOpenParameters(
+  policy: PrivacyWalletScanPolicy | undefined,
+  hasPersistedState: boolean
+): {
   birthdayHeight: number | null
   scanTransactionId: string | null
   allowBirthdayMigration: boolean
@@ -374,10 +383,16 @@ function scanPolicyOpenParameters(policy: PrivacyWalletScanPolicy | undefined): 
     }
   }
   if (policy?.kind === 'generated') {
-    return {
-      birthdayHeight: ZINGO_GENERATED_MAINNET_BIRTHDAY,
-      scanTransactionId: null,
-      allowBirthdayMigration: true
+    const birthdayMs = Date.parse(policy.birthday)
+    if (
+      Number.isFinite(birthdayMs) &&
+      birthdayMs >= ZINGO_GENERATED_MAINNET_BIRTHDAY_MIN_MS
+    ) {
+      return {
+        birthdayHeight: ZINGO_GENERATED_MAINNET_BIRTHDAY,
+        scanTransactionId: null,
+        allowBirthdayMigration: hasPersistedState
+      }
     }
   }
   return {
@@ -544,9 +559,12 @@ class ZcashWalletRuntime {
   readonly #getProxyStatus: () => ARXProxyStatus
   readonly #proxyFingerprint: string
   readonly #stateSecret: Buffer
+  readonly #idleGraceMs: number
+  readonly #onStop?: (runtime: ZcashWalletRuntime) => void
   #references = 1
   #queue: Promise<void> = Promise.resolve()
   #disposed = false
+  #idleTimer: NodeJS.Timeout | undefined
 
   private constructor(input: {
     walletKey: string
@@ -560,6 +578,8 @@ class ZcashWalletRuntime {
     stateSecret: Buffer
     getProxyStatus: () => ARXProxyStatus
     proxyFingerprint: string
+    idleGraceMs: number
+    onStop?: (runtime: ZcashWalletRuntime) => void
   }) {
     this.walletKey = input.walletKey
     this.network = input.network
@@ -572,6 +592,16 @@ class ZcashWalletRuntime {
     this.#stateSecret = input.stateSecret
     this.#getProxyStatus = input.getProxyStatus
     this.#proxyFingerprint = input.proxyFingerprint
+    this.#idleGraceMs = input.idleGraceMs
+    this.#onStop = input.onStop
+  }
+
+  get isDisposed(): boolean {
+    return this.#disposed
+  }
+
+  get proxyFingerprint(): string {
+    return this.#proxyFingerprint
   }
 
   static async create(input: {
@@ -584,6 +614,8 @@ class ZcashWalletRuntime {
     getProxyStatus: () => ARXProxyStatus
     proxy: ARXProxyEndpoint
     scanPolicy?: PrivacyWalletScanPolicy
+    idleGraceMs?: number
+    onStop?: (runtime: ZcashWalletRuntime) => void
   }): Promise<ZcashWalletRuntime> {
     const stateSecret = deriveZcashStateSecret(input.context, input.seed)
     let state: Buffer | null = null
@@ -591,10 +623,10 @@ class ZcashWalletRuntime {
     let activeClient = input.client
     let recoveredState = false
     let savedStateFailure: unknown
-    const scan = scanPolicyOpenParameters(input.scanPolicy)
     const open = async (
       client: ZcashNativeClient,
-      restoredState: Buffer | null
+      restoredState: Buffer | null,
+      scan: ReturnType<typeof scanPolicyOpenParameters>
     ): Promise<OpenResult> => {
       let seedBytes: Buffer | undefined
       let seedBase64 = ''
@@ -637,10 +669,11 @@ class ZcashWalletRuntime {
       } catch (error) {
         savedStateFailure = error
       }
+      const scan = scanPolicyOpenParameters(input.scanPolicy, state !== null)
       let opened: OpenResult | undefined
       if (!savedStateFailure) {
         try {
-          opened = await open(activeClient, state)
+          opened = await open(activeClient, state, scan)
         } catch (error) {
           if (state === null) throw error
           savedStateFailure = error
@@ -650,7 +683,11 @@ class ZcashWalletRuntime {
         await activeClient.dispose().catch(() => undefined)
         activeClient = input.startClient()
         parseHandshake(await activeClient.call('handshake'))
-        opened = await open(activeClient, null)
+        opened = await open(
+          activeClient,
+          null,
+          scanPolicyOpenParameters(input.scanPolicy, false)
+        )
         initialState = opened.initialState
         if (!initialState || opened.stateReplaced) {
           throw new ChainAdapterError(
@@ -717,7 +754,9 @@ class ZcashWalletRuntime {
         stateStore: input.stateStore,
         stateSecret,
         getProxyStatus: input.getProxyStatus,
-        proxyFingerprint: proxyFingerprint(input.proxy)
+        proxyFingerprint: proxyFingerprint(input.proxy),
+        idleGraceMs: input.idleGraceMs ?? DEFAULT_IDLE_GRACE_MS,
+        onStop: input.onStop
       })
     } catch (error) {
       stateSecret.fill(0)
@@ -747,6 +786,7 @@ class ZcashWalletRuntime {
           'The Zcash wallet lease belongs to another recovery seed'
         )
       }
+      this.#clearIdleTimer()
       this.#references += 1
     } finally {
       candidate.fill(0)
@@ -756,8 +796,20 @@ class ZcashWalletRuntime {
   async release(): Promise<boolean> {
     if (this.#references > 0) this.#references -= 1
     if (this.#references > 0) return false
-    await this.stop()
-    return true
+    if (this.#disposed) return true
+    if (this.#idleGraceMs <= 0) {
+      await this.stop()
+      return true
+    }
+    this.#clearIdleTimer()
+    this.#idleTimer = setTimeout(() => {
+      this.#idleTimer = undefined
+      if (this.#references === 0 && !this.#disposed) {
+        void this.stop().catch(() => undefined)
+      }
+    }, this.#idleGraceMs)
+    this.#idleTimer.unref()
+    return false
   }
 
   run<TResult>(
@@ -873,10 +925,19 @@ class ZcashWalletRuntime {
   }
 
   async stop(): Promise<void> {
+    this.#clearIdleTimer()
     if (this.#disposed) return
     this.#disposed = true
+    this.#onStop?.(this)
     this.#stateSecret.fill(0)
     await this.#client.dispose()
+  }
+
+  #clearIdleTimer(): void {
+    if (this.#idleTimer) {
+      clearTimeout(this.#idleTimer)
+      this.#idleTimer = undefined
+    }
   }
 
   #assertProxy(): void {
@@ -909,6 +970,7 @@ export class ZcashWalletHost implements PrivacyWalletHost {
   readonly #prepared = new Map<string, PreparedRecord>()
   #verified: VerifiedRuntime | undefined
   #validationClient: ZcashNativeClient | undefined
+  #validationIdleTimer: NodeJS.Timeout | undefined
 
   constructor(options: ZcashWalletHostOptions) {
     this.#options = options
@@ -920,19 +982,64 @@ export class ZcashWalletHost implements PrivacyWalletHost {
     this.#stateStore = options.stateStore ?? new ZcashStateStore(options.stateDirectory)
   }
 
+  #scheduleValidationIdleDispose(): void {
+    this.#clearValidationIdleTimer()
+    const graceMs =
+      this.#options.validationIdleGraceMs ?? VALIDATION_IDLE_GRACE_MS
+    if (graceMs <= 0 || !this.#validationClient) return
+    const client = this.#validationClient
+    this.#validationIdleTimer = setTimeout(() => {
+      this.#validationIdleTimer = undefined
+      if (this.#validationClient === client) {
+        this.#validationClient = undefined
+        void client.dispose().catch(() => undefined)
+      }
+    }, graceMs)
+    this.#validationIdleTimer.unref()
+  }
+
+  #clearValidationIdleTimer(): void {
+    if (this.#validationIdleTimer) {
+      clearTimeout(this.#validationIdleTimer)
+      this.#validationIdleTimer = undefined
+    }
+  }
+
+  #evictRuntime(runtime: ZcashWalletRuntime): void {
+    if (this.#runtimes.get(runtime.walletKey) === runtime) {
+      this.#runtimes.delete(runtime.walletKey)
+    }
+    for (const [sessionId, session] of this.#sessions.entries()) {
+      if (session.runtime === runtime) {
+        this.#sessions.delete(sessionId)
+      }
+    }
+    for (const [recordKey, record] of this.#prepared.entries()) {
+      if (record.walletKey === runtime.walletKey) {
+        this.#prepared.delete(recordKey)
+      }
+    }
+  }
+
   async handshake(): Promise<PrivacyWalletHandshake> {
     this.#verified ??= await verifyRuntime(
       this.#options.manifestPath,
       this.#options.runtimeDirectory,
       this.#options.startSidecar === undefined
     )
+    this.#clearValidationIdleTimer()
     this.#validationClient ??= this.#startSidecar(
       this.#verified.executable,
       this.#options.runtimeDirectory
     )
     try {
-      return parseHandshake(await this.#validationClient.call('handshake'))
+      const handshake = parseHandshake(
+        await this.#validationClient.call('handshake')
+      )
+      this.#scheduleValidationIdleDispose()
+      return handshake
     } catch (error) {
+      this.#clearValidationIdleTimer()
       await this.#validationClient.dispose().catch(() => undefined)
       this.#validationClient = undefined
       throw mapNativeError(error, 'handshake')
@@ -1056,15 +1163,35 @@ export class ZcashWalletHost implements PrivacyWalletHost {
         : {})
     }
     const key = walletKey(context)
+    const currentProxyFingerprint = proxyFingerprint(status.endpoint)
     let runtime = this.#runtimes.get(key)
+    if (
+      runtime &&
+      (runtime.isDisposed ||
+        runtime.proxyFingerprint !== currentProxyFingerprint)
+    ) {
+      this.#evictRuntime(runtime)
+      await runtime.stop().catch(() => undefined)
+      runtime = undefined
+    }
     if (runtime) {
       runtime.acquire(request.seed)
     } else {
       const opening = this.#openingRuntimes.get(key)
       if (opening) {
-        runtime = await opening
-        runtime.acquire(request.seed)
-      } else {
+        const openedRuntime = await opening
+        if (
+          !openedRuntime.isDisposed &&
+          openedRuntime.proxyFingerprint === currentProxyFingerprint
+        ) {
+          openedRuntime.acquire(request.seed)
+          runtime = openedRuntime
+        } else {
+          this.#evictRuntime(openedRuntime)
+          await openedRuntime.stop().catch(() => undefined)
+        }
+      }
+      if (!runtime) {
         const startClient = (): ZcashNativeClient =>
           this.#startSidecar(
             verified.executable,
@@ -1079,7 +1206,9 @@ export class ZcashWalletHost implements PrivacyWalletHost {
           stateStore: this.#stateStore,
           getProxyStatus: this.#options.getProxyStatus,
           proxy: status.endpoint,
-          scanPolicy: request.scanPolicy
+          scanPolicy: request.scanPolicy,
+          idleGraceMs: this.#options.idleGraceMs,
+          onStop: (stopped) => this.#evictRuntime(stopped)
         })
         this.#openingRuntimes.set(key, pending)
         try {
@@ -1143,6 +1272,7 @@ export class ZcashWalletHost implements PrivacyWalletHost {
       return { valid: false, reason: 'Address is empty or too long' }
     }
     await this.handshake()
+    this.#clearValidationIdleTimer()
     const client = this.#validationClient
     if (!client) {
       throw new ChainAdapterError(
@@ -1152,10 +1282,11 @@ export class ZcashWalletHost implements PrivacyWalletHost {
     }
     try {
       const rawResult = await client.call('validate', {
-          network_id: network.id,
-          address,
-          receiver_policy: receiverPolicy
-        })
+        network_id: network.id,
+        address,
+        receiver_policy: receiverPolicy
+      })
+      this.#scheduleValidationIdleDispose()
       if (!isRecord(rawResult) || typeof rawResult.valid !== 'boolean') {
         throw new ChainAdapterError(
           'verification_failed',
@@ -1192,8 +1323,11 @@ export class ZcashWalletHost implements PrivacyWalletHost {
       }
     } catch (error) {
       if (!(error instanceof ZcashSidecarRemoteError) && this.#validationClient) {
+        this.#clearValidationIdleTimer()
         await this.#validationClient.dispose().catch(() => undefined)
         this.#validationClient = undefined
+      } else {
+        this.#scheduleValidationIdleDispose()
       }
       throw mapNativeError(error, 'validate')
     }
@@ -2043,6 +2177,7 @@ export class ZcashWalletHost implements PrivacyWalletHost {
   }
 
   async dispose(): Promise<void> {
+    this.#clearValidationIdleTimer()
     this.#sessions.clear()
     this.#prepared.clear()
     const validationClient = this.#validationClient

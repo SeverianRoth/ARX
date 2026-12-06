@@ -6,13 +6,14 @@ import {
   Unplug,
   X
 } from 'lucide-react'
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 
 import type {
   WalletConnectPendingRequest,
   WalletConnectProposal,
   WalletConnectState
 } from '../../../shared/walletConnect'
+import { stripIpcErrorPrefix } from '../features/ipcError'
 
 const Backdrop = styled.div`
   position: fixed;
@@ -412,9 +413,7 @@ const Empty = styled.div`
 `
 
 function cleanRemoteError(error: unknown): string {
-  return error instanceof Error
-    ? error.message.replace(/^Error invoking remote method '[^']+': Error: /u, '')
-    : 'WalletConnect action failed'
+  return stripIpcErrorPrefix(error, 'WalletConnect action failed')
 }
 
 function shortAddress(value: string | undefined): string {
@@ -521,11 +520,11 @@ function RequestDetails({ request }: { request: WalletConnectPendingRequest }): 
         </MetaGrid>
         {request.call.decodedDetails.length > 0 && (
           <Details>
-            {request.call.decodedDetails.map((detail) => <span key={detail}>{detail}</span>)}
+            {request.call.decodedDetails.map((detail, index) => <span key={`${index}:${detail}`}>{detail}</span>)}
           </Details>
         )}
-        {request.preview?.warnings.map((warning) => (
-          <Notice key={warning}><AlertTriangle size={14} />{warning}</Notice>
+        {request.preview?.warnings.map((warning, index) => (
+          <Notice key={`${index}:${warning}`}><AlertTriangle size={14} />{warning}</Notice>
         ))}
       </>
     )
@@ -565,10 +564,10 @@ function RequestDetails({ request }: { request: WalletConnectPendingRequest }): 
           <div><span>ARX preview</span><strong>{request.preview?.id ?? 'Waiting for unlocked bound profile'}</strong></div>
         </MetaGrid>
         <Details>
-          {request.transaction.details.map((detail) => <span key={detail}>{detail}</span>)}
+          {request.transaction.details.map((detail, index) => <span key={`${index}:${detail}`}>{detail}</span>)}
         </Details>
-        {request.preview?.warnings.map((warning) => (
-          <Notice key={warning}><AlertTriangle size={14} />{warning}</Notice>
+        {request.preview?.warnings.map((warning, index) => (
+          <Notice key={`${index}:${warning}`}><AlertTriangle size={14} />{warning}</Notice>
         ))}
       </>
     )
@@ -607,22 +606,44 @@ export function WalletConnectSettings({
   const [busyKey, setBusyKey] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [confirmed, setConfirmed] = useState<Set<string>>(new Set())
+  const mountedRef = useRef(true)
+  const refreshInFlightRef = useRef(false)
+  const busyKeyRef = useRef<string | null>(null)
+  busyKeyRef.current = busyKey
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
 
   const refresh = useCallback(async (): Promise<void> => {
+    if (refreshInFlightRef.current) return
+    refreshInFlightRef.current = true
     try {
-      setState(await window.arxWalletConnect.getState())
+      const next = await window.arxWalletConnect.getState()
+      if (mountedRef.current) setState(next)
     } catch (nextError) {
-      setError(cleanRemoteError(nextError))
+      if (mountedRef.current) setError(cleanRemoteError(nextError))
+    } finally {
+      refreshInFlightRef.current = false
     }
   }, [])
 
   useEffect(() => {
     void refresh()
-    const timer = window.setInterval(() => {
-      if (!busyKey) void refresh()
-    }, 1_000)
-    return () => window.clearInterval(timer)
-  }, [busyKey, refresh])
+    const poll = (): void => {
+      if (!busyKeyRef.current && !document.hidden) void refresh()
+    }
+    const timer = window.setInterval(poll, 1_000)
+    const onVisibilityChange = (): void => poll()
+    document.addEventListener('visibilitychange', onVisibilityChange)
+    return () => {
+      window.clearInterval(timer)
+      document.removeEventListener('visibilitychange', onVisibilityChange)
+    }
+  }, [refresh])
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent): void => {
@@ -642,33 +663,43 @@ export function WalletConnectSettings({
   }, [])
 
   const run = useCallback(
-    async (key: string, action: () => Promise<WalletConnectState>): Promise<void> => {
-      if (busyKey) return
+    async (
+      key: string,
+      action: () => Promise<WalletConnectState>
+    ): Promise<boolean> => {
+      if (busyKeyRef.current) return false
+      busyKeyRef.current = key
       setBusyKey(key)
       setError(null)
       onTransactionFlowChange(true)
       try {
-        setState(await action())
-        setConfirmed((current) => {
-          const next = new Set(current)
-          next.delete(key)
-          return next
-        })
+        const nextState = await action()
+        if (mountedRef.current) {
+          setState(nextState)
+          setConfirmed((current) => {
+            const next = new Set(current)
+            next.delete(key)
+            return next
+          })
+        }
+        return true
       } catch (nextError) {
-        setError(cleanRemoteError(nextError))
+        if (mountedRef.current) setError(cleanRemoteError(nextError))
+        return false
       } finally {
         onTransactionFlowChange(false)
-        setBusyKey(null)
+        busyKeyRef.current = null
+        if (mountedRef.current) setBusyKey(null)
       }
     },
-    [busyKey, onTransactionFlowChange]
+    [onTransactionFlowChange]
   )
 
   const pair = useCallback(async (): Promise<void> => {
     const pairingUri = uri.trim()
     if (!pairingUri) return
-    await run('pair', () => window.arxWalletConnect.pair(pairingUri))
-    setUri('')
+    const ok = await run('pair', () => window.arxWalletConnect.pair(pairingUri))
+    if (ok && mountedRef.current) setUri('')
   }, [run, uri])
 
   const runtimeLabel = useMemo(() => {

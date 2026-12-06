@@ -83,7 +83,7 @@ describe('first-run wallet experience', () => {
     )
     expect(
       main.indexOf('await localProxyService.requireSelection()')
-    ).toBeLessThan(main.indexOf('await localWalletConnectService.initialize()'))
+    ).toBeLessThan(main.indexOf('localWalletConnectService.initialize()'))
   })
 
   it('keeps hidden packaged capture probes for both experience paths', () => {

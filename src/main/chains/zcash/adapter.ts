@@ -210,27 +210,107 @@ export class ZcashAdapter implements ChainAdapter<ZcashAdapterTypeMap> {
       request.account.signingKey.id,
       { cursor: request.cursor, limit: request.limit }
     )
-    const items: ChainHistoryItem[] = result.items.flatMap((item) => {
-      const pools = (key: 'poolsSentFrom' | 'poolsReceived'): string[] => {
-        const value = item.metadata?.[key]
-        return Array.isArray(value)
-          ? value.filter((pool): pool is string => typeof pool === 'string')
-          : []
-      }
-      const domains = (values: readonly string[]): Set<'shielded' | 'transparent'> =>
-        new Set(
-          values.map((pool) =>
-            pool.toLowerCase() === 'transparent'
-              ? ('transparent' as const)
-              : ('shielded' as const)
-          )
+    const poolList = (
+      item: (typeof result.items)[number],
+      key: 'poolsSentFrom' | 'poolsReceived'
+    ): string[] => {
+      const value = item.metadata?.[key]
+      return Array.isArray(value)
+        ? value.filter((pool): pool is string => typeof pool === 'string')
+        : []
+    }
+    const toDomains = (
+      values: readonly string[]
+    ): Set<'shielded' | 'transparent'> =>
+      new Set(
+        values.map((pool) =>
+          pool.toLowerCase() === 'transparent'
+            ? ('transparent' as const)
+            : ('shielded' as const)
         )
-      const sentDomains = domains(pools('poolsSentFrom'))
-      const receivedDomains = domains(pools('poolsReceived'))
+      )
+
+    const grouped = new Map<string, (typeof result.items)[number][]>()
+    for (const item of result.items) {
+      const key = item.transactionId.toLowerCase()
+      const bucket = grouped.get(key)
+      if (bucket) bucket.push(item)
+      else grouped.set(key, [item])
+    }
+
+    const items: ChainHistoryItem[] = []
+    for (const entries of grouped.values()) {
+      const primary = entries[0]
+      const mergedSentPools: string[] = []
+      const mergedReceivedPools: string[] = []
+      const seenSentPools = new Set<string>()
+      const seenReceivedPools = new Set<string>()
+      const domainAmounts = new Map<'shielded' | 'transparent', string>()
+      const directions = new Set<string>()
+
+      for (const entry of entries) {
+        directions.add(entry.direction)
+        const entrySentPools = poolList(entry, 'poolsSentFrom')
+        const entryReceivedPools = poolList(entry, 'poolsReceived')
+        for (const pool of entrySentPools) {
+          if (!seenSentPools.has(pool)) {
+            seenSentPools.add(pool)
+            mergedSentPools.push(pool)
+          }
+        }
+        for (const pool of entryReceivedPools) {
+          if (!seenReceivedPools.has(pool)) {
+            seenReceivedPools.add(pool)
+            mergedReceivedPools.push(pool)
+          }
+        }
+        const entrySentDomains = toDomains(entrySentPools)
+        const entryReceivedDomains = toDomains(entryReceivedPools)
+        const entryDomains = new Set([
+          ...entrySentDomains,
+          ...entryReceivedDomains
+        ])
+        if (entryDomains.size === 1) {
+          const [onlyDomain] = entryDomains
+          if (!domainAmounts.has(onlyDomain)) {
+            domainAmounts.set(onlyDomain, entry.amountAtomic)
+          }
+        }
+      }
+
+      const sentDomains = toDomains(mergedSentPools)
+      const receivedDomains = toDomains(mergedReceivedPools)
       const itemDomains = new Set([...sentDomains, ...receivedDomains])
       if (itemDomains.size === 0) itemDomains.add('shielded')
       const crossesPoolBoundary = itemDomains.size > 1
-      return [...itemDomains].map((domain): ChainHistoryItem => {
+      const fallbackDirection =
+        directions.has('sent') && directions.has('received')
+          ? 'self'
+          : primary.direction
+      const mergedMetadata = primary.metadata
+        ? {
+            ...primary.metadata,
+            ...(mergedSentPools.length > 0
+              ? { poolsSentFrom: mergedSentPools }
+              : {}),
+            ...(mergedReceivedPools.length > 0
+              ? { poolsReceived: mergedReceivedPools }
+              : {})
+          }
+        : undefined
+      const status = entries.some((entry) => entry.status === 'confirmed')
+        ? 'confirmed'
+        : primary.status
+      const blockReference =
+        entries.find((entry) => entry.blockReference)?.blockReference ??
+        primary.blockReference
+      const timestamp =
+        entries.find((entry) => entry.timestamp)?.timestamp ?? primary.timestamp
+      const counterparty =
+        entries.find((entry) => entry.counterparty)?.counterparty ??
+        primary.counterparty
+
+      for (const domain of itemDomains) {
         const sent = sentDomains.has(domain)
         const received = receivedDomains.has(domain)
         const direction =
@@ -238,18 +318,18 @@ export class ZcashAdapter implements ChainAdapter<ZcashAdapterTypeMap> {
             ? 'sent'
             : received && !sent
               ? 'received'
-              : item.direction
+              : fallbackDirection
         const assetId =
           domain === 'transparent'
             ? ZCASH_TRANSPARENT_ASSET_ID
             : ZCASH_ASSET_ID
-        return {
-          id: `${item.transactionId}:${domain}`,
-          transactionId: item.transactionId,
-          status: item.status,
+        items.push({
+          id: `${primary.transactionId}:${domain}`,
+          transactionId: primary.transactionId,
+          status,
           direction,
           assetId,
-          amountAtomic: item.amountAtomic,
+          amountAtomic: domainAmounts.get(domain) ?? primary.amountAtomic,
           ...(crossesPoolBoundary
             ? {
                 counterparty:
@@ -257,19 +337,17 @@ export class ZcashAdapter implements ChainAdapter<ZcashAdapterTypeMap> {
                     ? 'Zcash Shielded'
                     : 'Zcash Unshielded'
               }
-            : item.counterparty
-              ? { counterparty: item.counterparty }
+            : counterparty
+              ? { counterparty }
               : {}),
-          ...(item.blockReference
-            ? { blockReference: item.blockReference }
-            : {}),
-          ...(item.timestamp ? { timestamp: item.timestamp } : {}),
-          ...(item.metadata
-            ? { metadata: { ...item.metadata, balanceDomain: domain } }
+          ...(blockReference ? { blockReference } : {}),
+          ...(timestamp ? { timestamp } : {}),
+          ...(mergedMetadata
+            ? { metadata: { ...mergedMetadata, balanceDomain: domain } }
             : {})
-        }
-      })
-    })
+        })
+      }
+    }
     return {
       chainId: ZCASH_CHAIN_ID,
       networkId: request.networkId,

@@ -80,6 +80,11 @@ import {
 } from './crossChainEvmTransactions'
 import type { CrossChainRouteAdapter } from './crossChainRouteCoordinator'
 import { getDirectEvmSwapRuntime } from './directEvmSwapServices'
+import {
+  erc20SourceBalanceCheck,
+  recoverEvmCrossChainSourceOperation,
+  reviewedCrossChainGasFeeCapAtomic
+} from './evmCrossChainGuard'
 import { getEvmSwapAsset } from './evmSwapConfig'
 import type { DirectEvmSwapRuntime } from './ethereumSwapService'
 import {
@@ -2236,6 +2241,16 @@ export class MayanAutomaticEvmRouteAdapter implements CrossChainRouteAdapter {
                     internal.publicQuote,
                     authorization
                   )
+                  const tokenBalanceCheck = erc20SourceBalanceCheck({
+                    isNative: internal.sourceAsset.native,
+                    tokenAddress: internal.sourceAsset.canonicalToken,
+                    requiredAmount: BigInt(
+                      internal.protocolQuote.effectiveAmountIn64
+                    ),
+                    tokenSymbol: internal.sourceAsset.symbol
+                  })
+                  const reviewedMaxGasFeeAtomic =
+                    reviewedCrossChainGasFeeCapAtomic(internal.publicQuote)
                   const signed = await signEvmCrossChainBatch({
                     runtime,
                     publicProvider,
@@ -2250,7 +2265,11 @@ export class MayanAutomaticEvmRouteAdapter implements CrossChainRouteAdapter {
                             internal.minimumPriorityFeePerGas
                         }
                       : {}),
-                    ...(sourceGasLimit !== undefined ? { sourceGasLimit } : {})
+                    ...(sourceGasLimit !== undefined ? { sourceGasLimit } : {}),
+                    ...(tokenBalanceCheck ? { tokenBalanceCheck } : {}),
+                    ...(reviewedMaxGasFeeAtomic !== undefined
+                      ? { reviewedMaxGasFeeAtomic }
+                      : {})
                   })
                   const now = new Date().toISOString()
                   const operation: UnifiedCrossChainSwapOperation = {
@@ -2435,60 +2454,31 @@ export class MayanAutomaticEvmRouteAdapter implements CrossChainRouteAdapter {
     initial: UnifiedCrossChainSwapOperation
   ): Promise<void> {
     if (!isMayanAutomaticEvmNetworkId(initial.sourceNetworkId)) return
-    let operation = normalizeMayanEvmSourceExpiry(initial)
-    if (operation !== initial) {
-      operation = { ...operation, updatedAt: new Date().toISOString() }
-      await this.#persistOperation(operation)
-    }
     const runtime = getDirectEvmSwapRuntime(initial.sourceNetworkId)
-    let current = await withEvmProvider(
-      runtime.network,
-      this.#transport,
-      (publicProvider) =>
-        runtime.withPrivateProvider(this.#transport, async (privateProvider) => {
-          const target = this.#protocolTargetFromPersistedSource(operation)
-          await assertForwarderProtocol(publicProvider, target)
-          const reconciled = await submitSignedEvmCrossChainOperation({
-            operation,
-            runtime,
-            publicProvider,
-            privateProvider,
-            persist: (next) => this.#persistOperation(next),
-            validateSource: (transaction) =>
-              this.#validatePersistedSource(transaction, operation)
-          })
-          if (reconciled.status === 'source-submitted') {
-            const receipt = await publicProvider
-              .getTransactionReceipt(reconciled.sourceTransaction.txHash)
-              .catch(() => null)
-            if (receipt) {
-              const next: UnifiedCrossChainSwapOperation = {
-                ...reconciled,
-                status: receipt.status === 1 ? 'settling' : 'failed',
-                sourceBlockNumber: receipt.blockNumber,
-                statusMessage:
-                  receipt.status === 1
-                    ? 'Source confirmed; Mayan settlement is in progress'
-                    : 'The Mayan source transaction reverted',
-                updatedAt: new Date().toISOString()
-              }
-              await this.#persistOperation(next)
-              return next
-            }
-          }
-          if (reconciled.status === 'source-confirmed') {
-            const next: UnifiedCrossChainSwapOperation = {
-              ...reconciled,
-              status: 'settling',
-              statusMessage: 'Source confirmed; Mayan settlement is in progress',
-              updatedAt: new Date().toISOString()
-            }
-            await this.#persistOperation(next)
-            return next
-          }
-          return reconciled
-        })
-    )
+    const normalizedInitial = normalizeMayanEvmSourceExpiry(initial)
+    const current = await recoverEvmCrossChainSourceOperation({
+      evmTransactions: this.#evmTransactions,
+      store: this.#store,
+      runtime,
+      transport: this.#transport,
+      initial: normalizedInitial,
+      settlingMessage: 'Source confirmed; Mayan settlement is in progress',
+      revertedMessage: 'The Mayan source transaction reverted',
+      checkSubmittedReceipt: true,
+      beforeSubmit: async (publicProvider, operation) => {
+        let normalized = normalizeMayanEvmSourceExpiry(operation)
+        if (normalized !== operation) {
+          normalized = { ...normalized, updatedAt: new Date().toISOString() }
+          await this.#persistOperation(normalized)
+        }
+        const target = this.#protocolTargetFromPersistedSource(normalized)
+        await assertForwarderProtocol(publicProvider, target)
+        return normalized
+      },
+      persist: (next) => this.#persistOperation(next),
+      validateSource: (transaction, operation) =>
+        this.#validatePersistedSource(transaction, operation)
+    })
     if (
       current.status !== 'settling' &&
       current.status !== 'refund-pending'

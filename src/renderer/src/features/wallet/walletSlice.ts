@@ -38,6 +38,14 @@ export interface WalletState {
 
 const initialAsset = walletAssets[0]
 
+export function normalizeTransactionId(txid: string): string {
+  const trimmed = txid.trim()
+  if (/^0x[0-9a-fA-F]+$/u.test(trimmed) || /^[0-9a-fA-F]{64}$/u.test(trimmed)) {
+    return trimmed.toLowerCase()
+  }
+  return trimmed
+}
+
 function compareMergedTransactions(
   left: WalletTransaction,
   right: WalletTransaction
@@ -270,7 +278,7 @@ const walletSlice = createSlice({
       )
       if (!resolved) return
       const { asset, network } = resolved
-      const txid = action.payload.txid.toLowerCase()
+      const txid = normalizeTransactionId(action.payload.txid)
       network.transactions = [
         {
           id: txid,
@@ -288,7 +296,7 @@ const walletSlice = createSlice({
         },
         ...network.transactions.filter(
           (transaction) =>
-            (transaction.txid ?? transaction.id).toLowerCase() !== txid
+            normalizeTransactionId(transaction.txid ?? transaction.id) !== txid
         )
       ]
     },
@@ -401,7 +409,7 @@ const walletSlice = createSlice({
         } else {
           const incomingTxids = new Set(
             incomingTransactions.map((transaction) =>
-              (transaction.txid ?? transaction.id).toLowerCase()
+              normalizeTransactionId(transaction.txid ?? transaction.id)
             )
           )
           network.transactions = [
@@ -409,7 +417,7 @@ const walletSlice = createSlice({
             ...network.transactions.filter(
               (transaction) =>
                 !incomingTxids.has(
-                  (transaction.txid ?? transaction.id).toLowerCase()
+                  normalizeTransactionId(transaction.txid ?? transaction.id)
                 )
             )
           ].sort(compareMergedTransactions)

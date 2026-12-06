@@ -32,8 +32,23 @@ import {
 const FUNDED_TEST_PRINCIPAL_ATOMIC = 10_000_000n
 const MAX_FUNDED_TEST_QUOTED_USDT_ATOMIC = 10_200_000n
 const MONITOR_INTERVAL_MS = 30_000
+const MAX_TRANSIENT_MONITOR_ERRORS = 10
+const MAX_CACHED_PREVIEWS = 64
 const SWAP_RECOVERY_INTERVAL_MS = 15_000
 const DEFAULT_PUBLIC_SWAP_RETRY_DELAYS_MS = Object.freeze([5_000, 15_000])
+
+function isTransientSpendabilityRefreshError(error: unknown): boolean {
+  if (isRetryableEvmProviderError(error)) return true
+  return /(?:worker (?:is unavailable|exited)|timed out|temporarily unavailable|network (?:error|request)|connection (?:closed|failed|reset)|socket hang up|fetch failed|rate limit|cannot fulfill request|request aborted|proxied request failed|502|503|504|429)/iu.test(
+    sanitizedRetryError(error)
+  )
+}
+
+function sourceProfileLabel(profile: AnonymousFundingSourceProfile): string {
+  if (profile === 'main') return 'Main'
+  if (profile === 'agent') return 'Agent'
+  return 'Anonymous'
+}
 
 interface CachedFundingPreview {
   readonly operation: AnonymousFundingOperation
@@ -223,6 +238,7 @@ export class AnonymousFundingCoordinator {
   readonly #providers: RailgunShieldProviderAccess
   readonly #railgunDirectory: string
   readonly #publicSwapRetryDelaysMs: readonly number[]
+  readonly #monitorIntervalMs: number
   readonly #onOperationChanged?: AnonymousFundingOperationObserver
   readonly #previews = new Map<string, CachedFundingPreview>()
   readonly #runs = new Map<string, Promise<void>>()
@@ -238,6 +254,7 @@ export class AnonymousFundingCoordinator {
     readonly providerAccess: RailgunShieldProviderAccess
     readonly anonymousDataDirectory: string
     readonly publicSwapRetryDelaysMs?: readonly number[]
+    readonly monitorIntervalMs?: number
     readonly onOperationChanged?: AnonymousFundingOperationObserver
   }) {
     this.#sourceEngines = {
@@ -249,6 +266,7 @@ export class AnonymousFundingCoordinator {
     this.#anonymousService = options.anonymousService
     this.#providers = options.providerAccess
     this.#railgunDirectory = join(options.anonymousDataDirectory, 'railgun')
+    this.#monitorIntervalMs = options.monitorIntervalMs ?? MONITOR_INTERVAL_MS
     this.#onOperationChanged = options.onOperationChanged
     const retryDelays =
       options.publicSwapRetryDelaysMs ?? DEFAULT_PUBLIC_SWAP_RETRY_DELAYS_MS
@@ -301,6 +319,7 @@ export class AnonymousFundingCoordinator {
     expectedScope: AnonymousFundingOperation['authorizationScope']
   ): Promise<AnonymousFundingOperation> {
     if (this.#disposed) throw new Error('Anonymous funding coordinator is stopped')
+    this.#pruneExpiredPreviews()
     const cached = this.#previews.get(previewId)
     if (
       !cached?.preview ||
@@ -331,6 +350,7 @@ export class AnonymousFundingCoordinator {
   }
 
   async listOperations(): Promise<readonly AnonymousFundingOperation[]> {
+    this.#pruneExpiredPreviews()
     const context = await this.#journalContext()
     return this.#withAnonymousEntropy((entropy) => context.journal.list(entropy))
   }
@@ -478,7 +498,7 @@ export class AnonymousFundingCoordinator {
     }
     if (!sourceStatus.unlocked || !sourceStatus.profile) {
       throw new Error(
-        `Unlock ${operation.sourceProfile === 'main' ? 'Main' : 'Agent'} before resuming private funding`
+        `Unlock ${sourceProfileLabel(operation.sourceProfile)} before resuming private funding`
       )
     }
     if (
@@ -595,7 +615,11 @@ export class AnonymousFundingCoordinator {
     authorizationScope: 'funded-test' | 'user'
   ): Promise<AnonymousFundingPreview> {
     if (this.#disposed) throw new Error('Anonymous funding coordinator is stopped')
+    this.#pruneExpiredPreviews()
     const targetAsset = request.targetAsset ?? '0zk-usdt'
+    if (targetAsset !== '0zk-usdt' && targetAsset !== '0zk-weth') {
+      throw new Error('Shared 0zk funding target asset is invalid')
+    }
     if (!['eth', 'usdt'].includes(request.sourceAsset)) {
       throw new Error('Shared 0zk funding supports Ethereum ETH or USDT only')
     }
@@ -776,7 +800,7 @@ export class AnonymousFundingCoordinator {
       automaticUnshield: false,
       expiresAt
     }
-    this.#previews.set(operation.id, {
+    this.#cachePreview(operation.id, {
       operation,
       preview,
       sourceEngine,
@@ -915,7 +939,7 @@ export class AnonymousFundingCoordinator {
       automaticUnshield: false,
       expiresAt: shieldPlan.expiresAt
     }
-    this.#previews.set(operation.id, {
+    this.#cachePreview(operation.id, {
       operation,
       preview,
       sourceEngine,
@@ -950,7 +974,11 @@ export class AnonymousFundingCoordinator {
         })
         current = await this.#operation(cached)
       }
-      await this.#anonymousService.refreshBalances()
+      try {
+        await this.#anonymousService.refreshBalances()
+      } catch (error) {
+        if (!isTransientSpendabilityRefreshError(error)) throw error
+      }
       if (current.stage === 'shield-confirmed') {
         await this.#transition(cached, 'poi-standby')
       }
@@ -1262,8 +1290,26 @@ export class AnonymousFundingCoordinator {
         cached.operation.minimumPrivateUsdtAtomic ??
         '0'
       )
+    let consecutiveRefreshErrors = 0
     while (!this.#disposed) {
-      const status = await this.#anonymousService.refreshBalances()
+      let status: Awaited<
+        ReturnType<AnonymousRailgunService['refreshBalances']>
+      >
+      try {
+        status = await this.#anonymousService.refreshBalances()
+        consecutiveRefreshErrors = 0
+      } catch (error) {
+        if (this.#disposed) return
+        consecutiveRefreshErrors += 1
+        if (
+          !isTransientSpendabilityRefreshError(error) ||
+          consecutiveRefreshErrors > MAX_TRANSIENT_MONITOR_ERRORS
+        ) {
+          throw error
+        }
+        await this.#wait(this.#monitorIntervalMs)
+        continue
+      }
       const spendable = cached.operation.terminalAsset === '0zk-weth'
         ? BigInt(status.wethBalances?.spendable ?? '0')
         : BigInt(status.balances.spendable)
@@ -1290,7 +1336,31 @@ export class AnonymousFundingCoordinator {
           poiOperationId: status.poi.operationId
         })
       }
-      await this.#wait(MONITOR_INTERVAL_MS)
+      await this.#wait(this.#monitorIntervalMs)
+    }
+  }
+
+  #cachePreview(id: string, entry: CachedFundingPreview): void {
+    this.#pruneExpiredPreviews()
+    this.#previews.set(id, entry)
+    while (this.#previews.size > MAX_CACHED_PREVIEWS) {
+      let evicted = false
+      for (const candidateId of this.#previews.keys()) {
+        if (candidateId === id || this.#runs.has(candidateId)) continue
+        this.#previews.delete(candidateId)
+        evicted = true
+        break
+      }
+      if (!evicted) break
+    }
+  }
+
+  #pruneExpiredPreviews(now = Date.now()): void {
+    for (const [id, entry] of this.#previews.entries()) {
+      if (this.#runs.has(id)) continue
+      if (entry.preview && Date.parse(entry.preview.expiresAt) <= now) {
+        this.#previews.delete(id)
+      }
     }
   }
 

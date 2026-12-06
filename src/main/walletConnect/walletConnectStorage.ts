@@ -172,15 +172,25 @@ export class WalletConnectSecureStorage implements IKeyValueStorage {
     this.#key?.fill(0)
     this.#key = null
     this.#wrappedKey = null
+    this.#initialization = null
     this.#values.clear()
   }
 
   async #initialize(): Promise<void> {
-    if (!this.#initialization) this.#initialization = this.#load()
+    if (!this.#initialization) {
+      const pending = this.#load().catch((error: unknown) => {
+        if (this.#initialization === pending) {
+          this.#initialization = null
+        }
+        throw error
+      })
+      this.#initialization = pending
+    }
     return this.#initialization
   }
 
   async #load(): Promise<void> {
+    this.#values.clear()
     try {
       const file = await stat(this.#filePath)
       if (!file.isFile() || file.size > MAX_STORAGE_BYTES) {

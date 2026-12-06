@@ -1,12 +1,55 @@
 import { ipcMain } from 'electron'
+import { z } from 'zod'
 
 import { ARX_IPC } from '../../shared/ipc'
-import type { AnonymousShieldOutKind } from '../../shared/privacy'
 import { assertMainFrameIpcSender } from '../ipcSecurity'
 import type { WalletProfileManager } from '../wallet/profileManager'
 import type { AnonymousRailgunService } from './anonymousRailgunService'
 import type { AnonymousPrivateOperationCoordinator } from './anonymousPrivateOperationCoordinator'
 import { emptyAnonymousRailgunStatus } from './railgunProtocol'
+
+const privateAssetSchema = z.enum(['0zk-usdt', '0zk-weth'])
+const amountSchema = z.string().trim().min(1).max(64)
+const railgunAddressSchema = z.string().trim().min(1).max(256)
+const operationIdSchema = z.string().trim().min(8).max(160)
+
+const privateSwapPreviewSchema = z
+  .object({
+    inputAsset: privateAssetSchema.optional(),
+    amount: amountSchema.optional(),
+    amountUsdt: amountSchema.optional()
+  })
+  .strict()
+  .refine(
+    (value) => value.amount !== undefined || value.amountUsdt !== undefined
+  )
+
+const privateTransferPreviewSchema = z
+  .object({
+    recipientRailgunAddress: railgunAddressSchema,
+    asset: privateAssetSchema.optional(),
+    amount: amountSchema.optional(),
+    amountUsdt: amountSchema.optional()
+  })
+  .strict()
+  .refine(
+    (value) => value.amount !== undefined || value.amountUsdt !== undefined
+  )
+
+const unshieldPreviewSchema = z
+  .object({
+    kind: z.enum(['usdt', 'weth-to-native-eth', 'usdt-to-native-eth']),
+    netOutput: amountSchema.optional(),
+    amount: amountSchema.optional()
+  })
+  .strict()
+  .refine((value) => {
+    const hasNetOutput = value.netOutput !== undefined
+    const hasAmount = value.amount !== undefined
+    if (hasNetOutput === hasAmount) return false
+    if (value.kind === 'usdt-to-native-eth' && !hasAmount) return false
+    return true
+  })
 
 function anonymousUiVisible(profiles: WalletProfileManager): boolean {
   return profiles.isProfileVisible('anonymous')
@@ -50,121 +93,82 @@ export function registerAnonymousRailgunIpc(
 
   ipcMain.handle(
     ARX_IPC.anonymousWithdrawalActivity,
-    async (event, requestedAsset) => {
+    async (event, requestedAsset: unknown) => {
       assertMainFrameIpcSender(event)
-      if (
-        requestedAsset !== undefined &&
-        !['0zk-usdt', '0zk-weth'].includes(String(requestedAsset))
-      ) {
+      assertAnonymousUiVisible(profiles)
+      const parsed = privateAssetSchema.optional().safeParse(requestedAsset)
+      if (!parsed.success) {
         throw new Error('Withdrawal activity asset is invalid')
       }
-      return service.getWithdrawalActivity(
-        requestedAsset as '0zk-usdt' | '0zk-weth' | undefined
-      )
+      return service.getWithdrawalActivity(parsed.data)
     }
   )
 
-  ipcMain.handle(ARX_IPC.anonymousPrivateSwapPreview, async (event, request) => {
-    assertMainFrameIpcSender(event)
-    const walletContextProfile = await activeWalletContext(profiles)
-    const inputAsset = request && typeof request === 'object'
-      ? Reflect.get(request, 'inputAsset')
-      : undefined
-    if (
-      !request ||
-      typeof request !== 'object' ||
-      (inputAsset !== undefined &&
-        !['0zk-usdt', '0zk-weth'].includes(String(inputAsset))) ||
-      typeof (Reflect.get(request, 'amount') ??
-        Reflect.get(request, 'amountUsdt')) !== 'string'
-    ) {
-      throw new Error('Private swap preview request is invalid')
-    }
-    return privateOperations.previewPrivateSwap({
-      inputAsset: inputAsset as
-        | '0zk-usdt'
-        | '0zk-weth'
-        | undefined,
-      amount: (Reflect.get(request, 'amount') ??
-        Reflect.get(request, 'amountUsdt')) as string,
-      walletContextProfile
-    })
-  })
-
   ipcMain.handle(
-    ARX_IPC.anonymousPrivateTransferPreview,
-    async (event, request) => {
+    ARX_IPC.anonymousPrivateSwapPreview,
+    async (event, request: unknown) => {
       assertMainFrameIpcSender(event)
       const walletContextProfile = await activeWalletContext(profiles)
-      const recipientRailgunAddress = request && typeof request === 'object'
-        ? Reflect.get(request, 'recipientRailgunAddress')
-        : undefined
-      const amount = request && typeof request === 'object'
-        ? Reflect.get(request, 'amount') ?? Reflect.get(request, 'amountUsdt')
-        : undefined
-      const asset = request && typeof request === 'object'
-        ? Reflect.get(request, 'asset')
-        : undefined
-      if (
-        typeof recipientRailgunAddress !== 'string' ||
-        typeof amount !== 'string' ||
-        (asset !== undefined &&
-          !['0zk-usdt', '0zk-weth'].includes(String(asset)))
-      ) {
-        throw new Error('Private transfer preview request is invalid')
+      const parsed = privateSwapPreviewSchema.safeParse(request)
+      if (!parsed.success) {
+        throw new Error('Private swap preview request is invalid')
       }
-      return privateOperations.previewPrivateTransfer({
-        recipientRailgunAddress,
-        asset: asset as
-          | '0zk-usdt'
-          | '0zk-weth'
-          | undefined,
-        amount,
+      const { inputAsset, amount, amountUsdt } = parsed.data
+      return privateOperations.previewPrivateSwap({
+        inputAsset,
+        amount: amount ?? amountUsdt!,
         walletContextProfile
       })
     }
   )
 
-  ipcMain.handle(ARX_IPC.anonymousUnshieldPreview, async (event, request) => {
-    assertMainFrameIpcSender(event)
-    const destinationProfile = await activeWalletContext(profiles)
-    const kind = request && typeof request === 'object'
-      ? Reflect.get(request, 'kind')
-      : undefined
-    const netOutput = request && typeof request === 'object'
-      ? Reflect.get(request, 'netOutput')
-      : undefined
-    const amount = request && typeof request === 'object'
-      ? Reflect.get(request, 'amount')
-      : undefined
-    const usdtToNativeEth = kind === 'usdt-to-native-eth'
-    const hasNetOutput = typeof netOutput === 'string'
-    const hasAmount = typeof amount === 'string'
-    if (
-      !['usdt', 'weth-to-native-eth', 'usdt-to-native-eth'].includes(String(kind)) ||
-      hasNetOutput === hasAmount ||
-      (usdtToNativeEth && !hasAmount)
-    ) {
-      throw new Error('Unshield preview request is invalid')
+  ipcMain.handle(
+    ARX_IPC.anonymousPrivateTransferPreview,
+    async (event, request: unknown) => {
+      assertMainFrameIpcSender(event)
+      const walletContextProfile = await activeWalletContext(profiles)
+      const parsed = privateTransferPreviewSchema.safeParse(request)
+      if (!parsed.success) {
+        throw new Error('Private transfer preview request is invalid')
+      }
+      const { recipientRailgunAddress, asset, amount, amountUsdt } = parsed.data
+      return privateOperations.previewPrivateTransfer({
+        recipientRailgunAddress,
+        asset,
+        amount: amount ?? amountUsdt!,
+        walletContextProfile
+      })
     }
-    return privateOperations.previewUnshield({
-      kind: kind as AnonymousShieldOutKind,
-      ...(hasAmount
-        ? { amount: amount as string }
-        : { netOutput: netOutput as string }),
-      destinationProfile
-    })
-  })
+  )
+
+  ipcMain.handle(
+    ARX_IPC.anonymousUnshieldPreview,
+    async (event, request: unknown) => {
+      assertMainFrameIpcSender(event)
+      const destinationProfile = await activeWalletContext(profiles)
+      const parsed = unshieldPreviewSchema.safeParse(request)
+      if (!parsed.success) {
+        throw new Error('Unshield preview request is invalid')
+      }
+      const { kind, amount, netOutput } = parsed.data
+      return privateOperations.previewUnshield({
+        kind,
+        ...(amount !== undefined ? { amount } : { netOutput: netOutput! }),
+        destinationProfile
+      })
+    }
+  )
 
   ipcMain.handle(
     ARX_IPC.anonymousPrivateOperationAuthorize,
-    async (event, operationId) => {
+    async (event, operationId: unknown) => {
       assertMainFrameIpcSender(event)
       const walletContextProfile = await activeWalletContext(profiles)
-      if (typeof operationId !== 'string') {
+      const parsed = operationIdSchema.safeParse(operationId)
+      if (!parsed.success) {
         throw new Error('Private operation identity is invalid')
       }
-      return privateOperations.authorize(operationId, walletContextProfile)
+      return privateOperations.authorize(parsed.data, walletContextProfile)
     }
   )
 

@@ -1,4 +1,4 @@
-import { createHash, randomBytes } from 'node:crypto'
+import { createHash, createHmac, randomBytes } from 'node:crypto'
 
 import { BIP32Factory, type BIP32Interface } from 'bip32'
 import {
@@ -7,8 +7,7 @@ import {
   payments,
   type Network as BitcoinNetwork
 } from 'bitcoinjs-lib'
-import { derivePath as deriveEd25519Path } from 'ed25519-hd-key'
-import { computeAddress } from 'ethers'
+import { computeAddress, hexlify } from 'ethers'
 import {
   entropyToMnemonic,
   mnemonicToEntropy,
@@ -208,6 +207,26 @@ export function deriveBtcPublicAccount(
   }
 }
 
+const MAX_CACHED_XPUB_BRANCHES = 64
+const cachedXpubBranches = new Map<string, BIP32Interface>()
+
+function getXpubBranchNode(
+  xpub: string,
+  change: 0 | 1,
+  network: BitcoinNetwork
+): BIP32Interface {
+  const key = `${network.bech32 ?? ''}:${network.pubKeyHash}:${xpub}:${change}`
+  const existing = cachedXpubBranches.get(key)
+  if (existing) return existing
+  const branch = bip32.fromBase58(xpub, network).derive(change)
+  if (cachedXpubBranches.size >= MAX_CACHED_XPUB_BRANCHES) {
+    const oldest = cachedXpubBranches.keys().next().value
+    if (oldest !== undefined) cachedXpubBranches.delete(oldest)
+  }
+  cachedXpubBranches.set(key, branch)
+  return branch
+}
+
 export function deriveBtcAddressFromXpub(
   account: Pick<BtcPublicAccount, 'addressType' | 'xpub'>,
   change = 0,
@@ -221,8 +240,9 @@ export function deriveBtcAddressFromXpub(
     throw new Error('Bitcoin address index must be a non-negative integer')
   }
 
-  const accountNode = bip32.fromBase58(account.xpub, network)
-  const child = accountNode.derive(change).derive(addressIndex)
+  const child = getXpubBranchNode(account.xpub, change, network).derive(
+    addressIndex
+  )
   return getBitcoinAddress(child, account.addressType, network)
 }
 
@@ -238,9 +258,9 @@ export function deriveBtcPublicKeyFromXpub(
   if (!Number.isSafeInteger(addressIndex) || addressIndex < 0) {
     throw new Error('Bitcoin address index must be a non-negative integer')
   }
-  const accountNode = bip32.fromBase58(account.xpub, network)
   return Uint8Array.from(
-    accountNode.derive(change).derive(addressIndex).publicKey
+    getXpubBranchNode(account.xpub, change, network).derive(addressIndex)
+      .publicKey
   )
 }
 
@@ -282,9 +302,66 @@ export function deriveEvmPrivateKey(
 export function deriveEvmAddress(seed: Uint8Array, addressIndex = 0): string {
   const privateKey = deriveEvmPrivateKey(seed, addressIndex)
   try {
-    return computeAddress(`0x${privateKey.toString('hex')}`)
+    const publicKey = ecc.pointFromScalar(privateKey, false)
+    if (!publicKey) {
+      throw new Error('EVM public key derivation failed')
+    }
+    return computeAddress(hexlify(publicKey))
   } finally {
     privateKey.fill(0)
+  }
+}
+
+const SLIP0010_ED25519_CURVE = Buffer.from('ed25519 seed', 'utf8')
+const HARDENED_OFFSET = 0x8000_0000
+
+/**
+ * Pure Buffer SLIP-0010 Ed25519 hardened path derivation. Avoids converting the
+ * BIP-39 master seed into an immutable JavaScript hex string.
+ */
+function deriveSlip0010Ed25519Path(
+  path: string,
+  seed: Uint8Array
+): { key: Buffer; chainCode: Buffer } {
+  const segments = path.split('/')
+  if (segments[0] !== 'm') {
+    throw new Error('SLIP-0010 Ed25519 derivation path must start with m/')
+  }
+  let digest = createHmac('sha512', SLIP0010_ED25519_CURVE)
+    .update(seed)
+    .digest()
+  let key = Buffer.from(digest.subarray(0, 32))
+  let chainCode = Buffer.from(digest.subarray(32, 64))
+  digest.fill(0)
+
+  const data = Buffer.alloc(37)
+  try {
+    for (let i = 1; i < segments.length; i += 1) {
+      const segment = segments[i]
+      if (!segment.endsWith("'")) {
+        throw new Error('SLIP-0010 Ed25519 supports hardened indices only')
+      }
+      const index = Number.parseInt(segment.slice(0, -1), 10)
+      if (!Number.isSafeInteger(index) || index < 0 || index > MAX_DERIVATION_INDEX) {
+        throw new Error('Invalid SLIP-0010 derivation index')
+      }
+      data[0] = 0x00
+      key.copy(data, 1, 0, 32)
+      data.writeUInt32BE((index + HARDENED_OFFSET) >>> 0, 33)
+      digest = createHmac('sha512', chainCode).update(data).digest()
+      key.fill(0)
+      chainCode.fill(0)
+      key = Buffer.from(digest.subarray(0, 32))
+      chainCode = Buffer.from(digest.subarray(32, 64))
+      digest.fill(0)
+    }
+    return { key, chainCode }
+  } catch (error) {
+    key.fill(0)
+    chainCode.fill(0)
+    throw error
+  } finally {
+    data.fill(0)
   }
 }
 
@@ -292,9 +369,9 @@ export function deriveSolanaKeypair(seed: Uint8Array, accountIndex = 0): Keypair
   assertDerivationIndex(accountIndex, 'Solana account')
   const path = `m/44'/501'/${accountIndex}'/0'`
   const ownedSeed = Buffer.from(seed)
-  let derived: ReturnType<typeof deriveEd25519Path> | null = null
+  let derived: { key: Buffer; chainCode: Buffer } | null = null
   try {
-    derived = deriveEd25519Path(path, ownedSeed.toString('hex'))
+    derived = deriveSlip0010Ed25519Path(path, ownedSeed)
     return Keypair.fromSeed(derived.key)
   } finally {
     ownedSeed.fill(0)

@@ -192,6 +192,8 @@ async function inspectReadResponse(response: Response): Promise<{
   }
 }
 
+const DEFAULT_SOLANA_RPC_TIMEOUT_MS = 25_000
+
 async function fetchWithSolanaRpcPolicy(
   transport: NetworkTransport,
   url: string,
@@ -201,9 +203,9 @@ async function fetchWithSolanaRpcPolicy(
   const signals = [init?.signal, options.signal].filter(
     (signal): signal is AbortSignal => signal instanceof AbortSignal
   )
-  if (options.requestTimeoutMs !== undefined) {
-    signals.push(AbortSignal.timeout(options.requestTimeoutMs))
-  }
+  const effectiveTimeoutMs =
+    options.requestTimeoutMs ?? DEFAULT_SOLANA_RPC_TIMEOUT_MS
+  signals.push(AbortSignal.timeout(effectiveTimeoutMs))
   const requestInit = {
     ...(init as RequestInit),
     ...(signals.length === 0

@@ -172,10 +172,21 @@ export class ElectrumClient {
           const line = buffer.slice(0, newline).trim()
           buffer = buffer.slice(newline + 1)
           if (!line) continue
+          let parsed: unknown
           try {
-            accept(JSON.parse(line))
+            parsed = JSON.parse(line)
           } catch {
             fail(new Error('Electrum returned malformed JSON'))
+            return
+          }
+          try {
+            accept(parsed)
+          } catch (error) {
+            fail(
+              error instanceof Error
+                ? error
+                : new Error('Electrum response handling failed')
+            )
             return
           }
         }

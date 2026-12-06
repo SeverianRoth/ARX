@@ -1,6 +1,6 @@
 import { styled } from '@linaria/react'
 import { Maximize2, Minus, Square, X } from 'lucide-react'
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 
 const WINDOW_CONTROLS_HEIGHT = 38
 const WINDOW_CONTROLS_WIDTH = 138
@@ -89,35 +89,63 @@ export function WindowControls({
 }: WindowControlsProps): React.JSX.Element {
   const [visible, setVisible] = useState(false)
   const [maximized, setMaximized] = useState(false)
+  const visibleRef = useRef(false)
+  const onVisibilityChangeRef = useRef(onVisibilityChange)
+  onVisibilityChangeRef.current = onVisibilityChange
 
-  const showControls = (): void => {
-    onVisibilityChange(true)
-    setVisible(true)
-  }
+  const setControlsVisible = useCallback((next: boolean): void => {
+    if (visibleRef.current === next) return
+    visibleRef.current = next
+    onVisibilityChangeRef.current(next)
+    setVisible(next)
+  }, [])
 
-  const hideControls = (): void => {
-    onVisibilityChange(false)
-    setVisible(false)
-  }
+  const showControls = useCallback((): void => {
+    setControlsVisible(true)
+  }, [setControlsVisible])
+
+  const hideControls = useCallback((): void => {
+    setControlsVisible(false)
+  }, [setControlsVisible])
 
   useEffect(() => {
-    void window.arxWindow.isMaximized().then(setMaximized)
-    return window.arxWindow.onMaximizedState(setMaximized)
+    let mounted = true
+    let receivedPush = false
+    const unsubscribe = window.arxWindow.onMaximizedState((next) => {
+      receivedPush = true
+      if (mounted) setMaximized(next)
+    })
+    void window.arxWindow
+      .isMaximized()
+      .then((next) => {
+        if (mounted && !receivedPush) setMaximized(next)
+      })
+      .catch(() => undefined)
+    return () => {
+      mounted = false
+      unsubscribe()
+    }
   }, [])
 
   useEffect(() => {
-    void window.arxWindow.isControlsRevealActive().then((active) => {
-      if (active) showControls()
+    let mounted = true
+    let receivedPush = false
+    const unsubscribe = window.arxWindow.onControlsRevealState((active) => {
+      receivedPush = true
+      if (mounted) setControlsVisible(active)
     })
+    void window.arxWindow
+      .isControlsRevealActive()
+      .then((active) => {
+        if (mounted && !receivedPush && active) setControlsVisible(true)
+      })
+      .catch(() => undefined)
 
-    return window.arxWindow.onControlsRevealState((active) => {
-      if (active) {
-        showControls()
-      } else {
-        hideControls()
-      }
-    })
-  }, [])
+    return () => {
+      mounted = false
+      unsubscribe()
+    }
+  }, [setControlsVisible])
 
   useEffect(() => {
     const onPointerMove = (event: PointerEvent): void => {
@@ -126,21 +154,20 @@ export function WindowControls({
         event.clientY <= WINDOW_CONTROLS_HEIGHT
 
       if (insideControlArea) {
-        showControls()
-      } else if (visible) {
-        hideControls()
+        setControlsVisible(true)
+      } else if (visibleRef.current) {
+        setControlsVisible(false)
       }
     }
 
     window.addEventListener('pointermove', onPointerMove, { passive: true })
     return () => window.removeEventListener('pointermove', onPointerMove)
-  }, [visible])
+  }, [setControlsVisible])
 
   return (
     <>
       <ControlActivationArea
         onPointerEnter={showControls}
-        onPointerMove={showControls}
         data-window-controls-reveal="true"
         data-window-controls-guard="true"
         aria-hidden="true"
@@ -148,7 +175,6 @@ export function WindowControls({
       <Controls
         data-visible={visible}
         onPointerEnter={showControls}
-        onPointerMove={showControls}
         onPointerLeave={hideControls}
         onPointerDown={(event) => event.stopPropagation()}
         aria-label="Window controls"

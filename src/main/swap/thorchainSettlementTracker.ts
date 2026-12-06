@@ -1,7 +1,8 @@
-import { Transaction, ZeroAddress, getAddress } from 'ethers'
+import { formatUnits, Interface, Transaction, ZeroAddress, getAddress } from 'ethers'
 import { Transaction as SolanaTransaction } from '@solana/web3.js'
 import {
   address as bitcoinAddress,
+  opcodes,
   payments as bitcoinPayments,
   Transaction as BitcoinTransaction
 } from 'bitcoinjs-lib'
@@ -41,6 +42,20 @@ const BITCOIN_ESPLORA_APIS = Object.freeze([
   'https://mempool.space/api'
 ] as const)
 const BITCOIN_EXPLORER_TIMEOUT_MS = 8_000
+const EVM_OUTBOUND_FEE_SHORTFALL_MAX_BPS = 2_000n
+const ERC20_TRANSFER_INTERFACE = new Interface([
+  'event Transfer(address indexed from,address indexed to,uint256 value)'
+])
+
+function thorAtomicToEvmAtomic(
+  amountThorAtomic: bigint,
+  evmDecimals: number
+): bigint {
+  if (evmDecimals >= 8) {
+    return amountThorAtomic * 10n ** BigInt(evmDecimals - 8)
+  }
+  return amountThorAtomic / 10n ** BigInt(8 - evmDecimals)
+}
 
 /** Verify the actual received output when a confirmed payout misses review. */
 export async function verifyBitcoinPayout(
@@ -88,9 +103,8 @@ export type BitcoinTransactionStatus =
     }
 
 /**
- * Reads the standard Esplora transaction-status wire through ARX's injected
- * transport. Blockstream is the primary view and mempool.space is a strict
- * failover; a provider outage must not strand THORChain/MAYAChain recovery.
+ * Esplora's /status can return confirmed=false for an unknown txid. The
+ * transaction resource supplies both the identity and its confirmation status.
  */
 export async function readBitcoinTransactionStatus(
   transport: NetworkTransport,
@@ -111,7 +125,7 @@ export async function readBitcoinTransactionStatus(
     )
     try {
       const response = await transport.fetch(
-        `${api}/tx/${normalized}/status`,
+        `${api}/tx/${normalized}`,
         {
           redirect: 'error',
           credentials: 'omit',
@@ -126,13 +140,17 @@ export async function readBitcoinTransactionStatus(
       if (!response.ok) {
         throw new Error(`Bitcoin explorer returned ${response.status}`)
       }
-      const value = (await response.json()) as {
-        confirmed?: unknown
-        block_height?: unknown
-        block_hash?: unknown
-      }
-      if (typeof value.confirmed !== 'boolean') {
-        throw new Error('Bitcoin explorer returned an invalid status')
+      const transaction = (await response.json()) as {
+        txid?: unknown
+        status?: { confirmed?: unknown; block_height?: unknown; block_hash?: unknown }
+      } | null
+      const value = transaction?.status
+      if (
+        typeof transaction?.txid !== 'string' ||
+        transaction.txid.toLowerCase() !== normalized ||
+        typeof value?.confirmed !== 'boolean'
+      ) {
+        throw new Error('Bitcoin explorer returned an invalid transaction or status')
       }
       if (!value.confirmed) return { state: 'pending' }
       if (
@@ -263,6 +281,17 @@ function historyItem(
   }
 }
 
+export function readBitcoinSwapMemo(transaction: BitcoinTransaction, label: string): string {
+  const outputs = transaction.outs.filter(({ script }) => script[0] === opcodes.OP_RETURN)
+  const data = outputs.length === 1 && outputs[0].value === 0n
+    ? bitcoinPayments.embed({ output: outputs[0].script }).data
+    : undefined
+  if (data?.length !== 1) {
+    throw new Error(`${label} Bitcoin transaction has no unique OP_RETURN memo`)
+  }
+  return Buffer.from(data[0]).toString('utf8')
+}
+
 function sourceMemo(
   operation: UnifiedCrossChainSwapOperation,
   label: string
@@ -308,18 +337,7 @@ function sourceMemo(
     const transaction = BitcoinTransaction.fromHex(
       operation.sourceTransaction.rawTransaction
     )
-    const memos = transaction.outs.flatMap((output) => {
-      const embedded = bitcoinPayments.embed({
-        output: Buffer.from(output.script)
-      }).data
-      return embedded?.length === 1
-        ? [Buffer.from(embedded[0]).toString('utf8')]
-        : []
-    })
-    if (memos.length !== 1) {
-      throw new Error(`Persisted ${label} Bitcoin source has no unique memo`)
-    }
-    return memos[0]
+    return readBitcoinSwapMemo(transaction, label)
   }
   if (operation.sourceTransaction.format !== 'evm-raw-hex') {
     throw new Error(`${label} settlement received an unsupported source`)
@@ -412,7 +430,12 @@ function outcome(
   if (candidates.length > 1) {
     throw new Error(`${snapshot.endpoint} returned duplicate ${context.label} outbounds`)
   }
-  if (!reverted && candidates[0] && destinationAsset.sourceKind !== 'bitcoin') {
+  if (
+    !reverted &&
+    candidates[0] &&
+    destinationAsset.sourceKind !== 'bitcoin' &&
+    destinationAsset.sourceKind !== 'evm'
+  ) {
     const minimum = operation.protocolAmountOutMinimumAtomic
       ? BigInt(operation.protocolAmountOutMinimumAtomic)
       : parseDecimalUnits(operation.amountOutMinimum, 8)
@@ -567,7 +590,12 @@ export class ThorchainSettlementTracker {
       return refunded
     }
     const destinationTxHash = canonicalTransactionId(result.outbound.id)
-    if (!(await this.#verifyDestination(initial, result.outbound.id))) {
+    const verification = await this.#verifyDestination(
+      initial,
+      result.outbound.id,
+      result.outbound.amountThorAtomic
+    )
+    if (!verification.confirmed) {
       const pending: UnifiedCrossChainSwapOperation = {
         ...initial,
         sourceBlockNumber: source.blockNumber,
@@ -589,14 +617,22 @@ export class ThorchainSettlementTracker {
       await this.persist(pending)
       return pending
     }
+    const evmDestination =
+      destinationAsset.sourceKind === 'evm'
+        ? this.#context.getUnderlyingEvmAsset(destinationAsset)
+        : undefined
+    const amountOutActual =
+      verification.actualAmountAtomic !== undefined && evmDestination
+        ? formatUnits(verification.actualAmountAtomic, evmDestination.decimals)
+        : this.#context.formatOutput(
+            result.outbound.amountThorAtomic,
+            destinationAsset
+          )
     let completed: UnifiedCrossChainSwapOperation = {
       ...initial,
       status: 'completed',
       sourceBlockNumber: source.blockNumber,
-      amountOutActual: this.#context.formatOutput(
-        result.outbound.amountThorAtomic,
-        destinationAsset
-      ),
+      amountOutActual,
       destinationTxHash,
       ...(explorer(destinationAsset.networkId, destinationTxHash)
         ? {
@@ -621,6 +657,16 @@ export class ThorchainSettlementTracker {
         throw new Error('Bitcoin payout does not match the observed recipient and amount')
       }
       completed = { ...completed, statusMessage: `${this.#context.label} swap completed; received ${completed.amountOutActual} BTC, below the reviewed minimum of ${initial.amountOutMinimum} BTC` }
+    } else if (
+      destinationAsset.sourceKind === 'evm' &&
+      (result.outbound.amountThorAtomic < reviewedMinimum ||
+        (verification.actualAmountAtomic !== undefined &&
+          verification.actualAmountAtomic < BigInt(initial.amountOutMinimumAtomic)))
+    ) {
+      completed = {
+        ...completed,
+        statusMessage: `${this.#context.label} swap completed; received ${completed.amountOutActual} ${destinationAsset.symbol}, below the reviewed minimum of ${initial.amountOutMinimum} ${destinationAsset.symbol}`
+      }
     }
     await this.persist(completed)
     return completed
@@ -715,86 +761,140 @@ export class ThorchainSettlementTracker {
 
   async #verifyDestination(
     operation: UnifiedCrossChainSwapOperation,
-    txHash: string
-  ): Promise<boolean> {
+    txHash: string,
+    expectedThorAtomic: bigint
+  ): Promise<{ readonly confirmed: boolean; readonly actualAmountAtomic?: bigint }> {
     const destinationAsset = await this.#context.resolveAsset(
       operation.profileId,
       operation.toAssetOptionId
     )
-    if (!destinationAsset) return false
+    if (!destinationAsset) return { confirmed: false }
     if (destinationAsset.sourceKind === 'evm') {
       const evmAsset = this.#context.getUnderlyingEvmAsset(destinationAsset)
-      if (!evmAsset) return false
+      if (!evmAsset) return { confirmed: false }
+      const evmHash = /^0x/iu.test(txHash) ? txHash : `0x${txHash}`
       return withEvmProvider(
         EVM_NETWORKS[evmAsset.networkId],
         this.#transport,
         async (provider) => {
-          const inboundResponses = await this.#runtime.inboundAddresses()
-          const inbounds = inboundResponses.map((items) =>
-            items.find(
-              (inbound) =>
-                inbound.chain?.toUpperCase() === destinationAsset.chain
-            )
-          )
-          if (
-            inbounds.length === 0 ||
-            inbounds.some((inbound) => !inbound?.router) ||
-            new Set(
-              inbounds.map((inbound) => inbound!.router!.toLowerCase())
-            ).size !== 1
-          ) {
-            throw new Error(
-              `${this.#context.label} nodes disagree on the destination router`
-            )
-          }
-          const router = getAddress(inbounds[0]!.router!)
           const [receipt, transaction] = await Promise.all([
-            provider.getTransactionReceipt(txHash),
-            provider.getTransaction(txHash)
+            provider.getTransactionReceipt(evmHash),
+            provider.getTransaction(evmHash)
           ])
-          if (
-            !receipt ||
-            !transaction ||
-            receipt.status !== 1 ||
-            transaction.to === null ||
-            getAddress(transaction.to) !== router
-          ) {
-            return false
+          if (!receipt || !transaction || receipt.status !== 1) {
+            return { confirmed: false }
+          }
+          const destination = getAddress(operation.destinationAddress)
+          let received = 0n
+          if (!evmAsset.native) {
+            const tokenAddress = getAddress(evmAsset.address)
+            for (const log of receipt.logs) {
+              try {
+                if (getAddress(log.address) !== tokenAddress) continue
+                const parsed = ERC20_TRANSFER_INTERFACE.parseLog(log)
+                if (
+                  parsed?.name === 'Transfer' &&
+                  getAddress(String(parsed.args.to)) === destination
+                ) {
+                  received += BigInt(parsed.args.value)
+                }
+              } catch {
+                // Ignore unrelated logs from the token contract.
+              }
+            }
+            if (received === 0n) {
+              for (const log of receipt.logs) {
+                try {
+                  const parsed = THORCHAIN_ROUTER_INTERFACE.parseLog(log)
+                  if (
+                    parsed?.name === 'TransferOut' &&
+                    getAddress(String(parsed.args.to)) === destination &&
+                    getAddress(String(parsed.args.asset)) === tokenAddress
+                  ) {
+                    received += BigInt(parsed.args.amount)
+                  }
+                } catch {
+                  // Ignore non-TransferOut logs.
+                }
+              }
+            }
+          } else {
+            if (
+              transaction.to !== null &&
+              getAddress(transaction.to) === destination &&
+              transaction.value > 0n
+            ) {
+              received += transaction.value
+            }
+            for (const log of receipt.logs) {
+              try {
+                const parsed = THORCHAIN_ROUTER_INTERFACE.parseLog(log)
+                if (
+                  parsed?.name === 'TransferOut' &&
+                  getAddress(String(parsed.args.to)) === destination &&
+                  getAddress(String(parsed.args.asset)) === ZeroAddress
+                ) {
+                  received += BigInt(parsed.args.amount)
+                }
+              } catch {
+                // Ignore non-TransferOut logs.
+              }
+            }
+            if (received === 0n && receipt.blockNumber > 0) {
+              try {
+                const [before, after] = await Promise.all([
+                  provider.getBalance(destination, receipt.blockNumber - 1),
+                  provider.getBalance(destination, receipt.blockNumber)
+                ])
+                if (after > before) received = after - before
+              } catch {
+                // Non-archive RPCs may not support historical getBalance.
+              }
+            }
+          }
+          if (received <= 0n) return { confirmed: false }
+          const expectedEvmAtomic = thorAtomicToEvmAtomic(
+            expectedThorAtomic,
+            evmAsset.decimals
+          )
+          if (received < expectedEvmAtomic) {
+            throw new Error(
+              `${this.#context.label} EVM payout does not match the observed outbound amount`
+            )
           }
           const minimum = BigInt(operation.amountOutMinimumAtomic)
-          const transfers = receipt.logs.flatMap((log) => {
-            if (getAddress(log.address) !== router) return []
-            try {
-              const parsed = THORCHAIN_ROUTER_INTERFACE.parseLog(log)
-              return parsed?.name === 'TransferOut' &&
-                getAddress(String(parsed.args.to)) ===
-                  getAddress(operation.destinationAddress) &&
-                getAddress(String(parsed.args.asset)) ===
-                  (evmAsset.native ? ZeroAddress : getAddress(evmAsset.address))
-                ? [BigInt(parsed.args.amount)]
-                : []
-            } catch {
-              return []
-            }
-          })
-          return transfers.reduce((sum, value) => sum + value, 0n) >= minimum
+          if (
+            received < minimum &&
+            received * 10_000n <
+              minimum * (10_000n - EVM_OUTBOUND_FEE_SHORTFALL_MAX_BPS)
+          ) {
+            throw new Error(
+              `${this.#context.label} EVM outbound shortfall exceeds the bounded outbound-fee tolerance`
+            )
+          }
+          return { confirmed: true, actualAmountAtomic: received }
         }
       )
     }
     if (destinationAsset.chain === 'BTC') {
-      return (
-        await readBitcoinTransactionStatus(this.#transport, txHash)
-      ).state === 'confirmed'
+      return {
+        confirmed:
+          (await readBitcoinTransactionStatus(this.#transport, txHash))
+            .state === 'confirmed'
+      }
     }
     if (destinationAsset.chain === 'SOL') {
       const status = await createSolanaConnection(
         this.#transport,
         'solana'
       ).getSignatureStatus(txHash, { searchTransactionHistory: true })
-      return (
-        status.value?.err === null &&
-        ['confirmed', 'finalized'].includes(status.value.confirmationStatus ?? '')
-      )
+      return {
+        confirmed:
+          status.value?.err === null &&
+          ['confirmed', 'finalized'].includes(
+            status.value.confirmationStatus ?? ''
+          )
+      }
     }
     if (
       destinationAsset.sourceKind === 'utxo-product' ||
@@ -808,8 +908,8 @@ export class ThorchainSettlementTracker {
       // chains do not share one credential-free explorer API; shielded Zcash
       // deliberately has no public recipient/amount proof at all. The two
       // independent threshold-node views are the portable settlement authority.
-      return txHash.length >= 32
+      return { confirmed: txHash.length >= 32 }
     }
-    return false
+    return { confirmed: false }
   }
 }

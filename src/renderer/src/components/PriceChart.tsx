@@ -184,7 +184,10 @@ export function PriceChart({ asset }: { asset: WalletAsset }): React.JSX.Element
   const chartId = `price-chart-${asset.id}`
   const hasChart = asset.chart.length > 1
   const { line, area } = hasChart
-    ? createChartPaths(asset.chart, asset.price < 2 ? 4 : 0.01)
+    ? createChartPaths(
+        asset.chart,
+        asset.price < 2 ? Math.max(asset.price * 0.02, 0.0001) : 0.01
+      )
     : { line: '', area: '' }
   const style = { '--chart-accent': asset.accent } as CSSProperties
 

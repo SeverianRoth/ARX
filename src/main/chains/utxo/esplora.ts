@@ -10,7 +10,9 @@ import {
 const MAX_RESPONSE_BYTES = 16 * 1024 * 1024
 const MAX_HISTORY_RECORDS = 10_000
 const ESPLORA_CONFIRMED_PAGE_SIZE = 25
-const ESPLORA_BATCH_CONCURRENCY = 1
+const ESPLORA_BATCH_CHUNK_SIZE = 50
+const ESPLORA_MAX_BATCH_CALLS = 2_000
+const ESPLORA_BATCH_CONCURRENCY = 4
 const ESPLORA_BATCH_PAUSE_MS = 50
 const ESPLORA_RATE_LIMIT_RETRIES = 4
 const ESPLORA_RATE_LIMIT_BASE_DELAY_MS = 1_000
@@ -195,23 +197,42 @@ export class ProxyEsploraClient implements UtxoRpcClient {
   }
 
   async requestBatch<T>(calls: readonly ElectrumCall[]): Promise<T[]> {
-    if (calls.length > 50) {
-      throw new ChainAdapterError('invalid_request', 'Esplora batch exceeds the UTXO safety limit')
+    if (calls.length === 0) return []
+    if (calls.length > ESPLORA_MAX_BATCH_CALLS) {
+      throw new ChainAdapterError(
+        'invalid_request',
+        'Esplora batch exceeds the UTXO safety limit'
+      )
     }
     const results: T[] = []
-    for (let start = 0; start < calls.length; start += ESPLORA_BATCH_CONCURRENCY) {
-      results.push(
-        ...(await Promise.all(
-          calls
-            .slice(start, start + ESPLORA_BATCH_CONCURRENCY)
-            .map((call) => this.request<T>(call.method, call.params))
-        ))
+    for (
+      let chunkStart = 0;
+      chunkStart < calls.length;
+      chunkStart += ESPLORA_BATCH_CHUNK_SIZE
+    ) {
+      const chunk = calls.slice(
+        chunkStart,
+        chunkStart + ESPLORA_BATCH_CHUNK_SIZE
       )
-      if (
-        this.#transport.policy.mode !== 'deterministic-fake' &&
-        start + ESPLORA_BATCH_CONCURRENCY < calls.length
+      for (
+        let start = 0;
+        start < chunk.length;
+        start += ESPLORA_BATCH_CONCURRENCY
       ) {
-        await wait(ESPLORA_BATCH_PAUSE_MS)
+        results.push(
+          ...(await Promise.all(
+            chunk
+              .slice(start, start + ESPLORA_BATCH_CONCURRENCY)
+              .map((call) => this.request<T>(call.method, call.params))
+          ))
+        )
+        const processed = chunkStart + start + ESPLORA_BATCH_CONCURRENCY
+        if (
+          this.#transport.policy.mode !== 'deterministic-fake' &&
+          processed < calls.length
+        ) {
+          await wait(ESPLORA_BATCH_PAUSE_MS)
+        }
       }
     }
     return results

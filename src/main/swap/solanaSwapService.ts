@@ -23,6 +23,7 @@ import {
   ComputeBudgetInstruction,
   ComputeBudgetProgram,
   PublicKey,
+  SendTransactionError,
   SystemInstruction,
   SystemProgram,
   SYSVAR_RENT_PUBKEY,
@@ -48,7 +49,10 @@ import type { NetworkTransport } from '../network/transport'
 import { parseDecimalUnits } from '../wallet/amounts'
 import { deriveSolanaKeypair } from '../wallet/derivation'
 import type { PublicStateStore } from '../wallet/publicStateStore'
-import { createSolanaConnection } from '../wallet/solanaRpc'
+import {
+  createSolanaConnection,
+  isRetryableSolanaRpcError
+} from '../wallet/solanaRpc'
 import { selectSolanaPriorityMicroLamports } from '../wallet/solanaTransactions'
 import { OrcaWhirlpoolAdapter } from './orcaWhirlpoolAdapter'
 import { RaydiumSwapAdapter } from './raydiumAdapter'
@@ -1579,7 +1583,12 @@ async function outputAmountFromTransaction(
   const accountKeys =
     'accountKeys' in message
       ? message.accountKeys
-      : message.getAccountKeys().staticAccountKeys
+      : message
+          .getAccountKeys({
+            accountKeysFromLookups: transaction.meta.loadedAddresses
+          })
+          .keySegments()
+          .flat()
   const ownerIndex = accountKeys.findIndex((key) => key.toBase58() === owner)
   if (ownerIndex < 0) throw new Error('Confirmed swap omitted the owner account')
   const retainedAccountIndices = retainedLamportAccounts.map((address) => {
@@ -1598,6 +1607,26 @@ async function outputAmountFromTransaction(
   )
   if (amount <= 0n) throw new Error('Confirmed swap has no native SOL output')
   return { amount, slot: transaction.slot }
+}
+
+function isNonAmbiguousSolanaPreflightRejection(error: unknown): boolean {
+  if (isRetryableSolanaRpcError(error)) return false
+  if (error instanceof SendTransactionError) return true
+  if (typeof error === 'object' && error !== null) {
+    const code = Reflect.get(error, 'code')
+    if (code === -32002) return true
+  }
+  const message = error instanceof Error ? error.message : String(error)
+  return /(?:transaction simulation failed|simulation failed|preflight|blockhash not found|block height exceeded|custom program error|instructionerror|insufficientfundsforfee|attempt to debit an account|accountnotfound|invalidaccountforfee)/iu.test(
+    message
+  )
+}
+
+function cleanSolanaFailureMessage(error: unknown, fallback: string): string {
+  if (error instanceof Error && error.message.trim().length > 0) {
+    return error.message.replaceAll(/\s+/gu, ' ').trim().slice(0, 240)
+  }
+  return fallback
 }
 
 function confirmationTimeout<T>(promise: Promise<T>): Promise<T> {
@@ -1833,7 +1862,7 @@ export class SolanaSwapService {
       let keypair: ReturnType<typeof deriveSolanaKeypair> | undefined
       try {
         const connection = createSolanaConnection(this.#transport, 'solana')
-        await this.#recoverExecutions(profile, connection)
+        await this.#recoverExecutionsUnlocked(profile, connection)
         const unresolved = (await this.#store.getSwapExecutions()).find(
           (checkpoint) =>
             checkpoint.version === 3 &&
@@ -2017,10 +2046,30 @@ export class SolanaSwapService {
             throw new Error('Solana RPC returned the wrong swap signature')
           }
         } catch (error) {
-          const status = await connection.getSignatureStatus(txHash, {
-            searchTransactionHistory: true
-          })
-          if (!status.value || status.value.err) throw error
+          const status = await connection
+            .getSignatureStatus(txHash, {
+              searchTransactionHistory: true
+            })
+            .catch(() => ({ value: null }))
+          if (status.value?.err) {
+            await this.#finalizeFailed(
+              checkpoint,
+              `Solana execution failed: ${JSON.stringify(status.value.err)}`
+            )
+            throw error
+          }
+          if (!status.value) {
+            if (isNonAmbiguousSolanaPreflightRejection(error)) {
+              await this.#finalizeFailed(
+                checkpoint,
+                cleanSolanaFailureMessage(
+                  error,
+                  'Solana preflight simulation rejected the swap'
+                )
+              )
+            }
+            throw error
+          }
           submitted = txHash
         }
         try {
@@ -2064,9 +2113,11 @@ export class SolanaSwapService {
 
   async getHistory(profile?: WalletPublicProfile): Promise<SwapHistoryItem[]> {
     if (profile) {
-      await this.#recoverExecutions(
-        profile,
-        createSolanaConnection(this.#transport, 'solana')
+      await this.#runExclusive(() =>
+        this.#recoverExecutionsUnlocked(
+          profile,
+          createSolanaConnection(this.#transport, 'solana')
+        )
       )
     }
     return this.#store.getSwapHistory()
@@ -2355,15 +2406,30 @@ export class SolanaSwapService {
     if (!transaction) throw new Error('Solana swap checkpoint has no transaction')
     const outputAsset = getSolanaSwapAsset(checkpoint.toAssetOptionId)
     if (!outputAsset) throw new Error('Solana checkpoint output asset is invalid')
+    const ownerKey = new PublicKey(checkpoint.owner)
+    const retainedLamportAccounts = [
+      ...new Set([
+        ...(checkpoint.prepared.arxFeeCreatesTreasuryTokenAccount &&
+        checkpoint.prepared.arxFeeTreasuryTokenAccount
+          ? [checkpoint.prepared.arxFeeTreasuryTokenAccount]
+          : []),
+        ...checkpoint.prepared.associatedTokenAccountMints.map((mint) =>
+          getAssociatedTokenAddressSync(
+            new PublicKey(mint),
+            ownerKey,
+            false,
+            TOKEN_PROGRAM_ID,
+            ASSOCIATED_TOKEN_PROGRAM_ID
+          ).toBase58()
+        )
+      ])
+    ]
     const output = await outputAmountFromTransaction(
       connection,
       transaction.txHash,
       checkpoint.owner,
       outputAsset,
-      checkpoint.prepared.arxFeeCreatesTreasuryTokenAccount &&
-      checkpoint.prepared.arxFeeTreasuryTokenAccount
-        ? [checkpoint.prepared.arxFeeTreasuryTokenAccount]
-        : []
+      retainedLamportAccounts
     )
     const updated = await this.#store.updateSwapExecutionTransaction(
       checkpoint.id,
@@ -2411,7 +2477,7 @@ export class SolanaSwapService {
     )
   }
 
-  async #recoverExecutions(
+  async #recoverExecutionsUnlocked(
     profile: WalletPublicProfile,
     connection: Connection
   ): Promise<void> {
@@ -2573,11 +2639,31 @@ export class SolanaSwapService {
           throw new Error('Solana RPC returned the wrong recovered signature')
         }
       } catch (error) {
-        const recovered = await connection.getSignatureStatus(
-          persisted.txHash,
-          { searchTransactionHistory: true }
-        )
-        if (!recovered.value || recovered.value.err) throw error
+        const recovered = await connection
+          .getSignatureStatus(persisted.txHash, {
+            searchTransactionHistory: true
+          })
+          .catch(() => ({ value: null }))
+        if (recovered.value?.err) {
+          await this.#finalizeFailed(
+            checkpoint,
+            `Solana execution failed: ${JSON.stringify(recovered.value.err)}`
+          )
+          continue
+        }
+        if (!recovered.value) {
+          if (isNonAmbiguousSolanaPreflightRejection(error)) {
+            await this.#finalizeFailed(
+              checkpoint,
+              cleanSolanaFailureMessage(
+                error,
+                'Solana preflight simulation rejected the swap'
+              )
+            )
+            continue
+          }
+          throw error
+        }
       }
       await this.#store.appendSwapHistory(
         this.#historyItem(checkpoint, 'pending')

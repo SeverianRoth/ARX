@@ -7,12 +7,13 @@ import {
   WalletCards,
   X
 } from 'lucide-react'
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 
 import {
   WALLET_PASSWORD_MINIMUM_CHARACTERS,
   type WalletRuntimeStatus
 } from '../../../shared/wallet'
+import { stripIpcErrorPrefix } from '../features/ipcError'
 import type { HeaderSecurityAction } from './TopNavigation'
 
 const Backdrop = styled.div`
@@ -271,10 +272,7 @@ const Word = styled.div`
 `
 
 function errorMessage(error: unknown): string {
-  if (error instanceof Error) {
-    return error.message.replace(/^Error invoking remote method '[^']+': Error: /u, '')
-  }
-  return 'Wallet security operation failed'
+  return stripIpcErrorPrefix(error, 'Wallet security operation failed')
 }
 
 const ACTION_COPY: Record<
@@ -342,6 +340,20 @@ export function WalletSecurity({
   const [replacementConfirmed, setReplacementConfirmed] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const mountedRef = useRef(true)
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      setCurrentPassword('')
+      setNewPassword('')
+      setConfirmation('')
+      setRecoveryPhrase('')
+      setPrivacyRecoveryPhrase('')
+      setMnemonic(null)
+    }
+  }, [])
 
   const copy = ACTION_COPY[action]
   const needsNewPassword =
@@ -353,9 +365,12 @@ export function WalletSecurity({
   const passwordBackup = isBackup && status.passwordEnabled
   const passwordPublicReplacement =
     action === 'create-anonymous-public' && status.passwordEnabled
+  const passwordWalletReplacement =
+    action === 'restore-wallet' && anonymous && status.passwordEnabled
 
   const submit = async (event: React.FormEvent): Promise<void> => {
     event.preventDefault()
+    if (busy) return
     setError(null)
     if (needsNewPassword && newPassword !== confirmation) {
       setError('New password and confirmation do not match')
@@ -372,6 +387,7 @@ export function WalletSecurity({
               ? await window.arxWallet.backupAnonymousSeed('public', password)
               : await window.arxWallet.backupSeed(password)
         setCurrentPassword('')
+        if (!mountedRef.current) return
         setMnemonic(result.mnemonic)
         return
       }
@@ -380,19 +396,26 @@ export function WalletSecurity({
           passwordPublicReplacement ? currentPassword : undefined
         )
         setCurrentPassword('')
+        if (!mountedRef.current) return
         onStatus(result.status)
         onClose()
         return
       }
       if (action === 'restore-wallet') {
-        const result = await window.arxWallet.replaceWallet(recoveryPhrase)
+        const result = await window.arxWallet.replaceWallet(
+          recoveryPhrase,
+          passwordWalletReplacement ? currentPassword : undefined
+        )
+        setCurrentPassword('')
         setRecoveryPhrase('')
+        if (!mountedRef.current) return
         onStatus(result.status)
         onClose()
         return
       }
       if (action === 'setup-password') {
         const nextStatus = await window.arxWallet.setUpPassword(newPassword)
+        if (!mountedRef.current) return
         onStatus(nextStatus)
         onClose()
         return
@@ -416,18 +439,21 @@ export function WalletSecurity({
               newPassword
             })
           : await window.arxWallet.disablePassword({ authorization })
+      if (!mountedRef.current) return
       onStatus(nextStatus)
       onClose()
     } catch (nextError) {
-      setError(errorMessage(nextError))
+      if (mountedRef.current) setError(errorMessage(nextError))
     } finally {
-      setBusy(false)
+      if (mountedRef.current) setBusy(false)
     }
   }
 
   const canSubmit =
     action === 'restore-wallet'
-      ? recoveryPhrase.trim().length > 0 && replacementConfirmed
+      ? recoveryPhrase.trim().length > 0 &&
+        replacementConfirmed &&
+        (!passwordWalletReplacement || currentPassword.length > 0)
       : action === 'create-anonymous-public'
         ? replacementConfirmed &&
           (!passwordPublicReplacement || currentPassword.length > 0)
@@ -568,6 +594,7 @@ export function WalletSecurity({
 
             {(passwordBackup ||
               passwordPublicReplacement ||
+              passwordWalletReplacement ||
               ((action === 'change-password' ||
                 action === 'disable-password') &&
                 !recoveryMode)) && (

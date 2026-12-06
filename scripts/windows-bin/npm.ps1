@@ -1,6 +1,9 @@
+$nodeCommand = Get-Command node.exe -ErrorAction SilentlyContinue
+$nodePath = if ($nodeCommand) { $nodeCommand.Source } elseif (Test-Path 'D:\nodejs\node.exe') { 'D:\nodejs\node.exe' } else { throw 'node.exe not found' }
+$npmCliPath = Join-Path (Split-Path -Parent $nodePath) 'node_modules\npm\bin\npm-cli.js'
 $startInfo = New-Object System.Diagnostics.ProcessStartInfo
-$startInfo.FileName = 'D:\nodejs\node.exe'
-$startInfo.Arguments = 'D:\nodejs\node_modules\npm\bin\npm-cli.js ' + ($args -join ' ')
+$startInfo.FileName = $nodePath
+$startInfo.Arguments = "`"$npmCliPath`" " + ($args -join ' ')
 $startInfo.UseShellExecute = $false
 $startInfo.CreateNoWindow = $true
 $startInfo.RedirectStandardOutput = $true

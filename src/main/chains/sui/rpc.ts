@@ -4,6 +4,7 @@ import { isValidTransactionDigest } from '@mysten/sui/utils'
 import { ChainAdapterError } from '../foundation/errors'
 import type { ChainEndpointClass, ChainTransport } from '../foundation/transport'
 import { SUI_NETWORKS, type SuiNetworkId } from './constants'
+import { tryNormalizeAccountAddress } from './validation'
 
 const MAX_GRAPHQL_REQUEST_BYTES = 4 * 1024 * 1024
 const MAX_GRAPHQL_RESPONSE_BYTES = 16 * 1024 * 1024
@@ -85,6 +86,7 @@ export interface SuiHistoryTransaction {
     nonRefundableStorageFee: string
   }
   balanceChanges: readonly SuiHistoryBalanceChange[]
+  balanceChangesTruncated?: boolean
 }
 
 export interface SuiHistoryPage {
@@ -351,7 +353,10 @@ function dateTimestampMs(value: unknown): string {
   return timestamp.toString()
 }
 
-function historyTransaction(value: unknown): SuiHistoryTransaction {
+function historyTransaction(
+  value: unknown,
+  queriedOwner?: string
+): SuiHistoryTransaction {
   if (!isRecord(value) || !isRecord(value.effects)) {
     throw new ChainAdapterError(
       'verification_failed',
@@ -390,29 +395,41 @@ function historyTransaction(value: unknown): SuiHistoryTransaction {
       'The Sui GraphQL response returned malformed balance changes'
     )
   }
-  if (changes.pageInfo.hasNextPage) {
-    throw new ChainAdapterError(
-      'unsupported',
-      'A Sui history transaction contains more balance changes than the safe GraphQL page limit'
-    )
-  }
-  const balanceChanges = changes.nodes.map((change): SuiHistoryBalanceChange => {
-    if (
-      !isRecord(change) ||
-      !isRecord(change.owner) ||
-      !isRecord(change.coinType)
-    ) {
+  const normalizedOwner =
+    queriedOwner === undefined
+      ? undefined
+      : tryNormalizeAccountAddress(queriedOwner)
+  const balanceChanges: SuiHistoryBalanceChange[] = []
+  for (const change of changes.nodes) {
+    if (!isRecord(change)) {
       throw new ChainAdapterError(
         'verification_failed',
         'The Sui GraphQL response returned a malformed balance change'
       )
     }
-    return {
-      owner: requiredString(change.owner.address, 'balance-change owner'),
+    if (!isRecord(change.owner) || typeof change.owner.address !== 'string') {
+      continue
+    }
+    const changeOwner = change.owner.address.trim()
+    if (changeOwner.length === 0) continue
+    if (
+      normalizedOwner !== undefined &&
+      tryNormalizeAccountAddress(changeOwner) !== normalizedOwner
+    ) {
+      continue
+    }
+    if (!isRecord(change.coinType)) {
+      throw new ChainAdapterError(
+        'verification_failed',
+        'The Sui GraphQL response returned a malformed balance change'
+      )
+    }
+    balanceChanges.push({
+      owner: changeOwner,
       coinType: requiredString(change.coinType.repr, 'balance-change coin type'),
       amount: requiredString(change.amount, 'balance-change amount')
-    }
-  })
+    })
+  }
   const gas = effects.gasEffects.gasSummary
   const digest = requiredString(value.digest, 'transaction digest')
   if (!isValidTransactionDigest(digest)) {
@@ -444,7 +461,8 @@ function historyTransaction(value: unknown): SuiHistoryTransaction {
         'non-refundable storage fee'
       )
     },
-    balanceChanges
+    balanceChanges,
+    ...(changes.pageInfo.hasNextPage ? { balanceChangesTruncated: true } : {})
   }
 }
 
@@ -494,7 +512,9 @@ export class SuiRpcClient extends SuiGraphQLClient {
       )
     }
     return {
-      data: [...connection.nodes].reverse().map(historyTransaction),
+      data: [...connection.nodes]
+        .reverse()
+        .map((node) => historyTransaction(node, input.owner)),
       hasNextPage: connection.pageInfo.hasPreviousPage,
       nextCursor: typeof startCursor === 'string' ? startCursor : null
     }

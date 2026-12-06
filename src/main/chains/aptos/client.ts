@@ -781,7 +781,8 @@ export class AptosProxyClient {
 
   async getAssetMetadata(
     assets: readonly AptosParsedAsset[],
-    operation: ChainOperation
+    operation: ChainOperation,
+    options?: { readonly allowMissingNonNative?: boolean }
   ): Promise<ReadonlyMap<string, AptosAssetMetadata>> {
     const result = new Map<string, AptosAssetMetadata>()
     for (const asset of assets) {
@@ -825,6 +826,7 @@ export class AptosProxyClient {
           aptosAssetMatches(asset, candidate.asset_type)
       )
       if (!isRecord(row)) {
+        if (options?.allowMissingNonNative) continue
         throw new ChainAdapterError(
           'invalid_request',
           'The Aptos asset metadata could not be verified by the indexer',

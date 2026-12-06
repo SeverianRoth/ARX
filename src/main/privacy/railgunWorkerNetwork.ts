@@ -1,6 +1,7 @@
 import type { MessagePort } from 'node:worker_threads'
 
 import type {
+  RailgunWorkerNetworkAbort,
   RailgunWorkerNetworkRequest,
   RailgunWorkerNetworkResponse
 } from './railgunProtocol'
@@ -179,7 +180,17 @@ export class RailgunWorkerNetworkBridge {
 
   rejectAll(reason: string): void {
     const error = new Error(reason)
-    for (const pending of this.#pending.values()) pending.reject(error)
+    for (const [id, pending] of this.#pending.entries()) {
+      try {
+        this.#port.postMessage({
+          type: 'network-abort',
+          id
+        } satisfies RailgunWorkerNetworkAbort)
+      } catch {
+        // Best-effort cancellation during shutdown.
+      }
+      pending.reject(error)
+    }
     this.#pending.clear()
   }
 
@@ -194,7 +205,15 @@ export class RailgunWorkerNetworkBridge {
         return
       }
       const onAbort = (): void => {
-        this.#pending.delete(id)
+        if (!this.#pending.delete(id)) return
+        try {
+          this.#port.postMessage({
+            type: 'network-abort',
+            id
+          } satisfies RailgunWorkerNetworkAbort)
+        } catch {
+          // Best-effort cancellation when the worker port is closing.
+        }
         reject(signal?.reason ?? new Error('RAILGUN request was canceled'))
       }
       signal?.addEventListener('abort', onAbort, { once: true })

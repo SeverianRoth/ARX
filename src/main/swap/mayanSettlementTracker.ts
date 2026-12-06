@@ -27,6 +27,73 @@ const REQUEST_TIMEOUT_MS = 15_000
 const ERC20_TRANSFER = new Interface([
   'event Transfer(address indexed from,address indexed to,uint256 value)'
 ])
+const MAYAN_REFUND_EVENTS = new Interface([
+  'event OrderRefunded(bytes32 key,uint256 netAmount)',
+  'event OrderCanceled(bytes32 key,uint64 sequence)',
+  'event OrderRefunded(uint32 sourceDomain,uint64 sourceNonce,uint256 amount)'
+])
+
+/**
+ * Verifies a Mayan native-EVM refund/cancellation receipt via Mayan protocol
+ * refund/cancel event logs (since Mayan refunds execute through protocol
+ * contracts and deliver native ETH via internal calls, not top-level EOA sends).
+ */
+export function verifyMayanNativeEvmRefundLogs(
+  receipt: {
+    readonly status: number | null
+    readonly logs: readonly {
+      readonly address: string
+      readonly data: string
+      readonly topics: readonly string[]
+    }[]
+  } | null,
+  operation: Pick<UnifiedCrossChainSwapOperation, 'recovery' | 'refundAddress'>,
+  expectedProtocolTarget?: string
+): boolean {
+  if (!receipt || receipt.status !== 1) return false
+  let normalizedTarget: string | undefined
+  if (expectedProtocolTarget) {
+    try {
+      normalizedTarget = getAddress(expectedProtocolTarget)
+    } catch {
+      return false
+    }
+  }
+  const orderHash = operation.recovery.secondaryId?.toLowerCase()
+  for (const log of receipt.logs) {
+    if (normalizedTarget) {
+      try {
+        if (getAddress(log.address) !== normalizedTarget) continue
+      } catch {
+        continue
+      }
+    }
+    try {
+      const parsed = MAYAN_REFUND_EVENTS.parseLog(log)
+      if (!parsed) continue
+      if (parsed.name === 'OrderRefunded' && parsed.args.length === 2) {
+        const key = String(parsed.args.key).toLowerCase()
+        const netAmount = BigInt(parsed.args.netAmount)
+        if (netAmount > 0n && (!orderHash || key === orderHash)) {
+          return true
+        }
+      } else if (parsed.name === 'OrderCanceled') {
+        const key = String(parsed.args.key).toLowerCase()
+        if (orderHash && key === orderHash) {
+          return true
+        }
+      } else if (parsed.name === 'OrderRefunded' && parsed.args.length === 3) {
+        const amount = BigInt(parsed.args.amount)
+        if (amount > 0n && normalizedTarget !== undefined) {
+          return true
+        }
+      }
+    } catch {
+      // Ignore non-refund logs.
+    }
+  }
+  return false
+}
 
 const explorerTransactionSchema = z
   .object({
@@ -319,7 +386,7 @@ export class MayanSettlementTracker {
       return operation
     }
     if (status === 'REFUNDED' && explorer.refundTxHash) {
-      if (await this.#verifyRefund(operation, explorer.refundTxHash)) {
+      if (await this.#verifyRefund(operation, explorer.refundTxHash, context)) {
         operation = {
           ...operation,
           status: 'refunded',
@@ -553,7 +620,8 @@ export class MayanSettlementTracker {
 
   async #verifyRefund(
     operation: UnifiedCrossChainSwapOperation,
-    refundHash: string
+    refundHash: string,
+    context: MayanSettlementTrackContext = {}
   ): Promise<boolean> {
     const asset = getMayanAutomaticAsset(operation.fromAssetOptionId)!
     if (asset.networkId === 'solana') {
@@ -601,11 +669,45 @@ export class MayanSettlementTracker {
       const receipt = await provider.getTransactionReceipt(refundHash)
       if (!receipt || receipt.status !== 1) return false
       if (asset.native) {
-        const transaction = await provider.getTransaction(refundHash)
-        return Boolean(
-          transaction?.to?.toLowerCase() === operation.refundAddress.toLowerCase() &&
-            transaction.value > 0n
-        )
+        const transaction = await provider
+          .getTransaction(refundHash)
+          .catch(() => null)
+        if (
+          transaction?.to?.toLowerCase() ===
+            operation.refundAddress.toLowerCase() &&
+          transaction.value > 0n
+        ) {
+          return true
+        }
+        if (
+          verifyMayanNativeEvmRefundLogs(
+            receipt,
+            operation,
+            context.sourceProtocolTarget ?? transaction?.to ?? undefined
+          )
+        ) {
+          return true
+        }
+        if (receipt.blockNumber > 0) {
+          try {
+            const [before, after] = await Promise.all([
+              provider.getBalance(
+                operation.refundAddress,
+                receipt.blockNumber - 1
+              ),
+              provider.getBalance(operation.refundAddress, receipt.blockNumber)
+            ])
+            const selfPaidGas =
+              transaction?.from?.toLowerCase() ===
+              operation.refundAddress.toLowerCase()
+                ? receipt.fee
+                : 0n
+            if (after - before + selfPaidGas > 0n) return true
+          } catch {
+            // Non-archive RPCs may reject historical balance reads.
+          }
+        }
+        return false
       }
       return receipt.logs.some((log) => {
         if (log.address.toLowerCase() !== asset.canonicalToken.toLowerCase()) return false

@@ -34,7 +34,6 @@ import type { NetworkTransport } from '../network/transport'
 import { parseDecimalUnits } from '../wallet/amounts'
 import { deriveEvmPrivateKey } from '../wallet/derivation'
 import { EvmTransactionCoordinator } from '../wallet/evmTransactionCoordinator'
-import { withEvmProvider } from '../wallet/evmRpc'
 import type { PublicStateStore } from '../wallet/publicStateStore'
 import {
   planExactErc20Authorization,
@@ -43,6 +42,12 @@ import {
 } from './crossChainEvmTransactions'
 import type { CrossChainRouteAdapter } from './crossChainRouteCoordinator'
 import { getDirectEvmSwapRuntime } from './directEvmSwapServices'
+import {
+  erc20SourceBalanceCheck,
+  recoverEvmCrossChainSourceOperation,
+  reviewedCrossChainGasFeeCapAtomic,
+  runEvmCrossChainExclusiveWithProviders
+} from './evmCrossChainGuard'
 import { getEvmSwapAsset } from './evmSwapConfig'
 import {
   getWormholeAutomaticAsset,
@@ -428,6 +433,7 @@ export class WormholePorticoEvmRouteAdapter
   readonly #group: WormholePorticoGroup
   readonly #transport: NetworkTransport
   readonly #store: PublicStateStore
+  readonly #evmTransactions: EvmTransactionCoordinator
   readonly #settlement: WormholePorticoSettlementTracker
   readonly #quotes = new Map<string, InternalPorticoQuote>()
 
@@ -435,7 +441,7 @@ export class WormholePorticoEvmRouteAdapter
     group: WormholePorticoGroup,
     transport: NetworkTransport,
     store: PublicStateStore,
-    _evmTransactions: EvmTransactionCoordinator
+    evmTransactions: EvmTransactionCoordinator
   ) {
     this.#group = group
     this.providerId = wormholePorticoProviderId(group)
@@ -445,6 +451,7 @@ export class WormholePorticoEvmRouteAdapter
     this.supportedNetworkIds = new Set<WalletNetworkId>()
     this.#transport = transport
     this.#store = store
+    this.#evmTransactions = evmTransactions
     this.#settlement = new WormholePorticoSettlementTracker(transport, store)
   }
 
@@ -727,13 +734,26 @@ export class WormholePorticoEvmRouteAdapter
       }
       const runtime = getDirectEvmSwapRuntime(internal.sourceAsset.networkId)
       let durable = false
-      return this.#withExecutionProviders(
+      const reviewedMaxGasFeeAtomic = reviewedCrossChainGasFeeCapAtomic(
+        internal.publicQuote
+      )
+      const next = await runEvmCrossChainExclusiveWithProviders({
+        evmTransactions: this.#evmTransactions,
         runtime,
-        async (publicProvider, privateProvider) => {
+        transport: this.#transport,
+        owner: signer.address,
+        shouldRetry: () => !durable,
+        operation: async (publicProvider, privateProvider) => {
           const amountInAtomic = parseDecimalUnits(
             internal.publicQuote.amountIn,
             internal.sourceAsset.decimals
           )
+          const tokenBalanceCheck = erc20SourceBalanceCheck({
+            isNative: internal.sourceAsset.native,
+            tokenAddress: internal.sourceAsset.token,
+            requiredAmount: amountInAtomic,
+            tokenSymbol: internal.sourceAsset.symbol
+          })
           const commitment = calculatePorticoPreparedCommitment({
             group: this.#group,
             sourceAsset: internal.sourceAsset,
@@ -767,7 +787,11 @@ export class WormholePorticoEvmRouteAdapter
             authorizations: authorization.intents,
             sourceTransaction: internal.sourceTransaction,
             sourceGasLimit: internal.sourceGasLimit,
-            sourceExpiresAt: internal.publicQuote.expiresAt
+            sourceExpiresAt: internal.publicQuote.expiresAt,
+            ...(tokenBalanceCheck ? { tokenBalanceCheck } : {}),
+            ...(reviewedMaxGasFeeAtomic !== undefined
+              ? { reviewedMaxGasFeeAtomic }
+              : {})
           })
           const providerQuoteId = `0x${createHash('sha256')
             .update(
@@ -825,11 +849,11 @@ export class WormholePorticoEvmRouteAdapter
             runtime,
             publicProvider,
             privateProvider,
-            persist: (next) => this.#settlement.persist(next),
+            persist: (nextOp) => this.#settlement.persist(nextOp),
             validateSource: (transaction) =>
               this.#validatePersistedSource(transaction, operation)
           })
-          const next =
+          const settled =
             submitted.status === 'source-confirmed'
               ? ({
                   ...submitted,
@@ -839,45 +863,45 @@ export class WormholePorticoEvmRouteAdapter
                   updatedAt: new Date().toISOString()
                 } satisfies UnifiedCrossChainSwapOperation)
               : submitted
-          if (next !== submitted) await this.#settlement.persist(next)
-          if (next.status === 'settling') {
-            await this.#settlement.track(next).catch(() => next)
-          }
-          return {
-            txHash: next.sourceTransaction.txHash,
-            status:
-              next.status === 'source-confirmed' || next.status === 'settling'
-                ? 'confirmed'
-                : 'submitted',
-            explorerUrl: wormholeTransactionExplorerUrl(
-              internal.sourceAsset.networkId,
-              next.sourceTransaction.txHash
-            ),
-            ...(next.sourceBlockNumber !== undefined
-              ? { blockNumber: next.sourceBlockNumber }
-              : {}),
-            ...(next.authorizationTransactions.find(
-              (entry) => entry.kind === 'reset'
-            )
-              ? {
-                  resetTxHash: next.authorizationTransactions.find(
-                    (entry) => entry.kind === 'reset'
-                  )!.txHash
-                }
-              : {}),
-            ...(next.authorizationTransactions.find(
-              (entry) => entry.kind === 'approval'
-            )
-              ? {
-                  approvalTxHash: next.authorizationTransactions.find(
-                    (entry) => entry.kind === 'approval'
-                  )!.txHash
-                }
-              : {})
-          }
-        },
-        () => !durable
-      )
+          if (settled !== submitted) await this.#settlement.persist(settled)
+          return settled
+        }
+      })
+      if (next.status === 'settling') {
+        await this.#settlement.track(next).catch(() => next)
+      }
+      return {
+        txHash: next.sourceTransaction.txHash,
+        status:
+          next.status === 'source-confirmed' || next.status === 'settling'
+            ? 'confirmed'
+            : 'submitted',
+        explorerUrl: wormholeTransactionExplorerUrl(
+          internal.sourceAsset.networkId,
+          next.sourceTransaction.txHash
+        ),
+        ...(next.sourceBlockNumber !== undefined
+          ? { blockNumber: next.sourceBlockNumber }
+          : {}),
+        ...(next.authorizationTransactions.find(
+          (entry) => entry.kind === 'reset'
+        )
+          ? {
+              resetTxHash: next.authorizationTransactions.find(
+                (entry) => entry.kind === 'reset'
+              )!.txHash
+            }
+          : {}),
+        ...(next.authorizationTransactions.find(
+          (entry) => entry.kind === 'approval'
+        )
+          ? {
+              approvalTxHash: next.authorizationTransactions.find(
+                (entry) => entry.kind === 'approval'
+              )!.txHash
+            }
+          : {})
+      }
     } finally {
       seed.fill(0)
     }
@@ -890,27 +914,6 @@ export class WormholePorticoEvmRouteAdapter
 
   dispose(): void {
     this.#quotes.clear()
-  }
-
-  async #withExecutionProviders<T>(
-    runtime: ReturnType<typeof getDirectEvmSwapRuntime>,
-    operation: (
-      publicProvider: JsonRpcProvider,
-      privateProvider: JsonRpcProvider
-    ) => Promise<T>,
-    shouldRetry: () => boolean
-  ): Promise<T> {
-    return withEvmProvider(
-      runtime.network,
-      this.#transport,
-      (publicProvider) =>
-        runtime.withPrivateProvider(
-          this.#transport,
-          (privateProvider) => operation(publicProvider, privateProvider),
-          { shouldRetryOperation: shouldRetry }
-        ),
-      { shouldRetryOperation: shouldRetry }
-    )
   }
 
   #validatePersistedSource(
@@ -965,53 +968,20 @@ export class WormholePorticoEvmRouteAdapter
           continue
         }
         const runtime = getDirectEvmSwapRuntime(initial.sourceNetworkId as never)
-        let current = await this.#withExecutionProviders(
+        const current = await recoverEvmCrossChainSourceOperation({
+          evmTransactions: this.#evmTransactions,
+          store: this.#store,
           runtime,
-          async (publicProvider, privateProvider) =>
-            submitSignedEvmCrossChainOperation({
-              operation: initial,
-              runtime,
-              publicProvider,
-              privateProvider,
-              persist: (next) => this.#settlement.persist(next),
-              validateSource: (transaction) =>
-                this.#validatePersistedSource(transaction, initial)
-            }),
-          () => false
-        )
-        if (current.status === 'source-submitted') {
-          const receipt = await withEvmProvider(
-            runtime.network,
-            this.#transport,
-            (provider) =>
-              provider.getTransactionReceipt(current.sourceTransaction.txHash)
-          )
-          if (receipt) {
-            current = {
-              ...current,
-              status: receipt.status === 1 ? 'settling' : 'failed',
-              sourceBlockNumber: receipt.blockNumber,
-              statusMessage:
-                receipt.status === 1
-                  ? 'Source confirmed; Wormhole Portico delivery is in progress'
-                  : 'The Portico source transaction reverted',
-              updatedAt: new Date().toISOString(),
-              ...(receipt.status === 1
-                ? {}
-                : { completedAt: new Date().toISOString() })
-            }
-            await this.#settlement.persist(current)
-          }
-        } else if (current.status === 'source-confirmed') {
-          current = {
-            ...current,
-            status: 'settling',
-            statusMessage:
-              'Source confirmed; Wormhole Portico delivery is in progress',
-            updatedAt: new Date().toISOString()
-          }
-          await this.#settlement.persist(current)
-        }
+          transport: this.#transport,
+          initial,
+          settlingMessage:
+            'Source confirmed; Wormhole Portico delivery is in progress',
+          revertedMessage: 'The Portico source transaction reverted',
+          checkSubmittedReceipt: true,
+          persist: (next) => this.#settlement.persist(next),
+          validateSource: (transaction, operation) =>
+            this.#validatePersistedSource(transaction, operation)
+        })
         if (current.status === 'settling') await this.#settlement.track(current)
       } catch {
         // Signed bytes and operation identity remain durable for the next poll.

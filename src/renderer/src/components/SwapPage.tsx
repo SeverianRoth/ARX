@@ -5,10 +5,8 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
-  Copy,
   History,
   Info,
-  LockKeyhole,
   RefreshCw,
   Search,
   Settings2,
@@ -16,6 +14,7 @@ import {
   X
 } from 'lucide-react'
 import {
+  useCallback,
   useEffect,
   useMemo,
   useRef,
@@ -37,6 +36,7 @@ import {
 import {
   getQuoteRefreshDelay,
   isExpiredQuoteError,
+  MIN_QUOTE_REFRESH_DELAY_MS,
   quoteNeedsRefresh
 } from '../features/swap/quoteLifecycle'
 import {
@@ -61,6 +61,10 @@ import {
   formatTokenAmount
 } from '../features/wallet/format'
 import {
+  selectRuntimeStatus,
+  selectWalletAssets
+} from '../features/wallet/selectors'
+import {
   setRuntimeStatus
 } from '../features/wallet/walletSlice'
 import {
@@ -68,6 +72,7 @@ import {
   type SwapBalanceRefreshNotice
 } from '../features/swap/swapBalanceRefresh'
 import { AssetIcon } from './AssetIcon'
+import { UnlockWalletModal } from './UnlockWalletModal'
 import type {
   SwapCapabilities,
   SwapAssetOptionId,
@@ -75,7 +80,8 @@ import type {
   SwapLocalSettings,
   SwapProviderId,
   SwapQuote,
-  SwapSlippageSetting
+  SwapSlippageSetting,
+  WalletRuntimeStatus
 } from '../../../shared/wallet'
 import {
   DEFAULT_ENABLED_SWAP_PROVIDER_IDS,
@@ -583,24 +589,6 @@ const SwapStatus = styled.div`
   }
 `
 
-const InlineCopyButton = styled.button`
-  width: 25px;
-  height: 25px;
-  display: inline-grid;
-  place-items: center;
-  margin-left: 6px;
-  padding: 0;
-  border: 0;
-  border-radius: 7px;
-  color: #a1a1a1;
-  background: transparent;
-
-  &:hover {
-    color: #ededed;
-    background: rgb(255 255 255 / 5%);
-  }
-`
-
 const RateSection = styled.section`
   margin-top: 14px;
   border-top: 1px solid #191919;
@@ -1070,23 +1058,6 @@ const ProviderName = styled.span`
   font-weight: 570;
 `
 
-const Tags = styled.span`
-  display: flex;
-  flex-wrap: wrap;
-  gap: 5px;
-`
-
-const Tag = styled.span`
-  height: 21px;
-  display: inline-flex;
-  align-items: center;
-  padding: 0 6px;
-  border: 1px solid #303030;
-  border-radius: 6px;
-  color: #a1a1a1;
-  font-size: 10px;
-`
-
 const ProviderStats = styled.span`
   display: flex;
   flex-wrap: wrap;
@@ -1201,62 +1172,6 @@ const ManageProviderList = styled.div`
   padding: 10px;
 `
 
-const UnlockBody = styled.form`
-  display: grid;
-  gap: 16px;
-  padding: 22px;
-`
-
-const UnlockMessage = styled.p`
-  margin: 0;
-  color: #a1a1a1;
-  font-size: 13px;
-  line-height: 1.55;
-`
-
-const UnlockInput = styled.textarea`
-  width: 100%;
-  min-height: 112px;
-  resize: vertical;
-  padding: 14px;
-  border: 1px solid #303030;
-  border-radius: 12px;
-  outline: 0;
-  color: #ededed;
-  background: #000;
-  font: inherit;
-  font-size: 13px;
-  line-height: 1.55;
-
-  &:focus {
-    border-color: #006efe;
-  }
-
-  &::placeholder {
-    color: #666;
-  }
-`
-
-const UnlockButton = styled.button`
-  height: 48px;
-  border: 1px solid #006efe;
-  border-radius: 12px;
-  color: #fff;
-  background: #006efe;
-  font-size: 13px;
-  font-weight: 590;
-
-  &:hover {
-    background: #147aff;
-  }
-
-  &:disabled {
-    color: #666;
-    border-color: #191919;
-    background: #000;
-  }
-`
-
 const LongRouteBody = styled.div`
   display: grid;
   gap: 24px;
@@ -1296,8 +1211,13 @@ const LongRouteAction = styled.button`
     background: #006efe;
   }
 
-  &[data-confirm='true']:hover {
+  &[data-confirm='true']:hover:not(:disabled) {
     background: #147aff;
+  }
+
+  &:disabled {
+    cursor: default;
+    opacity: 0.45;
   }
 `
 
@@ -1605,6 +1525,31 @@ function compareNullableBigInt(
   return descending ? -comparison : comparison
 }
 
+const DIGITS_ONLY = /^\d+$/u
+
+function isValidDecimalInput(value: string, maxDecimals: number): boolean {
+  if (value === '') return true
+  const dotIndex = value.indexOf('.')
+  if (dotIndex === -1) return DIGITS_ONLY.test(value)
+  const whole = value.slice(0, dotIndex)
+  const fraction = value.slice(dotIndex + 1)
+  if (fraction.includes('.')) return false
+  if (whole.length > 0 && !DIGITS_ONLY.test(whole)) return false
+  if (fraction.length > maxDecimals) return false
+  return fraction.length === 0 || DIGITS_ONLY.test(fraction)
+}
+
+interface ProviderQuoteMetrics {
+  quote: SwapQuote
+  gasCost: bigint | null
+  duration: number
+  output: bigint | null
+  netScore: bigint | null
+  receivedScore: bigint | null
+  receivedAtomic: bigint | null
+  feeFiat: number | null
+}
+
 interface AssetPickerProps {
   side: PickerSide
   selected: SwapAssetOption
@@ -1737,16 +1682,17 @@ function AssetPicker({
 export function SwapPage({
   initialFromAssetOptionId,
   onTransactionFlowChange,
-  onSwapExecution
+  onSwapExecution,
+  onRuntimeStatusUpdated
 }: {
   initialFromAssetOptionId?: SwapAssetOptionId
   onTransactionFlowChange: (active: boolean) => void
   onSwapExecution: (notice: SwapBalanceRefreshNotice) => void
+  onRuntimeStatusUpdated?: (status: WalletRuntimeStatus) => void
 }): React.JSX.Element {
   const dispatch = useAppDispatch()
-  const { assets: walletAssets, runtimeStatus } = useAppSelector(
-    (state) => state.wallet
-  )
+  const walletAssets = useAppSelector(selectWalletAssets)
+  const runtimeStatus = useAppSelector(selectRuntimeStatus)
   const liveSwapAssets = useMemo(
     () => walletSwapAssets(walletAssets),
     [walletAssets]
@@ -1810,16 +1756,26 @@ export function SwapPage({
   const [actionMessage, setActionMessage] = useState<string | null>(null)
   const [actionError, setActionError] = useState<string | null>(null)
   const [unlockOpen, setUnlockOpen] = useState(false)
-  const [unlockPhrase, setUnlockPhrase] = useState('')
   const [longRouteConfirmation, setLongRouteConfirmation] =
     useState<SwapQuote | null>(null)
   const toolbarRef = useRef<HTMLDivElement>(null)
   const sortRef = useRef<HTMLDivElement>(null)
   const slippageRef = useRef<HTMLDivElement>(null)
   const quoteRequestId = useRef(0)
+  const executingSwapRef = useRef(false)
+  const maxSettledKeyRef = useRef<string | null>(null)
+  const mountedRef = useRef(true)
   const persistedFromAssetOptionId = useRef<SwapAssetOptionId | null>(null)
   const persistedToAssetOptionId = useRef<SwapAssetOptionId | null>(null)
   const pairSelectionRevision = useRef(initialFromAssetOptionId ? 1 : 0)
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      quoteRequestId.current += 1
+    }
+  }, [])
 
   useEffect(() => {
     onTransactionFlowChange(actionBusy !== null)
@@ -1886,100 +1842,99 @@ export function SwapPage({
     },
     [capabilities, fromAsset.id, fromAsset.networkId, toAsset.id, toAsset.networkId]
   )
+  const nativePricesByAssetId = useMemo(
+    () => new Map(walletAssets.map((asset) => [asset.id, asset.price])),
+    [walletAssets]
+  )
+  const providerMetrics = useMemo(() => {
+    const metrics = new Map<SwapProviderId, ProviderQuoteMetrics>()
+    for (const [providerId, providerQuote] of providerQuotes.entries()) {
+      const nativeFeeAsset = swapNativeFeeAsset(
+        providerQuote.gas.nativeSymbol,
+        providerQuote.fromAssetOptionId
+      )
+      const providerNativePrice =
+        nativePricesByAssetId.get(nativeFeeAsset.assetId) ?? 0
+      const nativeFeeText = providerQuote.gas.networkFeeNative
+      const parsedFee = nativeFeeText ? Number.parseFloat(nativeFeeText) : Number.NaN
+      metrics.set(providerId, {
+        quote: providerQuote,
+        gasCost: scaledDecimal(nativeFeeText, nativeFeeAsset.decimals),
+        duration: providerQuote.estimatedDurationSeconds.maximum,
+        output: scaledDecimal(providerQuote.amountOut),
+        netScore: expectedNetScore(
+          providerQuote,
+          toAsset.price,
+          providerNativePrice,
+          toAsset.decimals,
+          nativeFeeAsset.decimals
+        ),
+        receivedScore: expectedReceivedScore(
+          providerQuote,
+          toAsset.price,
+          toAsset.decimals
+        ),
+        receivedAtomic: scaledDecimal(providerQuote.amountOut, toAsset.decimals),
+        feeFiat: Number.isFinite(parsedFee) ? parsedFee * providerNativePrice : null
+      })
+    }
+    return metrics
+  }, [nativePricesByAssetId, providerQuotes, toAsset.decimals, toAsset.price])
   const visibleProviders = useMemo(
     () => {
       const providers = availableProviders.filter((provider) =>
         enabledProviderIds.has(provider.id)
       )
-      const nativePrice = (providerQuote: SwapQuote): number => {
-        const nativeFeeAsset = swapNativeFeeAsset(
-          providerQuote.gas.nativeSymbol, providerQuote.fromAssetOptionId
-        )
-        return (
-          walletAssets.find((asset) => asset.id === nativeFeeAsset.assetId)
-            ?.price ?? 0
-        )
-      }
-      const gasCost = (providerId: SwapProviderId): bigint | null => {
-        const providerQuote = providerQuotes.get(providerId)
-        if (!providerQuote) return null
-        const nativeFeeAsset = swapNativeFeeAsset(
-          providerQuote.gas.nativeSymbol, providerQuote.fromAssetOptionId
-        )
-        return scaledDecimal(
-          providerQuote.gas.networkFeeNative,
-          nativeFeeAsset.decimals
-        )
-      }
-      const duration = (providerId: SwapProviderId): number =>
-        providerQuotes.get(providerId)?.estimatedDurationSeconds.maximum ??
-        Number.POSITIVE_INFINITY
-      const output = (providerId: SwapProviderId): bigint | null =>
-        scaledDecimal(providerQuotes.get(providerId)?.amountOut)
-      const netScore = (providerId: SwapProviderId): bigint | null => {
-        const providerQuote = providerQuotes.get(providerId)
-        if (!providerQuote) return null
-        const nativeFeeAsset = swapNativeFeeAsset(
-          providerQuote.gas.nativeSymbol, providerQuote.fromAssetOptionId
-        )
-        return expectedNetScore(
-          providerQuote,
-          toAsset.price,
-          nativePrice(providerQuote),
-          toAsset.decimals,
-          nativeFeeAsset.decimals
-        )
-      }
-      const receivedScore = (providerId: SwapProviderId): bigint | null =>
-        expectedReceivedScore(
-          providerQuotes.get(providerId),
-          toAsset.price,
-          toAsset.decimals
-        )
       const successfulProviders = providers.filter((provider) =>
-        providerQuotes.has(provider.id)
+        providerMetrics.has(provider.id)
       )
       const canRecommend =
         !quoteLoading &&
         successfulProviders.length > 0 &&
         successfulProviders.every((provider) => {
-          const providerQuote = providerQuotes.get(provider.id)
-          return providerQuote !== undefined && !quoteNeedsRefresh(providerQuote.expiresAt)
+          const metric = providerMetrics.get(provider.id)
+          return metric !== undefined && !quoteNeedsRefresh(metric.quote.expiresAt)
         })
-      return providers.sort((left, right) => {
-        const leftQuoted = providerQuotes.has(left.id)
-        const rightQuoted = providerQuotes.has(right.id)
+      return [...providers].sort((left, right) => {
+        const leftMetric = providerMetrics.get(left.id)
+        const rightMetric = providerMetrics.get(right.id)
+        const leftQuoted = leftMetric !== undefined
+        const rightQuoted = rightMetric !== undefined
         if (leftQuoted !== rightQuoted) return leftQuoted ? -1 : 1
         if (providerSort === 'gas') {
-          return compareNullableBigInt(gasCost(left.id), gasCost(right.id))
+          return compareNullableBigInt(
+            leftMetric?.gasCost ?? null,
+            rightMetric?.gasCost ?? null
+          )
         }
         if (providerSort === 'duration') {
-          return duration(left.id) - duration(right.id)
+          return (
+            (leftMetric?.duration ?? Number.POSITIVE_INFINITY) -
+            (rightMetric?.duration ?? Number.POSITIVE_INFINITY)
+          )
         }
         if (providerSort === 'received') {
           return compareNullableBigInt(
-            output(left.id),
-            output(right.id),
+            leftMetric?.output ?? null,
+            rightMetric?.output ?? null,
             true
           )
         }
-        const leftQuote = providerQuotes.get(left.id)
-        const rightQuote = providerQuotes.get(right.id)
         return compareAvailableSwapRecommendations(
-          leftQuote
+          leftMetric
             ? {
-                estimatedDurationSeconds: leftQuote.estimatedDurationSeconds,
-                netFiatScore: canRecommend ? netScore(left.id) : null,
-                receivedFiatScore: receivedScore(left.id),
-                receivedAtomic: output(left.id)
+                estimatedDurationSeconds: leftMetric.quote.estimatedDurationSeconds,
+                netFiatScore: canRecommend ? leftMetric.netScore : null,
+                receivedFiatScore: leftMetric.receivedScore,
+                receivedAtomic: leftMetric.output
               }
             : null,
-          rightQuote
+          rightMetric
             ? {
-                estimatedDurationSeconds: rightQuote.estimatedDurationSeconds,
-                netFiatScore: canRecommend ? netScore(right.id) : null,
-                receivedFiatScore: receivedScore(right.id),
-                receivedAtomic: output(right.id)
+                estimatedDurationSeconds: rightMetric.quote.estimatedDurationSeconds,
+                netFiatScore: canRecommend ? rightMetric.netScore : null,
+                receivedFiatScore: rightMetric.receivedScore,
+                receivedAtomic: rightMetric.output
               }
             : null
         )
@@ -1988,12 +1943,9 @@ export function SwapPage({
     [
       availableProviders,
       enabledProviderIds,
-      providerQuotes,
+      providerMetrics,
       providerSort,
-      quoteLoading,
-      toAsset.decimals,
-      toAsset.price,
-      walletAssets
+      quoteLoading
     ]
   )
 
@@ -2105,6 +2057,20 @@ export function SwapPage({
     )
   }, [liveSwapAssets])
 
+  const persistSettings = useCallback(
+    (patch: Partial<SwapLocalSettings>): void => {
+      if (!settingsReady) return
+      void window.arxWallet.updateSwapSettings(patch).catch((error: unknown) => {
+        if (mountedRef.current) {
+          setSettingsError(
+            swapErrorMessage(error, 'Unable to save swap settings')
+          )
+        }
+      })
+    },
+    [settingsReady]
+  )
+
   useEffect(() => {
     const requestId = ++quoteRequestId.current
     setQuote(null)
@@ -2183,7 +2149,10 @@ export function SwapPage({
       })
     }, 420)
 
-    return () => window.clearTimeout(timer)
+    return () => {
+      window.clearTimeout(timer)
+      quoteRequestId.current += 1
+    }
   }, [
     amount,
     availableProviders,
@@ -2202,13 +2171,18 @@ export function SwapPage({
   ])
 
   useEffect(() => {
+    const selectedQuote = providerQuotes.get(selectedProviderId)
+    if (quoteLoading) {
+      const selectedVisible = selectedQuote
+        ? visibleProviders.find((provider) => provider.id === selectedProviderId)
+        : undefined
+      setQuote(selectedVisible && selectedQuote ? selectedQuote : null)
+      return
+    }
     const automaticProvider =
-      providerSort === 'recommended' &&
-      !manualProviderSelection &&
-      !quoteLoading
+      providerSort === 'recommended' && !manualProviderSelection
         ? visibleProviders.find((provider) => providerQuotes.has(provider.id))
         : undefined
-    const selectedQuote = providerQuotes.get(selectedProviderId)
     const targetProvider =
       automaticProvider ??
       (selectedQuote
@@ -2225,41 +2199,90 @@ export function SwapPage({
     setQuote(targetQuote)
     if (targetProvider.id !== selectedProviderId) {
       setSelectedProviderId(targetProvider.id)
-    }
-    if (settingsReady && targetProvider.id !== selectedProviderId) {
-      void window.arxWallet.updateSwapSettings({
-        selectedProviderId: targetProvider.id
-      })
+      persistSettings({ selectedProviderId: targetProvider.id })
     }
   }, [
     manualProviderSelection,
+    persistSettings,
     providerQuotes,
     providerSort,
     quoteLoading,
     selectedProviderId,
-    settingsReady,
     visibleProviders
   ])
 
   useEffect(() => {
     setManualProviderSelection(false)
     setLongRouteConfirmation(null)
+    maxSettledKeyRef.current = null
   }, [fromAsset.id, toAsset.id])
 
   useEffect(() => {
-    if (useMaximum && quote && actionBusy === null && amount !== maximumInputAmount) {
-      setAmount(maximumInputAmount)
+    if (
+      !useMaximum ||
+      !quote ||
+      quote.fromAssetOptionId !== fromAsset.id ||
+      actionBusy !== null ||
+      quoteLoading
+    ) {
+      return
     }
-  }, [useMaximum, quote, actionBusy, amount, maximumInputAmount])
+    const maxKey = `${fromAsset.id}:${toAsset.id}:${fromAsset.balance}:${selectedProviderId}`
+    const currentAtomic = scaledDecimal(amount, fromAsset.decimals) ?? 0n
+    const maximumAtomic = scaledDecimal(maximumInputAmount, fromAsset.decimals) ?? 0n
+    const exceedsMax = currentAtomic > maximumAtomic
+    if (exceedsMax || (maxSettledKeyRef.current !== maxKey && amount !== maximumInputAmount)) {
+      maxSettledKeyRef.current = maxKey
+      setAmount(maximumInputAmount)
+      return
+    }
+    if (maxSettledKeyRef.current !== maxKey) {
+      maxSettledKeyRef.current = maxKey
+    }
+  }, [
+    actionBusy,
+    amount,
+    fromAsset.balance,
+    fromAsset.decimals,
+    fromAsset.id,
+    maximumInputAmount,
+    quote,
+    quoteLoading,
+    selectedProviderId,
+    toAsset.id,
+    useMaximum
+  ])
 
   useEffect(() => {
     if (!quote || actionBusy === 'swap' || longRouteConfirmation) return
 
-    const timer = window.setTimeout(() => {
-      setQuoteRefresh((value) => value + 1)
-    }, getQuoteRefreshDelay(quote.expiresAt))
+    const scheduleRefresh = (): number => {
+      const rawDelay = getQuoteRefreshDelay(quote.expiresAt)
+      const delay = Number.isFinite(rawDelay)
+        ? Math.max(MIN_QUOTE_REFRESH_DELAY_MS, rawDelay)
+        : MIN_QUOTE_REFRESH_DELAY_MS
+      return window.setTimeout(() => {
+        if (document.hidden) return
+        setQuoteRefresh((value) => value + 1)
+      }, delay)
+    }
 
-    return () => window.clearTimeout(timer)
+    let timer = scheduleRefresh()
+    const onVisibilityChange = (): void => {
+      if (document.hidden) return
+      window.clearTimeout(timer)
+      if (quoteNeedsRefresh(quote.expiresAt)) {
+        setQuoteRefresh((value) => value + 1)
+      } else {
+        timer = scheduleRefresh()
+      }
+    }
+    document.addEventListener('visibilitychange', onVisibilityChange)
+
+    return () => {
+      window.clearTimeout(timer)
+      document.removeEventListener('visibilitychange', onVisibilityChange)
+    }
   }, [actionBusy, longRouteConfirmation, quote])
 
   useEffect(() => {
@@ -2268,7 +2291,7 @@ export function SwapPage({
     let active = true
     let polling = false
     const poll = (): void => {
-      if (polling) return
+      if (polling || document.hidden) return
       polling = true
       void window.arxWallet
         .getSwapHistory()
@@ -2284,7 +2307,7 @@ export function SwapPage({
 
           const presentation = terminalSwapPresentation(
             terminal,
-            liveSwapAssets
+            liveSwapAssetsRef.current
           )
           setActionMessage(presentation.message)
           setActionError(presentation.error)
@@ -2300,20 +2323,16 @@ export function SwapPage({
     }
     poll()
     const timer = window.setInterval(poll, 12_000)
+    const onVisibilityChange = (): void => {
+      if (!document.hidden) poll()
+    }
+    document.addEventListener('visibilitychange', onVisibilityChange)
     return () => {
       active = false
       window.clearInterval(timer)
+      document.removeEventListener('visibilitychange', onVisibilityChange)
     }
-  }, [liveSwapAssets, pendingSwapIds])
-
-  const persistSettings = (patch: Partial<SwapLocalSettings>): void => {
-    if (!settingsReady) return
-    void window.arxWallet.updateSwapSettings(patch).catch((error: unknown) => {
-      setSettingsError(
-        swapErrorMessage(error, 'Unable to save swap settings')
-      )
-    })
-  }
+  }, [pendingSwapIds])
 
   useEffect(() => {
     if (
@@ -2357,24 +2376,6 @@ export function SwapPage({
 
   useEffect(() => {
     if (!settingsReady) return
-    if (
-      availableProviders.length > 0 &&
-      !availableProviders.some((provider) =>
-        enabledProviderIds.has(provider.id)
-      )
-    ) {
-      const next = new Set(enabledProviderIds)
-      availableProviders.forEach((provider) => next.add(provider.id))
-      const selectedProviderId = availableProviders[0].id
-      setEnabledProviderIds(next)
-      setSelectedProviderId(selectedProviderId)
-      setManualProviderSelection(false)
-      persistSettings({
-        enabledProviderIds: [...next],
-        selectedProviderId
-      })
-      return
-    }
     if (enabledProviderIds.has(selectedProviderId)) return
 
     const fallbackProvider = availableProviders.find((provider) =>
@@ -2388,6 +2389,7 @@ export function SwapPage({
   }, [
     availableProviders,
     enabledProviderIds,
+    persistSettings,
     selectedProviderId,
     settingsReady
   ])
@@ -2404,6 +2406,8 @@ export function SwapPage({
   }, [manageProvidersOpen])
 
   const setFraction = (fraction: number): void => {
+    if (actionBusy !== null) return
+    maxSettledKeyRef.current = null
     setUseMaximum(fraction === 1)
     if (fraction === 1) {
       setAmount(maximumInputAmount)
@@ -2419,6 +2423,8 @@ export function SwapPage({
   }
 
   const reverseAssets = (): void => {
+    if (actionBusy !== null) return
+    maxSettledKeyRef.current = null
     setUseMaximum(false)
     pairSelectionRevision.current += 1
     persistedFromAssetOptionId.current = null
@@ -2432,6 +2438,8 @@ export function SwapPage({
   }
 
   const chooseAsset = (asset: SwapAssetOption): void => {
+    if (actionBusy !== null) return
+    maxSettledKeyRef.current = null
     setUseMaximum(false)
     pairSelectionRevision.current += 1
     if (pickerSide === 'from') {
@@ -2447,26 +2455,26 @@ export function SwapPage({
   }
 
   const handleAmountChange = (value: string): void => {
+    if (actionBusy !== null) return
     const normalized = value.replace(',', '.')
-    const pattern = new RegExp(`^\\d*(?:\\.\\d{0,${fromAsset.decimals}})?$`, 'u')
-    if (pattern.test(normalized)) {
+    if (isValidDecimalInput(normalized, fromAsset.decimals)) {
+      maxSettledKeyRef.current = null
       setUseMaximum(false)
       setAmount(normalized)
     }
   }
 
   const toggleProvider = (providerId: SwapProviderId): void => {
-    setEnabledProviderIds((current) => {
-      const next = new Set(current)
-      if (next.has(providerId)) {
-        if (next.size === 1) return current
-        next.delete(providerId)
-      } else {
-        next.add(providerId)
-      }
-      persistSettings({ enabledProviderIds: [...next] })
-      return next
-    })
+    if (actionBusy !== null) return
+    const next = new Set(enabledProviderIds)
+    if (next.has(providerId)) {
+      if (next.size === 1) return
+      next.delete(providerId)
+    } else {
+      next.add(providerId)
+    }
+    setEnabledProviderIds(next)
+    persistSettings({ enabledProviderIds: [...next] })
   }
 
   const toggleProvidersOpen = (): void => {
@@ -2490,12 +2498,14 @@ export function SwapPage({
   }
 
   const chooseProvider = (providerId: SwapProviderId): void => {
+    if (actionBusy !== null) return
     setManualProviderSelection(true)
     setSelectedProviderId(providerId)
     persistSettings({ selectedProviderId: providerId })
   }
 
   const chooseSlippage = (next: SwapSlippageSetting): void => {
+    if (actionBusy !== null) return
     setSlippage(next)
     setSlippageMenuOpen(false)
     persistSettings({ slippage: next })
@@ -2503,7 +2513,7 @@ export function SwapPage({
 
   const refreshSwapHistory = async (): Promise<void> => {
     const history = await window.arxWallet.getSwapHistory()
-    setSwapHistory(history)
+    if (mountedRef.current) setSwapHistory(history)
   }
 
   const requestCurrentQuote = async (): Promise<SwapQuote> => {
@@ -2518,7 +2528,26 @@ export function SwapPage({
         slippage,
         providerId: selectedProviderId
       })
-      if (quoteRequestId.current === requestId) {
+      if (mountedRef.current && quoteRequestId.current === requestId) {
+        setProviderQuotes((current) => {
+          const next = new Map<SwapProviderId, SwapQuote>()
+          for (const [id, existing] of current.entries()) {
+            if (
+              id !== nextQuote.providerId &&
+              !quoteNeedsRefresh(existing.expiresAt)
+            ) {
+              next.set(id, existing)
+            }
+          }
+          next.set(nextQuote.providerId, nextQuote)
+          return next
+        })
+        setProviderQuoteErrors((current) => {
+          if (!current.has(nextQuote.providerId)) return current
+          const next = new Map(current)
+          next.delete(nextQuote.providerId)
+          return next
+        })
         setQuote(nextQuote)
         setQuoteError(null)
         setActionError((current) =>
@@ -2527,45 +2556,34 @@ export function SwapPage({
       }
       return nextQuote
     } catch (error) {
-      if (quoteRequestId.current === requestId) {
+      if (mountedRef.current && quoteRequestId.current === requestId) {
         setQuoteError(
           swapErrorMessage(error, 'Unable to quote this route')
         )
       }
       throw error
     } finally {
-      if (quoteRequestId.current === requestId) setQuoteLoading(false)
+      if (mountedRef.current && quoteRequestId.current === requestId) {
+        setQuoteLoading(false)
+      }
     }
   }
 
-  const unlockWallet = async (event: React.FormEvent): Promise<void> => {
-    event.preventDefault()
-    setActionBusy('unlock')
-    setActionError(null)
-    try {
-      const result = await window.arxWallet.unlockWallet(
-        runtimeStatus?.storageMode === 'password'
-          ? { method: 'password', password: unlockPhrase }
-          : runtimeStatus?.storageMode === 'device'
-            ? { method: 'device' }
-            : { method: 'recovery', recoveryPhrase: unlockPhrase }
-      )
-      dispatch(setRuntimeStatus(result.status))
-      setUnlockPhrase('')
-      setUnlockOpen(false)
-      setActionMessage('Wallet unlocked for this session.')
-    } catch (error) {
-      setActionError(
-        swapErrorMessage(error, 'Unable to unlock this wallet')
-      )
-    } finally {
-      setActionBusy(null)
+  const handleWalletUnlocked = (status: WalletRuntimeStatus): void => {
+    if (onRuntimeStatusUpdated) {
+      onRuntimeStatusUpdated(status)
+    } else {
+      dispatch(setRuntimeStatus(status))
     }
+    setUnlockOpen(false)
+    setActionError(null)
+    setActionMessage('Wallet unlocked for this session.')
   }
 
   const runPrimaryAction = async (
     confirmedQuoteId?: string
   ): Promise<void> => {
+    if (executingSwapRef.current || actionBusy !== null) return
     setActionError(null)
     setActionMessage(null)
     if (!runtimeStatus?.unlocked) {
@@ -2578,42 +2596,44 @@ export function SwapPage({
       return
     }
     if (amountError) return
+
+    const candidateQuote =
+      confirmedQuoteId && longRouteConfirmation?.id === confirmedQuoteId
+        ? longRouteConfirmation
+        : quote
+
+    executingSwapRef.current = true
+    setActionBusy('swap')
     try {
-      let executableQuote =
-        confirmedQuoteId && longRouteConfirmation?.id === confirmedQuoteId
-          ? longRouteConfirmation
-          : quote
-      if (
-        !executableQuote ||
-        quoteNeedsRefresh(executableQuote.expiresAt)
-      ) {
-        executableQuote = await requestCurrentQuote()
+      if (!candidateQuote || quoteNeedsRefresh(candidateQuote.expiresAt)) {
+        setLongRouteConfirmation(null)
+        await requestCurrentQuote()
+        if (mountedRef.current) {
+          setActionMessage('Quote refreshed — review and confirm.')
+        }
+        return
       }
       if (
-        isLongSwapRouteDuration(executableQuote.estimatedDurationSeconds) &&
-        executableQuote.id !== confirmedQuoteId
+        isLongSwapRouteDuration(candidateQuote.estimatedDurationSeconds) &&
+        candidateQuote.id !== confirmedQuoteId
       ) {
-        setLongRouteConfirmation(executableQuote)
+        setLongRouteConfirmation(candidateQuote)
         return
       }
 
       setLongRouteConfirmation(null)
-      setActionBusy('swap')
       let result
       try {
-        result = await window.arxWallet.executeSwap(executableQuote.id)
+        result = await window.arxWallet.executeSwap(candidateQuote.id)
       } catch (error) {
         if (!isExpiredQuoteError(error)) throw error
-        executableQuote = await requestCurrentQuote()
-        if (
-          isLongSwapRouteDuration(executableQuote.estimatedDurationSeconds) &&
-          executableQuote.id !== confirmedQuoteId
-        ) {
-          setLongRouteConfirmation(executableQuote)
-          return
+        await requestCurrentQuote()
+        if (mountedRef.current) {
+          setActionMessage('Quote refreshed — review and confirm.')
         }
-        result = await window.arxWallet.executeSwap(executableQuote.id)
+        return
       }
+      if (!mountedRef.current) return
       setActionMessage(
         result.status === 'confirmed'
           ? `Swap confirmed: ${result.txHash.slice(0, 12)}…`
@@ -2625,36 +2645,42 @@ export function SwapPage({
         status: result.status,
         targets: resolveSwapBalanceTargets(
           liveSwapAssetsRef.current,
-          executableQuote.fromAssetOptionId,
-          executableQuote.toAssetOptionId
+          candidateQuote.fromAssetOptionId,
+          candidateQuote.toAssetOptionId
         )
       })
       await refreshSwapHistory().catch(() => undefined)
-      setQuoteRefresh((value) => value + 1)
+      if (mountedRef.current) {
+        setQuoteRefresh((value) => value + 1)
+      }
     } catch (error) {
-      setActionError(
-        swapErrorMessage(error, 'Swap transaction failed')
-      )
-      setQuoteRefresh((value) => value + 1)
+      if (mountedRef.current) {
+        setActionError(
+          swapErrorMessage(error, 'Swap transaction failed')
+        )
+        setQuoteRefresh((value) => value + 1)
+      }
     } finally {
-      setActionBusy(null)
+      executingSwapRef.current = false
+      if (mountedRef.current) {
+        setActionBusy(null)
+      }
     }
   }
 
   const copyTransactionHash = async (txHash: string): Promise<void> => {
     try {
       await navigator.clipboard.writeText(txHash)
-      setActionMessage('Transaction hash copied.')
+      if (mountedRef.current) setActionMessage('Transaction hash copied.')
     } catch {
-      setActionError('Clipboard access failed.')
+      if (mountedRef.current) setActionError('Clipboard access failed.')
     }
   }
 
   const nativeAssetPrice = quote
-    ? (walletAssets.find(
-        (asset) =>
-          asset.id === swapNativeFeeAsset(quote.gas.nativeSymbol, quote.fromAssetOptionId).assetId
-      )?.price ?? 0)
+    ? (nativePricesByAssetId.get(
+        swapNativeFeeAsset(quote.gas.nativeSymbol, quote.fromAssetOptionId).assetId
+      ) ?? 0)
     : 0
   const totalNetworkFeeNative = quote?.gas.networkFeeNative
   const totalNetworkFeeFiat = totalNetworkFeeNative
@@ -2700,63 +2726,52 @@ export function SwapPage({
       ? 'Unavailable'
       : formatBasisPoints(quote.priceImpactBasisPoints)
   const unsupportedPair = availableProviders.length === 0
-  const recommendationCandidates = visibleProviders.filter(
-    (provider) =>
-      enabledProviderIds.has(provider.id) && providerQuotes.has(provider.id)
-  )
-  const recommendationScores = recommendationCandidates.map((provider) => {
-    const providerQuote = providerQuotes.get(provider.id)!
-    const nativeFeeAsset = swapNativeFeeAsset(
-      providerQuote.gas.nativeSymbol, providerQuote.fromAssetOptionId
-    )
-    const providerNativePrice =
-      walletAssets.find((asset) => asset.id === nativeFeeAsset.assetId)?.price ??
-      0
-    return {
-      provider,
-      quote: providerQuote,
-      score: expectedNetScore(
-        providerQuote,
-        toAsset.price,
-        providerNativePrice,
-        toAsset.decimals,
-        nativeFeeAsset.decimals
-      ),
-      receivedFiatScore: expectedReceivedScore(
-        providerQuote,
-        toAsset.price,
-        toAsset.decimals
-      ),
-      receivedAtomic: scaledDecimal(providerQuote.amountOut, toAsset.decimals)
+  const recommendedProviderId = useMemo(() => {
+    if (quoteLoading) return undefined
+    const candidates = visibleProviders
+      .map((provider) => {
+        const metrics = providerMetrics.get(provider.id)
+        return metrics ? { provider, metrics } : null
+      })
+      .filter(
+        (
+          entry
+        ): entry is {
+          provider: (typeof visibleProviders)[number]
+          metrics: ProviderQuoteMetrics
+        } => entry !== null
+      )
+    if (
+      candidates.length === 0 ||
+      !candidates.every(
+        (candidate) => !quoteNeedsRefresh(candidate.metrics.quote.expiresAt)
+      ) ||
+      !candidates.every(
+        (candidate) => candidate.metrics.receivedAtomic !== null
+      )
+    ) {
+      return undefined
     }
-  })
-  const recommendedProviderId =
-    recommendationCandidates.length > 0 &&
-    !quoteLoading &&
-    recommendationCandidates.every(
-      (provider) => !quoteNeedsRefresh(providerQuotes.get(provider.id)!.expiresAt)
-    ) &&
-    recommendationScores.every((candidate) => candidate.receivedAtomic !== null)
-      ? recommendationScores.reduce((best, candidate) =>
-          compareSwapRecommendations(
-            {
-              estimatedDurationSeconds:
-                candidate.quote.estimatedDurationSeconds,
-              netFiatScore: candidate.score,
-              receivedFiatScore: candidate.receivedFiatScore,
-              receivedAtomic: candidate.receivedAtomic
-            },
-            {
-              estimatedDurationSeconds: best.quote.estimatedDurationSeconds,
-              netFiatScore: best.score,
-              receivedFiatScore: best.receivedFiatScore,
-              receivedAtomic: best.receivedAtomic
-            }
-          ) < 0
-            ? candidate
-            : best
-        ).provider.id
-      : undefined
+    return candidates.reduce((best, candidate) =>
+      compareSwapRecommendations(
+        {
+          estimatedDurationSeconds:
+            candidate.metrics.quote.estimatedDurationSeconds,
+          netFiatScore: candidate.metrics.netScore,
+          receivedFiatScore: candidate.metrics.receivedScore,
+          receivedAtomic: candidate.metrics.receivedAtomic
+        },
+        {
+          estimatedDurationSeconds: best.metrics.quote.estimatedDurationSeconds,
+          netFiatScore: best.metrics.netScore,
+          receivedFiatScore: best.metrics.receivedScore,
+          receivedAtomic: best.metrics.receivedAtomic
+        }
+      ) < 0
+        ? candidate
+        : best
+    ).provider.id
+  }, [providerMetrics, quoteLoading, visibleProviders])
   const primaryDisabled =
     actionBusy !== null ||
     !settingsReady ||
@@ -2908,6 +2923,7 @@ export function SwapPage({
                     <AmountInput
                       value={amount}
                       inputMode="decimal"
+                      disabled={actionBusy !== null}
                       aria-label={`Amount of ${fromAsset.symbol} to swap`}
                       placeholder="0"
                       onChange={(event) => handleAmountChange(event.target.value)}
@@ -2918,6 +2934,7 @@ export function SwapPage({
                   </AmountBlock>
                   <TokenSelector
                     type="button"
+                    disabled={actionBusy !== null}
                     aria-label={`Choose source asset, currently ${fromAsset.symbol} on ${fromAsset.networkName}`}
                     onClick={() => setPickerSide('from')}
                   >
@@ -2941,6 +2958,7 @@ export function SwapPage({
                       <PercentageButton
                         key={fraction}
                         type="button"
+                        disabled={actionBusy !== null}
                         onClick={() => setFraction(fraction)}
                       >
                         {fraction * 100}%
@@ -2949,7 +2967,11 @@ export function SwapPage({
                   </Percentages>
                   <Balance>
                     Balance {formatTokenAmount(fromAsset.balance, fromAsset.symbol)}
-                    <MaxButton type="button" onClick={() => setFraction(1)}>
+                    <MaxButton
+                      type="button"
+                      disabled={actionBusy !== null}
+                      onClick={() => setFraction(1)}
+                    >
                       Max
                     </MaxButton>
                   </Balance>
@@ -2958,6 +2980,7 @@ export function SwapPage({
 
               <ReverseButton
                 type="button"
+                disabled={actionBusy !== null}
                 aria-label="Reverse source and destination assets"
                 onClick={reverseAssets}
               >
@@ -2996,6 +3019,7 @@ export function SwapPage({
                   </AmountBlock>
                   <TokenSelector
                     type="button"
+                    disabled={actionBusy !== null}
                     aria-label={`Choose destination asset, currently ${toAsset.symbol} on ${toAsset.networkName}`}
                     onClick={() => setPickerSide('to')}
                   >
@@ -3199,6 +3223,7 @@ export function SwapPage({
                     <SlippageControl ref={slippageRef}>
                       <DetailActionRow
                         type="button"
+                        disabled={actionBusy !== null}
                         aria-label="Slippage setting"
                         aria-expanded={slippageMenuOpen}
                         onClick={() => setSlippageMenuOpen((open) => !open)}
@@ -3272,6 +3297,7 @@ export function SwapPage({
               </ProviderRailTitleButton>
               <ProviderManageButton
                 type="button"
+                disabled={actionBusy !== null}
                 aria-label="Manage providers"
                 onClick={() => setManageProvidersOpen(true)}
               >
@@ -3337,21 +3363,10 @@ export function SwapPage({
 
                   <ProviderList>
                     {visibleProviders.map((provider) => {
-                      const providerQuote = providerQuotes.get(provider.id)
+                      const metrics = providerMetrics.get(provider.id)
+                      const providerQuote = metrics?.quote
                       const providerFailure = providerQuoteErrors.get(provider.id)
-                      const providerNativeFee = providerQuote?.gas.networkFeeNative
-                      const providerNativePrice = providerQuote
-                        ? (walletAssets.find(
-                            (asset) =>
-                              asset.id ===
-                              swapNativeFeeAsset(providerQuote.gas.nativeSymbol, providerQuote.fromAssetOptionId)
-                                .assetId
-                          )?.price ?? 0)
-                        : 0
-                      const providerFeeFiat = providerNativeFee
-                        ? Number.parseFloat(providerNativeFee) *
-                          providerNativePrice
-                        : null
+                      const providerFeeFiat = metrics?.feeFiat ?? null
                       const providerNetworkFeeLabel =
                         providerFeeFiat === null
                           ? 'Gas pending'
@@ -3370,6 +3385,7 @@ export function SwapPage({
                         <ProviderRow
                           key={provider.id}
                           type="button"
+                          disabled={actionBusy !== null}
                           data-selected={selectedProviderId === provider.id}
                           onClick={() => chooseProvider(provider.id)}
                         >
@@ -3452,7 +3468,11 @@ export function SwapPage({
       )}
 
       {longRouteConfirmation && (
-        <ModalBackdrop onPointerDown={() => setLongRouteConfirmation(null)}>
+        <ModalBackdrop
+          onPointerDown={() => {
+            if (actionBusy === null) setLongRouteConfirmation(null)
+          }}
+        >
           <ManageProvidersModal
             role="dialog"
             aria-modal="true"
@@ -3467,6 +3487,7 @@ export function SwapPage({
               <CloseButton
                 type="button"
                 aria-label="Cancel long swap"
+                disabled={actionBusy !== null}
                 onClick={() => setLongRouteConfirmation(null)}
               >
                 <X size={19} strokeWidth={1.7} />
@@ -3482,6 +3503,7 @@ export function SwapPage({
               <LongRouteActions>
                 <LongRouteAction
                   type="button"
+                  disabled={actionBusy !== null}
                   onClick={() => setLongRouteConfirmation(null)}
                 >
                   Cancel
@@ -3489,6 +3511,7 @@ export function SwapPage({
                 <LongRouteAction
                   type="button"
                   data-confirm="true"
+                  disabled={actionBusy !== null}
                   onClick={() =>
                     void runPrimaryAction(longRouteConfirmation.id)
                   }
@@ -3502,76 +3525,13 @@ export function SwapPage({
       )}
 
       {unlockOpen && (
-        <ModalBackdrop
-          onPointerDown={() => {
-            if (!actionBusy) setUnlockOpen(false)
-          }}
-        >
-          <ManageProvidersModal
-            role="dialog"
-            aria-modal="true"
-            aria-labelledby="swap-unlock-title"
-            onPointerDown={(event) => event.stopPropagation()}
-          >
-            <ModalHeader>
-              <ModalTitle id="swap-unlock-title">Unlock wallet</ModalTitle>
-              <CloseButton
-                type="button"
-                aria-label="Close unlock dialog"
-                disabled={actionBusy !== null}
-                onClick={() => setUnlockOpen(false)}
-              >
-                <X size={19} strokeWidth={1.7} />
-              </CloseButton>
-            </ModalHeader>
-            <UnlockBody onSubmit={(event) => void unlockWallet(event)}>
-              <UnlockMessage>
-                <LockKeyhole
-                  size={15}
-                  strokeWidth={1.8}
-                  style={{ marginRight: 7, verticalAlign: '-2px' }}
-                />
-                {runtimeStatus?.storageMode === 'password'
-                  ? 'Enter the wallet password to enable signing.'
-                  : runtimeStatus?.storageMode === 'device'
-                    ? 'Retry Windows automatic wallet unlock.'
-                    : 'Enter the recovery phrase once to migrate this older ARX wallet into encrypted local storage.'}
-              </UnlockMessage>
-              {runtimeStatus?.storageMode !== 'device' && (
-                <UnlockInput
-                  value={unlockPhrase}
-                  autoFocus
-                  spellCheck={false}
-                  autoCapitalize="none"
-                  autoCorrect="off"
-                  placeholder={
-                    runtimeStatus?.storageMode === 'password'
-                      ? 'Enter wallet password'
-                      : 'Enter the recovery phrase for this ARX wallet'
-                  }
-                  onChange={(event) => setUnlockPhrase(event.target.value)}
-                />
-              )}
-              {actionError && (
-                <SwapStatus data-error="true" role="alert">
-                  {actionError}
-                </SwapStatus>
-              )}
-              <UnlockButton
-                type="submit"
-                disabled={
-                  actionBusy !== null ||
-                  (runtimeStatus?.storageMode !== 'device' &&
-                    unlockPhrase.length === 0)
-                }
-              >
-                {actionBusy === 'unlock'
-                  ? 'Unlocking…'
-                  : 'Unlock wallet'}
-              </UnlockButton>
-            </UnlockBody>
-          </ManageProvidersModal>
-        </ModalBackdrop>
+        <UnlockWalletModal
+          status={runtimeStatus}
+          titleId="swap-unlock-title"
+          onUnlocked={handleWalletUnlocked}
+          onClose={() => setUnlockOpen(false)}
+          onBusyChange={(busy) => setActionBusy(busy ? 'unlock' : null)}
+        />
       )}
 
       {manageProvidersOpen && (

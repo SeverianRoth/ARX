@@ -34,6 +34,8 @@ import {
   type RailgunPrivateSwapRoutePlan
 } from './railgunPrivateSwap'
 import {
+  RAILGUN_ETHEREUM_PROXY_ADDRESS,
+  RAILGUN_ETHEREUM_RELAY_ADAPT_ADDRESS,
   RAILGUN_ETHEREUM_USDT_ADDRESS,
   RAILGUN_ETHEREUM_WETH_ADDRESS,
   type RailgunBroadcasterQuote,
@@ -56,6 +58,18 @@ const PRIVATE_SWAP_TOTAL_REVIEW_ATTEMPTS = 5
 const ERC20_TRANSFER = new Interface([
   'event Transfer(address indexed from,address indexed to,uint256 value)'
 ])
+const RAILGUN_UNSHIELD_EVENT = new Interface([
+  'event Unshield(address to, tuple(uint8 tokenType, address tokenAddress, uint256 tokenSubID) token, uint256 amount, uint256 fee)'
+])
+const WETH_WITHDRAWAL_EVENT = new Interface([
+  'event Withdrawal(address indexed src, uint256 wad)'
+])
+
+function isMissingHistoricalStateError(error: unknown): boolean {
+  return /(?:missing trie node|state (?:is )?not available|historical state|pruned|header not found|block not found|distance to target block exceeds)/iu.test(
+    cleanError(error)
+  )
+}
 
 export type AnonymousPrivateOperationObserver = (
   operation: AnonymousPrivateOperation
@@ -137,14 +151,17 @@ function operationPreview(
     direction === 'weth-to-usdt' ? 'weth' : 'usdt'
   const outputFeeAsset: 'usdt' | 'weth' =
     direction === 'weth-to-usdt' ? 'usdt' : 'weth'
+  const feeAsset = broadcasterFeeAsset(estimate.broadcaster)
   const grossInputAtomic =
     estimate.grossInputAmountAtomic ?? estimate.grossUsdtAmountAtomic
-  const totalInputAtomic = direction === 'usdt-to-weth'
-    ? (
-        BigInt(grossInputAtomic) +
-        BigInt(estimate.broadcasterFeeUsdtAtomic)
-      ).toString()
-    : grossInputAtomic
+  const totalInputAtomic =
+    (direction === 'usdt-to-weth' && feeAsset === 'usdt') ||
+    (direction === 'weth-to-usdt' && feeAsset === 'weth')
+      ? (
+          BigInt(grossInputAtomic) +
+          BigInt(estimate.broadcasterFeeUsdtAtomic)
+        ).toString()
+      : grossInputAtomic
   return {
     version: 1,
     id,
@@ -179,7 +196,7 @@ function operationPreview(
             label: 'RAILGUN reshield deduction' as const
           }])
     ],
-    broadcasterFeeAsset: 'usdt',
+    broadcasterFeeAsset: feeAsset,
     broadcasterFeeUsdtAtomic: estimate.broadcasterFeeUsdtAtomic,
     gasEstimate: estimate.gasEstimate,
     gasPrice: estimate.gasPrice,
@@ -278,7 +295,7 @@ function privateTransferPreview(
     minimumOutputAtomic: amountAtomic,
     protocolFeeAtomic: '0',
     protocolFees: [],
-    broadcasterFeeAsset: 'usdt',
+    broadcasterFeeAsset: broadcasterFeeAsset(estimate.broadcaster),
     broadcasterFeeUsdtAtomic: estimate.broadcasterFeeUsdtAtomic,
     gasEstimate: estimate.gasEstimate,
     gasPrice: estimate.gasPrice,
@@ -949,35 +966,39 @@ export class AnonymousPrivateOperationCoordinator {
     const fee = BigInt(record.operation.preview.broadcasterFeeUsdtAtomic)
     if (record.privateSwap) {
       const estimate = record.privateSwap.estimate
+      const feeAsset = broadcasterFeeAsset(estimate.broadcaster)
       const amount = BigInt(
         estimate.grossInputAmountAtomic ?? estimate.grossUsdtAmountAtomic
       )
       if ((estimate.direction ?? 'usdt-to-weth') === 'weth-to-usdt') {
-        if (weth < amount) {
+        const wethNeeded = amount + (feeAsset === 'weth' ? fee : 0n)
+        if (weth < wethNeeded) {
           throw new Error('Anonymous spendable 0zk ETH is too low')
         }
-        if (usdt < fee) {
+        if (feeAsset === 'usdt' && usdt < fee) {
           throw new Error('Anonymous spendable 0zk USDT cannot pay the broadcaster')
         }
         return
       }
-      const needed = amount + fee
+      const needed = amount + (feeAsset === 'usdt' ? fee : 0n)
       if (usdt < needed) throw new Error('Anonymous spendable 0zk USDT is too low')
       return
     }
     if (record.privateTransfer) {
       const estimate = record.privateTransfer.estimate
+      const feeAsset = broadcasterFeeAsset(estimate.broadcaster)
       const amount = BigInt(estimate.amountAtomic ?? estimate.amountUsdtAtomic)
       if ((estimate.asset ?? '0zk-usdt') === '0zk-weth') {
-        if (weth < amount) {
+        const wethNeeded = amount + (feeAsset === 'weth' ? fee : 0n)
+        if (weth < wethNeeded) {
           throw new Error('Anonymous spendable 0zk ETH is too low')
         }
-        if (usdt < fee) {
+        if (feeAsset === 'usdt' && usdt < fee) {
           throw new Error('Anonymous spendable 0zk USDT cannot pay the broadcaster')
         }
         return
       }
-      const needed = amount + fee
+      const needed = amount + (feeAsset === 'usdt' ? fee : 0n)
       if (usdt < needed) throw new Error('Anonymous spendable 0zk USDT is too low')
       return
     }
@@ -1090,9 +1111,11 @@ export class AnonymousPrivateOperationCoordinator {
           record = await this.#transition(operationId, 'proof-ready')
         }
       }
+      if (signal.aborted) return
       if (record.operation.stage === 'proof-ready') {
         record = await this.#transition(operationId, 'broadcasting')
       }
+      if (signal.aborted) return
       if (record.operation.stage === 'broadcasting') {
         if (!record.prepared) throw new Error('Private proof checkpoint is missing')
         const result = await this.#service.broadcastPrivateTransaction(
@@ -1218,6 +1241,8 @@ export class AnonymousPrivateOperationCoordinator {
         (feeAsset === 'usdt' ? broadcasterFee : 0n)
       return this.#waitForExactPrivateSettlement({
         signal,
+        transactionHash: receipt.hash,
+        blockNumber: receipt.blockNumber,
         baselineUsdt,
         baselineWeth,
         expectedUsdtDebit: usdtDebit,
@@ -1231,14 +1256,20 @@ export class AnonymousPrivateOperationCoordinator {
     if (record.privateTransfer) {
       const transfer = record.privateTransfer.estimate
       const asset = transfer.asset ?? '0zk-usdt'
+      const feeAsset = broadcasterFeeAsset(transfer.broadcaster)
       const amount = BigInt(transfer.amountAtomic ?? transfer.amountUsdtAtomic)
       return this.#waitForExactPrivateSettlement({
         signal,
+        transactionHash: receipt.hash,
+        blockNumber: receipt.blockNumber,
         baselineUsdt,
         baselineWeth,
         expectedUsdtDebit:
-          broadcasterFee + (asset === '0zk-usdt' ? amount : 0n),
-        expectedWethDebit: asset === '0zk-weth' ? amount : 0n,
+          (asset === '0zk-usdt' ? amount : 0n) +
+          (feeAsset === 'usdt' ? broadcasterFee : 0n),
+        expectedWethDebit:
+          (asset === '0zk-weth' ? amount : 0n) +
+          (feeAsset === 'weth' ? broadcasterFee : 0n),
         settledOutputAtomic: amount.toString(),
         requireWethSpendableIncrease: 0n,
         baselineWethSpendable: BigInt(record.baselineWethSpendableAtomic),
@@ -1248,6 +1279,7 @@ export class AnonymousPrivateOperationCoordinator {
             transfer.recipientRailgunAddress,
           asset,
           amountAtomic: amount,
+          broadcasterFeeAsset: feeAsset,
           broadcasterFeeUsdtAtomic: broadcasterFee,
           blockNumber: receipt.blockNumber
         }
@@ -1257,6 +1289,7 @@ export class AnonymousPrivateOperationCoordinator {
     const swap = record.privateSwap!.estimate
     const swapPlan = record.privateSwap!.plan
     const direction = swap.direction ?? 'usdt-to-weth'
+    const feeAsset = broadcasterFeeAsset(swap.broadcaster)
     const gross = BigInt(
       swap.grossInputAmountAtomic ?? swap.grossUsdtAmountAtomic
     )
@@ -1278,6 +1311,8 @@ export class AnonymousPrivateOperationCoordinator {
       )
       return this.#waitForExactPrivateSettlement({
         signal,
+        transactionHash: receipt.hash,
+        blockNumber: receipt.blockNumber,
         baselineUsdt,
         baselineWeth,
         expectedUsdtDebit: broadcasterFee + gross,
@@ -1292,11 +1327,16 @@ export class AnonymousPrivateOperationCoordinator {
     )
     return this.#waitForExactPrivateSettlement({
       signal,
+      transactionHash: receipt.hash,
+      blockNumber: receipt.blockNumber,
       baselineUsdt,
       baselineWeth,
       expectedUsdtDebit:
-        broadcasterFee + (direction === 'usdt-to-weth' ? gross : 0n),
-      expectedWethDebit: direction === 'weth-to-usdt' ? gross : 0n,
+        (direction === 'usdt-to-weth' ? gross : 0n) +
+        (feeAsset === 'usdt' ? broadcasterFee : 0n),
+      expectedWethDebit:
+        (direction === 'weth-to-usdt' ? gross : 0n) +
+        (feeAsset === 'weth' ? broadcasterFee : 0n),
       privateOutput: {
         asset: direction === 'weth-to-usdt' ? '0zk-usdt' : '0zk-weth',
         minimumAtomic: minimumOutput,
@@ -1304,7 +1344,9 @@ export class AnonymousPrivateOperationCoordinator {
           ? BigInt(record.baselineUsdtSpendableAtomic)
           : BigInt(record.baselineWethSpendableAtomic),
         spendableDebitAtomic:
-          direction === 'weth-to-usdt' ? broadcasterFee : 0n
+          direction === 'weth-to-usdt' && feeAsset === 'usdt'
+            ? broadcasterFee
+            : 0n
       },
       requireWethSpendableIncrease: 0n,
       baselineWethSpendable: BigInt(record.baselineWethSpendableAtomic)
@@ -1313,6 +1355,8 @@ export class AnonymousPrivateOperationCoordinator {
 
   async #waitForExactPrivateSettlement(input: {
     readonly signal: AbortSignal
+    readonly transactionHash: string
+    readonly blockNumber: number
     readonly baselineUsdt: bigint
     readonly baselineWeth: bigint
     readonly expectedUsdtDebit: bigint
@@ -1331,6 +1375,7 @@ export class AnonymousPrivateOperationCoordinator {
       readonly recipientRailgunAddress: string
       readonly asset: '0zk-usdt' | '0zk-weth'
       readonly amountAtomic: bigint
+      readonly broadcasterFeeAsset: 'usdt' | 'weth'
       readonly broadcasterFeeUsdtAtomic: bigint
       readonly blockNumber: number
     }
@@ -1400,39 +1445,60 @@ export class AnonymousPrivateOperationCoordinator {
             wethSpendable >=
               (input.privateOutput?.baselineSpendableAtomic ??
                 input.baselineWethSpendable) + minimumOutput)
-      if (exactDebits && privateOutputSpendable) {
+      if (privateOutputSpendable) {
+        let debitsObserved = exactDebits
         let settledPrivateHistoryTxids: readonly string[] | undefined
-        try {
-          settledPrivateHistoryTxids = input.privateTransferHistory
-            ? await this.#privateTransferHistoryMatch(
-                input.privateTransferHistory
-              )
-            : undefined
-        } catch (error) {
-          if (!isRetryablePrivateObservationError(error)) throw error
-          await wait(RECEIPT_POLL_MS, input.signal)
-          continue
+        if (input.privateTransferHistory) {
+          try {
+            settledPrivateHistoryTxids = await this.#privateTransferHistoryMatch(
+              input.privateTransferHistory
+            )
+          } catch (error) {
+            if (!isRetryablePrivateObservationError(error)) throw error
+            await wait(RECEIPT_POLL_MS, input.signal)
+            continue
+          }
+          if (!settledPrivateHistoryTxids) {
+            await wait(RECEIPT_POLL_MS, input.signal)
+            continue
+          }
+          // Official private history matched our exact sent amount and fee,
+          // and no debit overrun occurred; an unrelated incoming deposit may
+          // have raised the total balance above the baseline remainder.
+          debitsObserved = true
+        } else if (
+          !debitsObserved &&
+          typeof this.#service.getPrivateHistory === 'function'
+        ) {
+          try {
+            debitsObserved = await this.#historyShowsConfirmedSpend(
+              input.transactionHash,
+              input.blockNumber
+            )
+          } catch (error) {
+            if (!isRetryablePrivateObservationError(error)) throw error
+            await wait(RECEIPT_POLL_MS, input.signal)
+            continue
+          }
         }
-        if (input.privateTransferHistory && !settledPrivateHistoryTxids) {
-          await wait(RECEIPT_POLL_MS, input.signal)
-          continue
-        }
-        const settledOutputAtomic = input.settledOutputAtomic ??
-          (outputAsset === '0zk-usdt' ? usdtCredit : wethCredit).toString()
-        return {
-          settledOutputAtomic,
-          settledPrivateUsdtDebitAtomic: input.expectedUsdtDebit.toString(),
-          ...(input.expectedWethDebit > 0n
-            ? {
-                settledPrivateWethDebitAtomic:
-                  input.expectedWethDebit.toString()
-              }
-            : {}),
-          settledPrivateUsdtRemainderAtomic: usdtTotal.toString(),
-          settledPrivateWethRemainderAtomic: wethTotal.toString(),
-          ...(settledPrivateHistoryTxids
-            ? { settledPrivateHistoryTxids }
-            : {})
+        if (debitsObserved) {
+          const settledOutputAtomic = input.settledOutputAtomic ??
+            (outputAsset === '0zk-usdt' ? usdtCredit : wethCredit).toString()
+          return {
+            settledOutputAtomic,
+            settledPrivateUsdtDebitAtomic: input.expectedUsdtDebit.toString(),
+            ...(input.expectedWethDebit > 0n
+              ? {
+                  settledPrivateWethDebitAtomic:
+                    input.expectedWethDebit.toString()
+                }
+              : {}),
+            settledPrivateUsdtRemainderAtomic: usdtTotal.toString(),
+            settledPrivateWethRemainderAtomic: wethTotal.toString(),
+            ...(settledPrivateHistoryTxids
+              ? { settledPrivateHistoryTxids }
+              : {})
+          }
         }
       }
       await wait(RECEIPT_POLL_MS, input.signal)
@@ -1446,11 +1512,26 @@ export class AnonymousPrivateOperationCoordinator {
     )
   }
 
+  async #historyShowsConfirmedSpend(
+    transactionHash: string,
+    blockNumber: number
+  ): Promise<boolean> {
+    const expectedTxid = transactionHash.toLowerCase()
+    const history = await this.#service.getPrivateHistory()
+    return history.some(
+      (item) =>
+        item.txid.toLowerCase() === expectedTxid ||
+        (item.blockNumber === blockNumber &&
+          (item.unshielded.length > 0 || item.sent.length > 0))
+    )
+  }
+
   async #privateTransferHistoryMatch(input: {
     readonly baselineTxids: readonly string[]
     readonly recipientRailgunAddress: string
     readonly asset: '0zk-usdt' | '0zk-weth'
     readonly amountAtomic: bigint
+    readonly broadcasterFeeAsset: 'usdt' | 'weth'
     readonly broadcasterFeeUsdtAtomic: bigint
     readonly blockNumber: number
   }): Promise<readonly string[] | undefined> {
@@ -1489,9 +1570,13 @@ export class AnonymousPrivateOperationCoordinator {
         sum + BigInt(item.broadcasterFeeUsdtAtomic ?? '0'),
       0n
     )
+    const expectedHistoryUsdtFee =
+      input.broadcasterFeeAsset === 'usdt'
+        ? input.broadcasterFeeUsdtAtomic
+        : 0n
     if (
       amount !== input.amountAtomic ||
-      fee !== input.broadcasterFeeUsdtAtomic
+      fee !== expectedHistoryUsdtFee
     ) {
       throw new Error('Confirmed private transfer history differs from review')
     }
@@ -1551,16 +1636,41 @@ export class AnonymousPrivateOperationCoordinator {
     if (receipt.blockNumber <= 0 || reviewedOutput <= 0n) {
       throw new Error('Native ETH shield-out receipt or amount is invalid')
     }
-    const [before, after] = await this.#retryPrivateObservation(
-      () =>
-        this.#providerAccess.run(async (provider) =>
-          Promise.all([
-            provider.getBalance(recipientAddress, receipt.blockNumber - 1),
-            provider.getBalance(recipientAddress, receipt.blockNumber)
-          ])
-        ),
-      signal
+    const loggedOutput = this.#nativeEthOutputFromLogs(
+      recipientAddress,
+      receipt,
+      exact
     )
+    if (loggedOutput !== undefined) {
+      if (
+        (exact && loggedOutput !== reviewedOutput) ||
+        (!exact && loggedOutput < reviewedOutput)
+      ) {
+        throw new Error('Confirmed native ETH shield-out output differs from review')
+      }
+      return loggedOutput
+    }
+    let before: bigint
+    let after: bigint
+    try {
+      ;[before, after] = await this.#retryPrivateObservation(
+        () =>
+          this.#providerAccess.run(async (provider) =>
+            Promise.all([
+              provider.getBalance(recipientAddress, receipt.blockNumber - 1),
+              provider.getBalance(recipientAddress, receipt.blockNumber)
+            ])
+          ),
+        signal
+      )
+    } catch (error) {
+      if (isMissingHistoricalStateError(error)) {
+        throw new Error(
+          'Ethereum RPC does not retain historical state to verify native ETH output without receipt logs'
+        )
+      }
+      throw error
+    }
     const received = after >= before ? after - before : 0n
     if (
       (exact && received !== reviewedOutput) ||
@@ -1569,6 +1679,72 @@ export class AnonymousPrivateOperationCoordinator {
       throw new Error('Confirmed native ETH shield-out output differs from review')
     }
     return received
+  }
+
+  #nativeEthOutputFromLogs(
+    recipientAddress: string,
+    receipt: TransactionReceipt,
+    exact: boolean
+  ): bigint | undefined {
+    const proxyAddress = RAILGUN_ETHEREUM_PROXY_ADDRESS.toLowerCase()
+    const relayAdaptAddress = getAddress(RAILGUN_ETHEREUM_RELAY_ADAPT_ADDRESS)
+    const normalizedRecipient = getAddress(recipientAddress)
+    const wethAddress = RAILGUN_ETHEREUM_WETH_ADDRESS.toLowerCase()
+    let unshieldedWeth = 0n
+    let foundUnshieldLog = false
+    let withdrawnEth = 0n
+    let foundWithdrawalLog = false
+    for (const log of receipt.logs) {
+      const logAddress = log.address.toLowerCase()
+      if (logAddress === proxyAddress) {
+        try {
+          const parsed = RAILGUN_UNSHIELD_EVENT.parseLog(log)
+          if (!parsed || parsed.name !== 'Unshield') continue
+          const to = getAddress(String(parsed.args[0]))
+          const token = parsed.args[1] as {
+            readonly tokenType: bigint
+            readonly tokenAddress: string
+            readonly tokenSubID: bigint
+          }
+          if (
+            token.tokenType === 0n &&
+            token.tokenAddress.toLowerCase() === wethAddress &&
+            token.tokenSubID === 0n &&
+            (to === relayAdaptAddress || to === normalizedRecipient)
+          ) {
+            unshieldedWeth += BigInt(parsed.args[2])
+            foundUnshieldLog = true
+          }
+        } catch {
+          // Ignore non-Unshield events from the RAILGUN proxy contract.
+        }
+      } else if (logAddress === wethAddress) {
+        try {
+          const parsed = WETH_WITHDRAWAL_EVENT.parseLog(log)
+          if (
+            parsed &&
+            parsed.name === 'Withdrawal' &&
+            getAddress(String(parsed.args[0])) === relayAdaptAddress
+          ) {
+            withdrawnEth += BigInt(parsed.args[1])
+            foundWithdrawalLog = true
+          }
+        } catch {
+          // Ignore non-Withdrawal events from WETH.
+        }
+      }
+    }
+    if (exact) {
+      if (foundUnshieldLog) {
+        if (foundWithdrawalLog && withdrawnEth !== unshieldedWeth) {
+          throw new Error('Confirmed native ETH shield-out output differs from review')
+        }
+        return unshieldedWeth
+      }
+      return foundWithdrawalLog ? withdrawnEth : undefined
+    }
+    if (foundWithdrawalLog) return withdrawnEth
+    return foundUnshieldLog ? unshieldedWeth : undefined
   }
 
   async #retryPrivateObservation<T>(

@@ -210,6 +210,14 @@ function validateOperation(value: unknown): AnonymousPrivateOperation {
   ) {
     throw new Error('Settled private history evidence is invalid')
   }
+  const expectsWethDebit =
+    [
+      'weth-to-native-eth',
+      'private-weth-transfer',
+      'private-weth-to-usdt'
+    ].includes(operation.kind) ||
+    (operation.kind === 'usdt' &&
+      operation.preview.broadcasterFeeAsset === 'weth')
   if (
     operation.stage === 'confirmed' &&
     (operation.settledOutputAtomic === undefined ||
@@ -220,14 +228,7 @@ function validateOperation(value: unknown): AnonymousPrivateOperation {
         operation.kind
       )) !==
         (operation.settledPrivateHistoryTxids !== undefined) ||
-      ([
-        'weth-to-native-eth',
-        'private-weth-transfer',
-        'private-weth-to-usdt'
-      ].includes(
-        operation.kind
-      )) !==
-        (operation.settledPrivateWethDebitAtomic !== undefined))
+      expectsWethDebit !== (operation.settledPrivateWethDebitAtomic !== undefined))
   ) {
     throw new Error('Confirmed private-operation settlement evidence is incomplete')
   }

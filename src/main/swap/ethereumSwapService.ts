@@ -110,6 +110,9 @@ const ERC20_INTERFACE = new Interface([
 const WRAPPED_NATIVE_INTERFACE = new Interface([
   'event Withdrawal(address indexed src,uint256 wad)'
 ])
+const UNISWAP_V4_POOL_MANAGER_INTERFACE = new Interface([
+  'event Swap(bytes32 indexed id,address indexed sender,int128 amount0,int128 amount1,uint160 sqrtPriceX96,uint128 liquidity,int24 tick,uint24 fee)'
+])
 
 interface InternalEthereumQuote {
   readonly publicQuote: SwapQuote
@@ -1112,6 +1115,44 @@ export class EthereumSwapService {
               prepared,
               internal.publicQuote
             )
+            let pendingAuthorization:
+              | { readonly resetRequired: boolean }
+              | undefined
+            if (prepared.approvalSpender) {
+              const allowance = await this.#getAllowance(
+                publicProvider,
+                prepared.fromAsset.address,
+                prepared.owner,
+                prepared.approvalSpender
+              )
+              if (allowance !== prepared.amountIn) {
+                if (!internal.publicQuote.gas.approvalRequired) {
+                  throw new Error(
+                    'Token allowance changed after review; request a fresh quote'
+                  )
+                }
+                const directApprovalSupported =
+                  allowance === 0n ||
+                  (await this.#supportsDirectExactApproval(
+                    publicProvider,
+                    prepared.fromAsset.address,
+                    prepared.owner,
+                    prepared.approvalSpender,
+                    prepared.amountIn
+                  ))
+                const resetRequired = shouldResetExactApproval({
+                  currentAllowance: allowance,
+                  desiredAllowance: prepared.amountIn,
+                  directApprovalSupported
+                })
+                if (resetRequired && !internal.publicQuote.gas.resetRequired) {
+                  throw new Error(
+                    'Token allowance changed after review and now requires an approval reset; request a fresh quote'
+                  )
+                }
+                pendingAuthorization = { resetRequired }
+              }
+            }
             const createdAt = new Date().toISOString()
             const checkpoint: EthereumSwapExecutionCheckpoint = {
               version: 2,
@@ -1162,52 +1203,9 @@ export class EthereumSwapService {
 
             let resetTxHash: string | undefined
             let approvalTxHash: string | undefined
-            if (prepared.approvalSpender) {
-              const allowance = await this.#getAllowance(
-                publicProvider,
-                prepared.fromAsset.address,
-                prepared.owner,
-                prepared.approvalSpender
-              )
-              if (allowance !== prepared.amountIn) {
-                const directApprovalSupported =
-                  allowance === 0n ||
-                  (await this.#supportsDirectExactApproval(
-                    publicProvider,
-                    prepared.fromAsset.address,
-                    prepared.owner,
-                    prepared.approvalSpender,
-                    prepared.amountIn
-                  ))
-                if (
-                  shouldResetExactApproval({
-                    currentAllowance: allowance,
-                    desiredAllowance: prepared.amountIn,
-                    directApprovalSupported
-                  })
-                ) {
-                  const reset = await this.#sendAndConfirm(
-                    publicProvider,
-                    privateProvider,
-                    signer,
-                    {
-                      to: prepared.fromAsset.address,
-                      data: ERC20_INTERFACE.encodeFunctionData('approve', [
-                        prepared.approvalSpender,
-                        0n
-                      ]),
-                      value: 0n
-                    },
-                    quoteId,
-                    'reset',
-                    this.#reviewedTransactionLimit(
-                      internal.publicQuote,
-                      'reset'
-                    )
-                  )
-                  resetTxHash = reset.hash
-                }
-                const approval = await this.#sendAndConfirm(
+            if (prepared.approvalSpender && pendingAuthorization) {
+              if (pendingAuthorization.resetRequired) {
+                const reset = await this.#sendAndConfirm(
                   publicProvider,
                   privateProvider,
                   signer,
@@ -1215,27 +1213,47 @@ export class EthereumSwapService {
                     to: prepared.fromAsset.address,
                     data: ERC20_INTERFACE.encodeFunctionData('approve', [
                       prepared.approvalSpender,
-                      prepared.amountIn
+                      0n
                     ]),
                     value: 0n
                   },
                   quoteId,
-                  'approval',
+                  'reset',
                   this.#reviewedTransactionLimit(
                     internal.publicQuote,
-                    'approval'
+                    'reset'
                   )
                 )
-                approvalTxHash = approval.hash
-                const exactAllowance = await this.#getAllowance(
-                  publicProvider,
-                  prepared.fromAsset.address,
-                  prepared.owner,
-                  prepared.approvalSpender
+                resetTxHash = reset.hash
+              }
+              const approval = await this.#sendAndConfirm(
+                publicProvider,
+                privateProvider,
+                signer,
+                {
+                  to: prepared.fromAsset.address,
+                  data: ERC20_INTERFACE.encodeFunctionData('approve', [
+                    prepared.approvalSpender,
+                    prepared.amountIn
+                  ]),
+                  value: 0n
+                },
+                quoteId,
+                'approval',
+                this.#reviewedTransactionLimit(
+                  internal.publicQuote,
+                  'approval'
                 )
-                if (exactAllowance !== prepared.amountIn) {
-                  throw new Error('The token did not accept the exact swap allowance')
-                }
+              )
+              approvalTxHash = approval.hash
+              const exactAllowance = await this.#getAllowance(
+                publicProvider,
+                prepared.fromAsset.address,
+                prepared.owner,
+                prepared.approvalSpender
+              )
+              if (exactAllowance !== prepared.amountIn) {
+                throw new Error('The token did not accept the exact swap allowance')
               }
             }
 
@@ -2101,7 +2119,19 @@ export class EthereumSwapService {
         `Recovered ${this.#runtime.displayName} output is unsupported`
       )
     }
-    const output = this.#outputFromReceipt(outputAsset, checkpoint.owner, receipt)
+    let output = this.#outputFromReceipt(outputAsset, checkpoint.owner, receipt)
+    if (output === 0n && outputAsset.native && receipt.blockNumber > 0) {
+      try {
+        const [before, after] = await Promise.all([
+          provider.getBalance(checkpoint.owner, receipt.blockNumber - 1),
+          provider.getBalance(checkpoint.owner, receipt.blockNumber)
+        ])
+        const delta = after - before + receipt.fee
+        if (delta > 0n) output = delta
+      } catch {
+        // Non-archive RPCs may not support historical balance lookups.
+      }
+    }
     const block = await provider.getBlock(receipt.blockNumber).catch(() => null)
     return {
       id: checkpoint.id,
@@ -2175,11 +2205,42 @@ export class EthereumSwapService {
     prepared: PreparedEthereumSwap,
     quote: SwapQuote
   ): Promise<void> {
-    if (!quote.gas.totalFeeNative) return
-    const maximumNetworkFee = parseDecimalUnits(
-      quote.gas.totalFeeNative,
-      18
-    )
+    if (!prepared.fromAsset.native) {
+      const tokenBalance = await this.#getAssetBalance(
+        provider,
+        prepared.fromAsset,
+        prepared.owner
+      )
+      if (tokenBalance < prepared.amountIn) {
+        throw new Error(
+          `Insufficient ${prepared.fromAsset.symbol} balance for the swap`
+        )
+      }
+    }
+    let maximumNetworkFee: bigint
+    if (quote.gas.totalFeeNative) {
+      maximumNetworkFee = parseDecimalUnits(quote.gas.totalFeeNative, 18)
+    } else {
+      const feeData = await provider.getFeeData()
+      const gasPrice = maximumEvmGasPrice(feeData)
+      if (!gasPrice) {
+        throw new Error(
+          `${this.#runtime.displayName} RPC did not return usable gas pricing`
+        )
+      }
+      const gasLimit = quote.gas.totalGasLimit
+        ? BigInt(quote.gas.totalGasLimit)
+        : reviewedSwapGasLimit(
+            await provider.estimateGas({
+              from: prepared.owner,
+              to: prepared.transaction.to,
+              data: prepared.transaction.data,
+              value: prepared.transaction.value ?? 0n
+            }),
+            1n
+          )
+      maximumNetworkFee = gasLimit * reviewedSwapFeePerGas(gasPrice)
+    }
     const required =
       BigInt(prepared.transaction.value ?? 0) + maximumNetworkFee
     const balance = await provider.getBalance(prepared.owner)
@@ -2223,6 +2284,37 @@ export class EthereumSwapService {
         }
       } catch {
         // Ignore unrelated logs from the same token contract.
+      }
+    }
+    if (asset.native && output === 0n) {
+      // Uniswap V4 native ETH pools deliver native ETH directly from
+      // PoolManager without wrapping/unwrapping WETH, so no Withdrawal log is
+      // emitted. Inspect the final PoolManager Swap log where currency0 is
+      // native address(0) (positive amount0 = gross ETH paid to Universal
+      // Router) and apply ARX's output fee split.
+      for (let index = receipt.logs.length - 1; index >= 0; index -= 1) {
+        const log = receipt.logs[index]
+        try {
+          const parsed = UNISWAP_V4_POOL_MANAGER_INTERFACE.parseLog(log)
+          if (!parsed || parsed.name !== 'Swap') continue
+          if (
+            receipt.to &&
+            getAddress(String(parsed.args.sender)) !== getAddress(receipt.to)
+          ) {
+            continue
+          }
+          const amount0 = BigInt(parsed.args.amount0)
+          if (amount0 > 0n) {
+            output =
+              ARX_SWAP_FEE_BASIS_POINTS > 0
+                ? amount0 -
+                  (amount0 * BigInt(ARX_SWAP_FEE_BASIS_POINTS)) / 10_000n
+                : amount0
+            break
+          }
+        } catch {
+          // Ignore non-PoolManager logs.
+        }
       }
     }
     return output

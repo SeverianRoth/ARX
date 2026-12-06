@@ -90,6 +90,7 @@ type UnknownObject = Record<string, unknown>
 
 const UINT31_MAX = 0x7fff_ffff
 const UINT64_MAX = 0xffff_ffff_ffff_ffffn
+const MAX_JETTON_WALLET_ADDRESS_CACHE = 4_096
 
 export const DEFAULT_TON_ADAPTER_CONFIG: TonAdapterConfig = Object.freeze({
   networks: Object.freeze({
@@ -297,6 +298,8 @@ export class TonAdapter implements ChainAdapter<TonTypeMap> {
   readonly #config: TonAdapterConfig
   readonly #jettons = new Map<string, TonJettonDefinition>()
   readonly #rpcClients = new Map<TonNetworkId, TonRpcClient>()
+  readonly #jettonWalletAddressCache = new Map<string, string>()
+  readonly #jettonWalletAddressInFlight = new Map<string, Promise<string>>()
 
   constructor(
     context: ChainAdapterContext,
@@ -541,6 +544,12 @@ export class TonAdapter implements ChainAdapter<TonTypeMap> {
       const jetton = this.#jetton(network.id, assetId)
       const master = Address.parse(jetton.masterAddress)
       const wallet = await rpc.getJettonWallet({ master, owner })
+      this.#rememberJettonWalletAddress(
+        network.id,
+        wallet.ownerRawAddress,
+        wallet.masterRawAddress,
+        wallet.walletRawAddress
+      )
       balances.push({
         assetId: jetton.assetId,
         symbol: jetton.symbol,
@@ -602,6 +611,12 @@ export class TonAdapter implements ChainAdapter<TonTypeMap> {
         master: Address.parse(jetton.masterAddress),
         owner: address
       })
+      this.#rememberJettonWalletAddress(
+        network.id,
+        wallet.ownerRawAddress,
+        wallet.masterRawAddress,
+        wallet.walletRawAddress
+      )
       streams.push({
         key: `jetton:${assetId}`,
         address: addressFromRaw(wallet.walletRawAddress),
@@ -626,7 +641,6 @@ export class TonAdapter implements ChainAdapter<TonTypeMap> {
     })
     const items: ChainHistoryItem[] = []
     const itemIds = new Set<string>()
-    const canonicalWallets = new Map<string, Promise<string>>()
     for (const record of page.records) {
       const transaction = record.transaction as UnknownObject
       const id = record.position
@@ -650,8 +664,7 @@ export class TonAdapter implements ChainAdapter<TonTypeMap> {
               transactionLt: id.lt,
               inMessage,
               outMessages,
-              stream: record.stream.context,
-              canonicalWallets
+              stream: record.stream.context
             })
       for (const item of parsed) {
         if (!itemIds.has(item.id)) {
@@ -1179,6 +1192,74 @@ export class TonAdapter implements ChainAdapter<TonTypeMap> {
     })
   }
 
+  #jettonWalletAddressKey(
+    networkId: TonNetworkId,
+    ownerRawAddress: string,
+    masterRawAddress: string
+  ): string {
+    return `${networkId}\0${ownerRawAddress}\0${masterRawAddress}`
+  }
+
+  #rememberJettonWalletAddress(
+    networkId: TonNetworkId,
+    ownerRawAddress: string,
+    masterRawAddress: string,
+    walletRawAddress: string
+  ): void {
+    const key = this.#jettonWalletAddressKey(
+      networkId,
+      ownerRawAddress,
+      masterRawAddress
+    )
+    if (this.#jettonWalletAddressCache.has(key)) {
+      this.#jettonWalletAddressCache.delete(key)
+    } else if (
+      this.#jettonWalletAddressCache.size >= MAX_JETTON_WALLET_ADDRESS_CACHE
+    ) {
+      const oldest = this.#jettonWalletAddressCache.keys().next().value
+      if (oldest !== undefined) this.#jettonWalletAddressCache.delete(oldest)
+    }
+    this.#jettonWalletAddressCache.set(key, walletRawAddress)
+  }
+
+  async #cachedJettonWalletAddress(
+    networkId: TonNetworkId,
+    rpc: TonRpcClient,
+    masterRawAddress: string,
+    owner: Address
+  ): Promise<string> {
+    const ownerRaw = owner.toRawString()
+    const key = this.#jettonWalletAddressKey(
+      networkId,
+      ownerRaw,
+      masterRawAddress
+    )
+    const cached = this.#jettonWalletAddressCache.get(key)
+    if (cached !== undefined) return cached
+    let pending = this.#jettonWalletAddressInFlight.get(key)
+    if (!pending) {
+      pending = rpc
+        .getJettonWalletAddress(addressFromRaw(masterRawAddress), owner)
+        .then((wallet) => {
+          const raw = wallet.toRawString()
+          this.#rememberJettonWalletAddress(
+            networkId,
+            ownerRaw,
+            masterRawAddress,
+            raw
+          )
+          return raw
+        })
+        .finally(() => {
+          if (this.#jettonWalletAddressInFlight.get(key) === pending) {
+            this.#jettonWalletAddressInFlight.delete(key)
+          }
+        })
+      this.#jettonWalletAddressInFlight.set(key, pending)
+    }
+    return await pending
+  }
+
   async #jettonHistoryItems(options: {
     rpc: TonRpcClient
     network: TonNetworkConfig
@@ -1189,7 +1270,6 @@ export class TonAdapter implements ChainAdapter<TonTypeMap> {
     inMessage: UnknownObject | undefined
     outMessages: readonly UnknownObject[]
     stream: Extract<TonHistoryStreamContext, { kind: 'jetton' }>
-    canonicalWallets: Map<string, Promise<string>>
   }): Promise<ChainHistoryItem[]> {
     const inMessage = options.inMessage
     if (
@@ -1204,21 +1284,13 @@ export class TonAdapter implements ChainAdapter<TonTypeMap> {
     const sourceRawAddress = rawAddressOrUndefined(inMessage.source)
     if (!sourceRawAddress) return []
     const status = historyStatus(options.transaction as UnknownObject)
-    const canonicalWalletForOwner = async (owner: Address): Promise<string> => {
-      const key =
-        `${options.stream.wallet.masterRawAddress}:${owner.toRawString()}`
-      let pending = options.canonicalWallets.get(key)
-      if (!pending) {
-        pending = options.rpc
-          .getJettonWalletAddress(
-            addressFromRaw(options.stream.wallet.masterRawAddress),
-            owner
-          )
-          .then((wallet) => wallet.toRawString())
-        options.canonicalWallets.set(key, pending)
-      }
-      return await pending
-    }
+    const canonicalWalletForOwner = (owner: Address): Promise<string> =>
+      this.#cachedJettonWalletAddress(
+        options.network.id,
+        options.rpc,
+        options.stream.wallet.masterRawAddress,
+        owner
+      )
     if (sourceRawAddress === options.ownerRawAddress) {
       const transfer = parseJettonTransferBody(body)
       if (!transfer) return []

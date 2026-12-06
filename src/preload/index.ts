@@ -109,8 +109,8 @@ const arxWallet: ARXWalletApi = {
   createWallet: () => ipcRenderer.invoke(ARX_IPC.walletCreate),
   restoreWallet: (mnemonic) =>
     ipcRenderer.invoke(ARX_IPC.walletRestore, mnemonic),
-  replaceWallet: (mnemonic) =>
-    ipcRenderer.invoke(ARX_IPC.walletReplace, mnemonic),
+  replaceWallet: (mnemonic, password) =>
+    ipcRenderer.invoke(ARX_IPC.walletReplace, mnemonic, password),
   unlockWallet: (request) => ipcRenderer.invoke(ARX_IPC.walletUnlock, request),
   lockWallet: () => ipcRenderer.invoke(ARX_IPC.walletLock),
   backupSeed: (password) =>

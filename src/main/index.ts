@@ -1,5 +1,6 @@
+import { existsSync } from 'node:fs'
 import { mkdir, writeFile } from 'node:fs/promises'
-import { dirname, join } from 'node:path'
+import { dirname, join, relative, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { app, BrowserWindow, ipcMain, screen, session } from 'electron'
 import { ProxyService } from './network/proxyService'
@@ -15,6 +16,7 @@ import {
 } from './wallet/runtimeFactory'
 import {
   assertMainFrameIpcSender,
+  isTrustedRendererPermission,
   registerTrustedMainWindowIpcSender
 } from './ipcSecurity'
 import {
@@ -50,7 +52,35 @@ import { NotificationService } from './notifications/notificationService'
 import { ElectronNotificationPresenter } from './notifications/electronNotificationPresenter'
 import { registerNotificationIpc } from './notifications/notificationIpc'
 
-const isCaptureRun = Boolean(process.env.ARX_CAPTURE_PATH)
+const defaultUserDataPath = app.getPath('userData')
+const runtimeDataPaths = resolveARXRuntimeDataPaths({
+  defaultUserData: defaultUserDataPath,
+  portableExecutableFile: process.env.PORTABLE_EXECUTABLE_FILE
+})
+if (runtimeDataPaths.portable) {
+  app.setPath('userData', runtimeDataPaths.userData)
+}
+
+function hasExplicitIsolatedUserDataDir(): boolean {
+  return process.argv.some((arg) => arg.startsWith('--user-data-dir='))
+}
+
+function isSafePackagedStartupSmokeCapture(): boolean {
+  const capturePath = process.env.ARX_CAPTURE_PATH?.trim()
+  if (!capturePath) return false
+  if (!app.isPackaged) return true
+  if (!hasExplicitIsolatedUserDataDir()) return false
+  const activeUserData = resolve(app.getPath('userData'))
+  // Never allow packaged capture mode against a profile that already holds a vault.
+  if (existsSync(join(activeUserData, 'wallet-vault.json'))) return false
+  const allowedCaptureRoot = dirname(activeUserData)
+  const rel = relative(allowedCaptureRoot, resolve(capturePath))
+  return rel.length > 0 && !rel.startsWith('..') && !rel.includes(':')
+}
+
+const isCaptureRun = isSafePackagedStartupSmokeCapture()
+const isDevCaptureAutomation = isCaptureRun && !app.isPackaged
+const isAgentBridgeEnabled = process.env.ARX_ENABLE_AGENT_BRIDGE === '1'
 const WINDOW_CONTROLS_HEIGHT = 38
 const WINDOW_CONTROLS_WIDTH = 138
 const NATIVE_REVEAL_INTERVAL_MS = 50
@@ -74,12 +104,20 @@ app.commandLine.appendSwitch(
   'DnsPrefetching,NetworkPrediction'
 )
 
-const runtimeDataPaths = resolveARXRuntimeDataPaths({
-  defaultUserData: app.getPath('userData'),
-  portableExecutableFile: process.env.PORTABLE_EXECUTABLE_FILE
-})
-if (runtimeDataPaths.portable) {
-  app.setPath('userData', runtimeDataPaths.userData)
+const singleInstanceLockAcquired =
+  isCaptureRun || app.requestSingleInstanceLock()
+if (!singleInstanceLockAcquired) {
+  app.quit()
+} else {
+  app.on('second-instance', () => {
+    const existing = BrowserWindow.getAllWindows().find(
+      (candidate) => !candidate.isDestroyed()
+    )
+    if (!existing) return
+    if (existing.isMinimized()) existing.restore()
+    if (!existing.isVisible()) existing.show()
+    existing.focus()
+  })
 }
 
 function windowFromEvent(event: Electron.IpcMainEvent): BrowserWindow | null {
@@ -358,7 +396,7 @@ function createWindow(applicationPaths: ARXApplicationPaths): BrowserWindow {
       nodeIntegration: false,
       sandbox: true,
       spellcheck: false,
-      devTools: !app.isPackaged || isCaptureRun,
+      devTools: !app.isPackaged,
       backgroundThrottling: !isCaptureRun
     }
   })
@@ -366,13 +404,19 @@ function createWindow(applicationPaths: ARXApplicationPaths): BrowserWindow {
   mainWindow.setMenuBarVisibility(false)
   mainWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
   mainWindow.webContents.on('will-navigate', (event) => event.preventDefault())
+  mainWindow.webContents.on('will-redirect', (event) => event.preventDefault())
+  mainWindow.webContents.on('will-attach-webview', (event) =>
+    event.preventDefault()
+  )
 
-  const captureTab = process.env.ARX_CAPTURE_TAB
+  const captureTab = isDevCaptureAutomation
+    ? process.env.ARX_CAPTURE_TAB
+    : undefined
   const developmentRendererUrl = app.isPackaged
     ? undefined
     : process.env.ELECTRON_RENDERER_URL
   const localRendererUrl = pathToFileURL(applicationPaths.renderer)
-  if (isCaptureRun && captureTab) {
+  if (isDevCaptureAutomation && captureTab) {
     localRendererUrl.searchParams.set('arx-capture', captureTab)
   }
   const rendererUrl = developmentRendererUrl ?? localRendererUrl.toString()
@@ -406,6 +450,7 @@ function createWindow(applicationPaths: ARXApplicationPaths): BrowserWindow {
     const shouldTrack =
       process.platform === 'win32' &&
       mainWindow.isVisible() &&
+      mainWindow.isFocused() &&
       !mainWindow.isMinimized() &&
       !mainWindow.isMaximized() &&
       !mainWindow.isFullScreen()
@@ -422,12 +467,22 @@ function createWindow(applicationPaths: ARXApplicationPaths): BrowserWindow {
   }
 
   const emitMaximizedState = (): void => {
-    mainWindow.webContents.send('window:maximized-state', mainWindow.isMaximized())
+    if (!mainWindow.webContents.isDestroyed()) {
+      mainWindow.webContents.send(
+        'window:maximized-state',
+        mainWindow.isMaximized()
+      )
+    }
     syncNativeRevealTracking()
   }
 
   const emitFullScreenState = (): void => {
-    mainWindow.webContents.send('window:full-screen-state', mainWindow.isFullScreen())
+    if (!mainWindow.webContents.isDestroyed()) {
+      mainWindow.webContents.send(
+        'window:full-screen-state',
+        mainWindow.isFullScreen()
+      )
+    }
     syncNativeRevealTracking()
   }
 
@@ -436,7 +491,9 @@ function createWindow(applicationPaths: ARXApplicationPaths): BrowserWindow {
   mainWindow.on('enter-full-screen', emitFullScreenState)
   mainWindow.on('leave-full-screen', emitFullScreenState)
   mainWindow.on('show', syncNativeRevealTracking)
+  mainWindow.on('focus', syncNativeRevealTracking)
   mainWindow.on('restore', syncNativeRevealTracking)
+  mainWindow.on('blur', stopNativeRevealTracking)
   mainWindow.on('minimize', stopNativeRevealTracking)
   mainWindow.on('hide', stopNativeRevealTracking)
   mainWindow.on('closed', () => {
@@ -473,11 +530,15 @@ function createWindow(applicationPaths: ARXApplicationPaths): BrowserWindow {
         void (async () => {
           const capturePath = process.env.ARX_CAPTURE_PATH
           if (!capturePath) return
-          await prepareWindowCapture(
-            mainWindow,
-            process.env.ARX_CAPTURE_TAB
-          )
-          await settleCaptureAnimations(mainWindow)
+          if (isDevCaptureAutomation) {
+            await prepareWindowCapture(
+              mainWindow,
+              process.env.ARX_CAPTURE_TAB
+            )
+            await settleCaptureAnimations(mainWindow)
+          } else {
+            await new Promise((resolve) => setTimeout(resolve, 600))
+          }
           mainWindow.webContents.invalidate()
           await new Promise((resolve) => setTimeout(resolve, 100))
           await mkdir(dirname(capturePath), { recursive: true })
@@ -499,7 +560,7 @@ function createWindow(applicationPaths: ARXApplicationPaths): BrowserWindow {
   } else {
     void mainWindow.loadFile(
       applicationPaths.renderer,
-      isCaptureRun && captureTab
+      isDevCaptureAutomation && captureTab
         ? { search: `arx-capture=${encodeURIComponent(captureTab)}` }
         : undefined
     )
@@ -509,6 +570,33 @@ function createWindow(applicationPaths: ARXApplicationPaths): BrowserWindow {
 }
 
 app.whenReady().then(async () => {
+  if (!singleInstanceLockAcquired) return
+
+  session.defaultSession.setPermissionRequestHandler(
+    (webContents, permission, callback, details) => {
+      callback(isTrustedRendererPermission(webContents, permission, details))
+    }
+  )
+  session.defaultSession.setPermissionCheckHandler(
+    (webContents, permission, _requestingOrigin, details) =>
+      isTrustedRendererPermission(webContents, permission, details)
+  )
+  if (app.isPackaged) {
+    session.defaultSession.webRequest.onHeadersReceived(
+      { urls: ['file://*/*'] },
+      (details, callback) => {
+        callback({
+          responseHeaders: {
+            ...details.responseHeaders,
+            'Content-Security-Policy': [
+              "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'"
+            ]
+          }
+        })
+      }
+    )
+  }
+
   const applicationPaths = resolveARXApplicationPaths(app.getAppPath())
   app.setAppUserModelId(WINDOWS_APP_USER_MODEL_ID)
   registerWindowControls()
@@ -528,25 +616,8 @@ app.whenReady().then(async () => {
       }
     })
   })
-  await notificationService.initialize()
-  registerNotificationIpc(notificationService)
-  const localAppUpdateService = createVelopackAppUpdateService()
-  appUpdateService = localAppUpdateService
-  registerAppUpdateIpc(localAppUpdateService)
-  localAppUpdateService.onState((state) => {
-    void notificationService.observeUpdateState(state).catch(
-      (error: unknown) => {
-        console.error('[notifications] Update notification failed', error)
-      }
-    )
-  })
   const localWalletCoreBridge = new PinnedWalletCoreBridge(
     new WasmWalletCoreHost()
-  )
-  await localWalletCoreBridge.initialize()
-  walletCoreBridge = localWalletCoreBridge
-  const walletCoreAdapterBridge = createWalletCoreAdapterBridge(
-    localWalletCoreBridge
   )
   const proxyRuntimeDirectory = app.isPackaged
     ? join(process.resourcesPath, 'native', 'proxy')
@@ -570,9 +641,6 @@ app.whenReady().then(async () => {
       secretProtector: new ElectronProxySecretProtector()
     }
   )
-  await localProxyService.initialize()
-  proxyService = localProxyService
-  registerProxyIpc(localProxyService)
   const moneroRuntimeDirectory = app.isPackaged
     ? join(process.resourcesPath, 'native', 'monero')
     : join(app.getAppPath(), '.tmp', 'native-stage', 'monero')
@@ -610,8 +678,38 @@ app.whenReady().then(async () => {
       getProxyStatus: () => localProxyService.getStatus()
     })
   ])
-  await localPrivacyWalletBridge.initialize()
+
+  // Initialize independent subsystems concurrently to cut cold-startup latency.
+  await Promise.all([
+    notificationService.initialize(),
+    localWalletCoreBridge.initialize(),
+    localProxyService.initialize(),
+    localPrivacyWalletBridge.initialize()
+  ])
+  walletCoreBridge = localWalletCoreBridge
+  proxyService = localProxyService
   privacyWalletBridge = localPrivacyWalletBridge
+  registerNotificationIpc(notificationService)
+  registerProxyIpc(localProxyService)
+
+  const localAppUpdateService = createVelopackAppUpdateService({
+    isDirectNetworkAllowed: () => {
+      const status = localProxyService.getStatus()
+      return status.ready && status.mode === 'direct'
+    }
+  })
+  appUpdateService = localAppUpdateService
+  registerAppUpdateIpc(localAppUpdateService)
+  localAppUpdateService.onState((state) => {
+    void notificationService.observeUpdateState(state).catch(
+      (error: unknown) => {
+        console.error('[notifications] Update notification failed', error)
+      }
+    )
+  })
+  const walletCoreAdapterBridge = createWalletCoreAdapterBridge(
+    localWalletCoreBridge
+  )
   const runtimeOptions = {
     proxyService: localProxyService,
     walletCoreBridge: localWalletCoreBridge,
@@ -667,7 +765,6 @@ app.whenReady().then(async () => {
       new ElectronDeviceKeyProtector()
     )
   })
-  await localWalletConnectService.initialize()
   walletConnectService = localWalletConnectService
   const railgunService = new AnonymousRailgunService({
     anonymousEngine: profiles.getEngine('anonymous'),
@@ -699,7 +796,6 @@ app.whenReady().then(async () => {
     }
   })
   anonymousFundingCoordinator = fundingCoordinator
-  await fundingCoordinator.initialize()
   const privateOperationCoordinator = new AnonymousPrivateOperationCoordinator({
     anonymousEngine: profiles.getEngine('anonymous'),
     publicEngines: {
@@ -715,42 +811,58 @@ app.whenReady().then(async () => {
     }
   })
   anonymousPrivateOperationCoordinator = privateOperationCoordinator
-  await privateOperationCoordinator.initialize()
-  const bridge = new AgentWalletBridgeServer(
-    {
-      agent: profiles.getEngine('agent'),
-      anonymous: profiles.getEngine('anonymous')
-    },
-    join(app.getPath('userData'), 'agent-bridge.json'),
-    {
-      getStatus: () => railgunService.getStatus(),
-      refreshBalances: () => railgunService.refreshBalances(),
-      getPrivateHistory: () => railgunService.getPrivateHistory(),
-      getWithdrawalActivity: () => railgunService.getWithdrawalActivity(),
-      previewFunding: (request) =>
-        fundingCoordinator.previewFundedTest(request),
-      authorizeFunding: (operationId) =>
-        fundingCoordinator.authorize(operationId, 'agent', 'funded-test'),
-      listFundingOperations: async () =>
-        (await fundingCoordinator.listOperations()).filter(
-          (operation) =>
-            operation.authorizationScope === 'funded-test' &&
-            operation.sourceProfile === 'agent'
-        ),
-      previewPrivateSwap: (request) =>
-        privateOperationCoordinator.previewPrivateSwap(request, 'agent-bridge'),
-      previewPrivateTransfer: (request) =>
-        privateOperationCoordinator.previewPrivateTransfer(request, 'agent-bridge'),
-      previewUnshield: (request) =>
-        privateOperationCoordinator.previewUnshield(request, 'agent-bridge'),
-      authorizePrivate: (operationId) =>
-        privateOperationCoordinator.authorize(operationId, 'anonymous', 'agent-bridge'),
-      listPrivateOperations: () =>
-        privateOperationCoordinator.listOperations('anonymous', 'agent-bridge')
-    }
-  )
-  await bridge.start()
-  agentWalletBridge = bridge
+  await Promise.all([
+    localWalletConnectService.initialize(),
+    fundingCoordinator.initialize(),
+    privateOperationCoordinator.initialize()
+  ])
+  if (isAgentBridgeEnabled) {
+    const bridge = new AgentWalletBridgeServer(
+      {
+        agent: profiles.getEngine('agent'),
+        anonymous: profiles.getEngine('anonymous')
+      },
+      join(app.getPath('userData'), 'agent-bridge.json'),
+      {
+        getStatus: () => railgunService.getStatus(),
+        refreshBalances: () => railgunService.refreshBalances(),
+        getPrivateHistory: () => railgunService.getPrivateHistory(),
+        getWithdrawalActivity: () => railgunService.getWithdrawalActivity(),
+        previewFunding: (request) =>
+          fundingCoordinator.previewFundedTest(request),
+        authorizeFunding: (operationId) =>
+          fundingCoordinator.authorize(operationId, 'agent', 'funded-test'),
+        listFundingOperations: async () =>
+          (await fundingCoordinator.listOperations()).filter(
+            (operation) =>
+              operation.authorizationScope === 'funded-test' &&
+              operation.sourceProfile === 'agent'
+          ),
+        previewPrivateSwap: (request) =>
+          privateOperationCoordinator.previewPrivateSwap(request, 'agent-bridge'),
+        previewPrivateTransfer: (request) =>
+          privateOperationCoordinator.previewPrivateTransfer(
+            request,
+            'agent-bridge'
+          ),
+        previewUnshield: (request) =>
+          privateOperationCoordinator.previewUnshield(request, 'agent-bridge'),
+        authorizePrivate: (operationId) =>
+          privateOperationCoordinator.authorize(
+            operationId,
+            'anonymous',
+            'agent-bridge'
+          ),
+        listPrivateOperations: () =>
+          privateOperationCoordinator.listOperations('anonymous', 'agent-bridge')
+      },
+      {
+        isProfileEnabled: (profile) => profiles.isProfileVisible(profile)
+      }
+    )
+    await bridge.start()
+    agentWalletBridge = bridge
+  }
   registerWalletIpc(profiles, notificationService)
   registerWalletConnectIpc(localWalletConnectService)
   registerAnonymousRailgunIpc(

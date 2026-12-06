@@ -23,6 +23,15 @@ export interface ElectrumCall {
 export interface UtxoRpcClient {
   request<T>(method: string, params?: readonly unknown[]): Promise<T>
   requestBatch<T>(calls: readonly ElectrumCall[]): Promise<T[]>
+  withSession?<T>(operation: (client: UtxoRpcClient) => Promise<T>): Promise<T>
+}
+
+interface ElectrumSession {
+  socket?: Duplex
+  idleErrorListener?: () => void
+  nextId: number
+  tail: Promise<void>
+  depth: number
 }
 
 interface ElectrumResponse {
@@ -191,11 +200,40 @@ export function parseElectrumJson(value: string): unknown {
 export class ProxyElectrumClient implements UtxoRpcClient {
   readonly #transport: ChainTransport
   readonly #endpoint: UtxoElectrumEndpoint
+  #session?: ElectrumSession
 
   constructor(transport: ChainTransport, endpoint: UtxoElectrumEndpoint) {
     assertElectrumEndpoint(endpoint)
     this.#transport = transport
     this.#endpoint = { ...endpoint }
+  }
+
+  async withSession<T>(
+    operation: (client: ProxyElectrumClient) => Promise<T>
+  ): Promise<T> {
+    if (this.#session) {
+      this.#session.depth += 1
+      try {
+        return await operation(this)
+      } finally {
+        this.#session.depth -= 1
+      }
+    }
+    const session: ElectrumSession = {
+      nextId: 1,
+      tail: Promise.resolve(),
+      depth: 1
+    }
+    this.#session = session
+    try {
+      return await operation(this)
+    } finally {
+      session.depth -= 1
+      if (this.#session === session) {
+        this.#session = undefined
+      }
+      this.#destroySessionSocket(session)
+    }
   }
 
   async request<T>(method: string, params: readonly unknown[] = []): Promise<T> {
@@ -205,32 +243,99 @@ export class ProxyElectrumClient implements UtxoRpcClient {
   async requestBatch<T>(calls: readonly ElectrumCall[]): Promise<T[]> {
     if (calls.length === 0) return []
     calls.forEach(validateCall)
-    const results: T[] = []
-    for (let start = 0; start < calls.length; start += MAX_BATCH_CALLS) {
-      const socket = await this.#transport.connectTls(
-        'node',
-        this.#endpoint.host,
-        this.#endpoint.port
-      )
-      try {
-        results.push(
-          ...(await this.#requestChunk<T>(
-            socket,
-            calls.slice(start, start + MAX_BATCH_CALLS)
-          ))
-        )
-      } finally {
-        socket.destroy()
-      }
+    const session = this.#session
+    if (session) {
+      return await this.#enqueueSessionBatch<T>(session, calls)
     }
-    return results
+    const socket = await this.#transport.connectTls(
+      'node',
+      this.#endpoint.host,
+      this.#endpoint.port
+    )
+    try {
+      const idCounter = { value: 1 }
+      await this.#negotiateVersion(socket, idCounter)
+      return await this.#runChunkedOnSocket<T>(socket, calls, idCounter)
+    } finally {
+      socket.destroy()
+    }
   }
 
-  async #requestChunk<T>(socket: Duplex, calls: readonly ElectrumCall[]): Promise<T[]> {
+  #destroySessionSocket(session: ElectrumSession): void {
+    const socket = session.socket
+    if (!socket) return
+    session.socket = undefined
+    if (session.idleErrorListener) {
+      socket.removeListener('error', session.idleErrorListener)
+      socket.removeListener('close', session.idleErrorListener)
+      session.idleErrorListener = undefined
+    }
+    socket.destroy()
+  }
+
+  async #enqueueSessionBatch<T>(
+    session: ElectrumSession,
+    calls: readonly ElectrumCall[]
+  ): Promise<T[]> {
+    let release!: () => void
+    const previous = session.tail
+    session.tail = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    await previous
+    try {
+      let socket = session.socket
+      if (!socket || socket.destroyed || !socket.writable) {
+        this.#destroySessionSocket(session)
+        socket = await this.#transport.connectTls(
+          'node',
+          this.#endpoint.host,
+          this.#endpoint.port
+        )
+        const onDrop = (): void => {
+          if (session.socket === socket) {
+            session.socket = undefined
+            session.idleErrorListener = undefined
+          }
+        }
+        socket.on('error', onDrop)
+        socket.once('close', onDrop)
+        session.socket = socket
+        session.idleErrorListener = onDrop
+        const idCounter = { value: session.nextId }
+        try {
+          await this.#negotiateVersion(socket, idCounter)
+        } catch (error) {
+          this.#destroySessionSocket(session)
+          throw error
+        } finally {
+          session.nextId = idCounter.value
+        }
+      }
+      const idCounter = { value: session.nextId }
+      try {
+        return await this.#runChunkedOnSocket<T>(socket, calls, idCounter)
+      } catch (error) {
+        if (!(error instanceof ElectrumRpcError)) {
+          this.#destroySessionSocket(session)
+        }
+        throw error
+      } finally {
+        session.nextId = idCounter.value
+      }
+    } finally {
+      release()
+    }
+  }
+
+  async #negotiateVersion(
+    socket: Duplex,
+    idCounter: { value: number }
+  ): Promise<void> {
     const [versionResponse] = await this.#writeAndCollect(socket, [
       {
         jsonrpc: '2.0',
-        id: 1,
+        id: idCounter.value++,
         method: 'server.version',
         params: [
           'ARX/utxo-altcoins',
@@ -254,23 +359,34 @@ export class ProxyElectrumClient implements UtxoRpcClient {
     ) {
       throw new Error('Electrum returned an unsupported protocol version')
     }
+  }
 
-    const requests = calls.map((call, index) => ({
-      jsonrpc: '2.0',
-      id: index + 1,
-      method: call.method,
-      params: call.params
-    }))
-    const responses = await this.#writeAndCollect(socket, requests)
-    return responses.map((response) => {
-      if (response.error) {
-        throw new ElectrumRpcError(
-          response.error.message ?? 'Electrum request was rejected',
-          response.error.code
-        )
+  async #runChunkedOnSocket<T>(
+    socket: Duplex,
+    calls: readonly ElectrumCall[],
+    idCounter: { value: number }
+  ): Promise<T[]> {
+    const results: T[] = []
+    for (let start = 0; start < calls.length; start += MAX_BATCH_CALLS) {
+      const chunk = calls.slice(start, start + MAX_BATCH_CALLS)
+      const requests = chunk.map((call) => ({
+        jsonrpc: '2.0',
+        id: idCounter.value++,
+        method: call.method,
+        params: call.params
+      }))
+      const responses = await this.#writeAndCollect(socket, requests)
+      for (const response of responses) {
+        if (response.error) {
+          throw new ElectrumRpcError(
+            response.error.message ?? 'Electrum request was rejected',
+            response.error.code
+          )
+        }
+        results.push(response.result as T)
       }
-      return response.result as T
-    })
+    }
+    return results
   }
 
   async #writeAndCollect(
@@ -278,6 +394,9 @@ export class ProxyElectrumClient implements UtxoRpcClient {
     requests: readonly Record<string, unknown>[]
   ): Promise<ElectrumResponse[]> {
     return await new Promise((resolve, reject) => {
+      const expectedIds = new Set<number>(
+        requests.map((request) => request.id as number)
+      )
       const responses = new Map<number, ElectrumResponse>()
       let buffer = ''
       let totalBytes = 0
@@ -288,6 +407,7 @@ export class ProxyElectrumClient implements UtxoRpcClient {
         socket.removeListener('data', onData)
         socket.removeListener('error', onError)
         socket.removeListener('end', onEnd)
+        socket.removeListener('close', onEnd)
       }
       const fail = (error: unknown): void => {
         if (settled) return
@@ -320,7 +440,7 @@ export class ProxyElectrumClient implements UtxoRpcClient {
             continue
           }
           const id = item.id as number
-          if (id < 1 || id > requests.length || responses.has(id)) {
+          if (!expectedIds.has(id) || responses.has(id)) {
             fail(new Error('Electrum returned an invalid response identifier'))
             return
           }
@@ -364,6 +484,7 @@ export class ProxyElectrumClient implements UtxoRpcClient {
       socket.on('data', onData)
       socket.once('error', onError)
       socket.once('end', onEnd)
+      socket.once('close', onEnd)
       socket.write(`${requests.map((request) => JSON.stringify(request)).join('\n')}\n`)
     })
   }

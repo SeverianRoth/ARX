@@ -7,8 +7,8 @@ import {
   Check,
   ChevronDown,
   Copy,
-  KeyRound,
-  LockKeyhole,
+  Eye,
+  EyeOff,
   MoreHorizontal,
   RefreshCw,
   ShieldCheck,
@@ -17,8 +17,10 @@ import {
 import QRCode from 'qrcode'
 import { useEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
 import { useAppDispatch, useAppSelector } from '../hooks'
+import { stripIpcErrorPrefix } from '../features/ipcError'
 import {
   formatCurrency,
+  formatPlainDecimal,
   formatTokenAmount,
   formatTransactionDate
 } from '../features/wallet/format'
@@ -26,7 +28,13 @@ import type { NetworkId, WalletAsset } from '../features/wallet/types'
 import {
   selectedCustomAsset as resolveSelectedCustomAsset
 } from '../features/wallet/assets'
-import { resolvePreferredNetwork } from '../features/wallet/walletMath'
+import {
+  selectPortfolioRefreshing,
+  selectRuntimeStatus,
+  selectSelectedAsset,
+  selectSelectedNetwork,
+  selectWalletAssets
+} from '../features/wallet/selectors'
 import { shouldShowImmediatePending } from '../features/wallet/transactionPolicy'
 import {
   applyAssetCatalog,
@@ -39,6 +47,7 @@ import {
 } from '../features/wallet/walletSlice'
 import { AssetIcon } from './AssetIcon'
 import { PriceChart } from './PriceChart'
+import { UnlockWalletModal } from './UnlockWalletModal'
 import { getNetworkFiatBalance } from '../features/wallet/walletMath'
 import {
   EVM_NATIVE_ASSET_BY_NETWORK,
@@ -54,6 +63,7 @@ import {
   type WalletAssetId,
   type WalletNetworkId,
   type WalletReceiveAddress,
+  type WalletRuntimeStatus,
   type WalletTransactionPreview
 } from '../../../shared/wallet'
 import type {
@@ -761,16 +771,6 @@ const Modal = styled.div`
   animation: modal-in 200ms cubic-bezier(0.2, 0.8, 0.2, 1);
 `
 
-const ModalLockIcon = styled.span`
-  width: 40px;
-  height: 40px;
-  display: grid;
-  place-items: center;
-  border: 1px solid #303030;
-  border-radius: 12px;
-  color: #ededed;
-`
-
 const ModalHeader = styled.div`
   display: flex;
   align-items: flex-start;
@@ -841,6 +841,38 @@ const TextInput = styled.input`
   }
 `
 
+const PasswordFieldWrap = styled.div`
+  position: relative;
+`
+
+const PasswordTextInput = styled(TextInput)`
+  padding-right: 44px;
+`
+
+const PasswordRevealButton = styled.button`
+  position: absolute;
+  top: 0;
+  right: 0;
+  width: 42px;
+  height: 44px;
+  display: grid;
+  place-items: center;
+  border: 0;
+  color: #a1a1a1;
+  background: transparent;
+
+  &:hover {
+    color: #ededed;
+  }
+`
+
+const ClipboardNotice = styled.div`
+  margin-top: 10px;
+  color: #a1a1a1;
+  font-size: 11px;
+  line-height: 1.45;
+`
+
 const RecipientFieldRow = styled.div`
   min-width: 0;
   display: grid;
@@ -875,6 +907,11 @@ const SendMaxButton = styled.button`
     outline: 2px solid var(--asset-accent, #006efe);
     outline-offset: 2px;
   }
+
+  &:disabled {
+    cursor: default;
+    opacity: 0.4;
+  }
 `
 
 const AddressBookWrap = styled.div`
@@ -900,6 +937,11 @@ const AddressBookButton = styled.button`
   &:focus-visible {
     outline: 2px solid var(--asset-accent, #006efe);
     outline-offset: 2px;
+  }
+
+  &:disabled {
+    cursor: default;
+    opacity: 0.4;
   }
 `
 
@@ -1147,6 +1189,17 @@ const ModalButton = styled.button`
     background: #000;
   }
 
+  &[data-danger='true'] {
+    border-color: rgb(241 51 66 / 58%);
+    color: #fff;
+    background: #b42331;
+  }
+
+  &[data-danger='true']:hover:not(:disabled) {
+    border-color: #f13342;
+    background: #c72837;
+  }
+
   &:focus-visible {
     outline: 2px solid #006efe;
     outline-offset: 2px;
@@ -1216,6 +1269,19 @@ type WalletAction =
   | 'sweep'
   | 'speed-up'
   | 'cancel-transaction'
+  | 'confirm-delete'
+
+type PendingCustomDeleteTarget =
+  | {
+      kind: 'chain'
+      networkId: CustomEvmNetworkId
+      label: string
+    }
+  | {
+      kind: 'coin'
+      assetId: CustomAssetDefinition['id']
+      label: string
+    }
 
 type AfterUnlockAction =
   | 'send'
@@ -1248,15 +1314,10 @@ interface DeferredPortfolioRefreshEntry {
 
 const POST_BROADCAST_REFRESH_DELAY_MS = 4_000
 const ACTIVE_FLOW_RETRY_DELAY_MS = 1_000
+const PRIVATE_KEY_CLIPBOARD_CLEAR_MS = 30_000
 
 function getErrorMessage(error: unknown): string {
-  if (error instanceof Error) {
-    return error.message.replace(
-      /^Error invoking remote method '[^']+': (?:Error|[A-Za-z_$][\w$]*Error): /u,
-      ''
-    )
-  }
-  return 'Wallet operation failed'
+  return stripIpcErrorPrefix(error, 'Wallet operation failed')
 }
 
 function csvCell(value: string | number): string {
@@ -1366,31 +1427,22 @@ function findCustomNativeAssetForNetwork(
 export function WalletDetail({
   onOpenSwap,
   onTransactionFlowChange,
+  onRuntimeStatusUpdated,
   activeProfile,
   agentProfileVisible
 }: {
   onOpenSwap: (sourceAssetOptionId?: SwapAssetOptionId) => void
   onTransactionFlowChange: (active: boolean) => void
+  onRuntimeStatusUpdated?: (status: WalletRuntimeStatus) => void
   activeProfile: OperationalWalletProfileKind
   agentProfileVisible: boolean
 }): React.JSX.Element {
   const dispatch = useAppDispatch()
-  const {
-    assets,
-    selectedAssetId,
-    selectedNetworks,
-    runtimeStatus,
-    portfolioRefreshing
-  } = useAppSelector(
-    (state) => state.wallet
-  )
-  const asset =
-    assets.find((candidate) => candidate.id === selectedAssetId) ?? assets[0]
-  const selectedNetworkId =
-    selectedNetworks[asset.id] ?? (resolvePreferredNetwork(asset) as NetworkId)
-  const network =
-    asset.networks.find((candidate) => candidate.id === selectedNetworkId) ??
-    asset.networks[0]
+  const assets = useAppSelector(selectWalletAssets)
+  const asset = useAppSelector(selectSelectedAsset)
+  const network = useAppSelector(selectSelectedNetwork)
+  const runtimeStatus = useAppSelector(selectRuntimeStatus)
+  const portfolioRefreshing = useAppSelector(selectPortfolioRefreshing)
   const apiAssetId = asset.id as WalletAssetId
   const apiNetworkId = network.id as WalletNetworkId
   const customAsset = resolveSelectedCustomAsset(asset, network.id)
@@ -1410,13 +1462,17 @@ export function WalletDetail({
   const [amount, setAmount] = useState('')
   const [sendMax, setSendMax] = useState(false)
   const [sourceSecret, setSourceSecret] = useState('')
-  const [unlockPhrase, setUnlockPhrase] = useState('')
+  const [exportPassword, setExportPassword] = useState('')
+  const [showExportPassword, setShowExportPassword] = useState(false)
   const [revealedSecret, setRevealedSecret] = useState('')
+  const [privateKeyCopiedNotice, setPrivateKeyCopiedNotice] = useState(false)
   const [preview, setPreview] = useState<WalletTransactionPreview | null>(null)
   const [pendingEvmAction, setPendingEvmAction] =
     useState<PendingEvmActionTarget | null>(null)
   const [pendingZcashDirection, setPendingZcashDirection] =
     useState<'shield' | 'unshield' | null>(null)
+  const [pendingDeleteCustom, setPendingDeleteCustom] =
+    useState<PendingCustomDeleteTarget | null>(null)
   const [actionBusy, setActionBusy] = useState(false)
   const [actionError, setActionError] = useState<string | null>(null)
   const networkMenuRef = useRef<HTMLDivElement>(null)
@@ -1424,13 +1480,32 @@ export function WalletDetail({
   const addressBookRef = useRef<HTMLDivElement>(null)
   const toastTimer = useRef<number | null>(null)
   const copiedTransactionTimer = useRef<number | null>(null)
+  const privateKeyClipboardTimer = useRef<number | null>(null)
+  const copiedPrivateKeyRef = useRef<string | null>(null)
   const previewRef = useRef<WalletTransactionPreview | null>(null)
   const walletActionRef = useRef<WalletAction | null>(null)
+  const actionBusyRef = useRef(false)
+  const mountedRef = useRef(true)
+  const actionRequestIdRef = useRef(0)
+  const addressBookRequestIdRef = useRef(0)
+  const refreshRequestIdRef = useRef(0)
+  const removeCustomRequestIdRef = useRef(0)
+  const deferredGenerationRef = useRef(0)
+  const activeProfileIdRef = useRef<string | null>(
+    runtimeStatus?.profile?.id ?? null
+  )
+  const selectedContextRef = useRef(
+    `${activeProfile}:${runtimeStatus?.profile?.id ?? ''}:${asset.id}:${network.id}`
+  )
   const deferredRefreshTimer = useRef<number | null>(null)
   const deferredRefreshRunning = useRef(false)
   const deferredRefreshes = useRef(
     new Map<string, DeferredPortfolioRefreshEntry>()
   )
+
+  actionBusyRef.current = actionBusy
+  activeProfileIdRef.current = runtimeStatus?.profile?.id ?? null
+  selectedContextRef.current = `${activeProfile}:${runtimeStatus?.profile?.id ?? ''}:${asset.id}:${network.id}`
 
   const selectedFiatBalance = getNetworkFiatBalance(
     network.id,
@@ -1477,8 +1552,18 @@ export function WalletDetail({
     toastTimer.current = window.setTimeout(() => setToast(null), 2_200)
   }
 
+  const isActionRequestCurrent = (
+    requestId: number,
+    contextKey: string,
+    profileId: string | null
+  ): boolean =>
+    mountedRef.current &&
+    actionRequestIdRef.current === requestId &&
+    selectedContextRef.current === contextKey &&
+    activeProfileIdRef.current === profileId
+
   const scheduleDeferredRefreshDrain = (delay: number): void => {
-    if (deferredRefreshTimer.current !== null) return
+    if (!mountedRef.current || deferredRefreshTimer.current !== null) return
     deferredRefreshTimer.current = window.setTimeout(() => {
       deferredRefreshTimer.current = null
       void drainDeferredRefreshes()
@@ -1495,7 +1580,11 @@ export function WalletDetail({
   }
 
   const drainDeferredRefreshes = async (): Promise<void> => {
-    if (deferredRefreshRunning.current || deferredRefreshes.current.size === 0) {
+    if (
+      !mountedRef.current ||
+      deferredRefreshRunning.current ||
+      deferredRefreshes.current.size === 0
+    ) {
       return
     }
     if (walletActionRef.current !== null) {
@@ -1509,12 +1598,19 @@ export function WalletDetail({
     if (!next) return
     const [key, entry] = next
     const { target } = entry
+    const generation = deferredGenerationRef.current
+    const profileId = activeProfileIdRef.current
+    const isCurrent = (): boolean =>
+      mountedRef.current &&
+      deferredGenerationRef.current === generation &&
+      activeProfileIdRef.current === profileId
     deferredRefreshRunning.current = true
     try {
       if (target.kind === 'custom') {
         const networkSnapshot = await window.arxWallet.refreshCustomAsset({
           assetId: target.assetId
         })
+        if (!isCurrent()) return
         if (networkSnapshot.error) throw new Error(networkSnapshot.error)
         dispatch(
           applyPortfolioSnapshot({
@@ -1529,10 +1625,11 @@ export function WalletDetail({
           networkIds: [target.networkId],
           includeMarket: false
         })
+        if (!isCurrent()) return
         const refreshedNetwork = snapshot.networks.find(
-          (network) =>
-            network.assetId === target.assetId &&
-            network.networkId === target.networkId
+          (candidate) =>
+            candidate.assetId === target.assetId &&
+            candidate.networkId === target.networkId
         )
         if (!refreshedNetwork) {
           throw new Error('The requested wallet network was not refreshed')
@@ -1540,11 +1637,11 @@ export function WalletDetail({
         if (refreshedNetwork.error) throw new Error(refreshedNetwork.error)
         dispatch(applyPortfolioSnapshot(snapshot))
       }
-      if (deferredRefreshes.current.get(key) === entry) {
+      if (isCurrent() && deferredRefreshes.current.get(key) === entry) {
         deferredRefreshes.current.delete(key)
       }
     } catch {
-      if (deferredRefreshes.current.get(key) === entry) {
+      if (isCurrent() && deferredRefreshes.current.get(key) === entry) {
         entry.attempts += 1
         if (entry.attempts >= 2) {
           deferredRefreshes.current.delete(key)
@@ -1552,7 +1649,7 @@ export function WalletDetail({
       }
     } finally {
       deferredRefreshRunning.current = false
-      if (deferredRefreshes.current.size > 0) {
+      if (isCurrent() && deferredRefreshes.current.size > 0) {
         scheduleDeferredRefreshDrain(
           walletActionRef.current === null
             ? ACTIVE_FLOW_RETRY_DELAY_MS
@@ -1616,6 +1713,8 @@ export function WalletDetail({
   }
 
   const clearActionState = (): void => {
+    actionRequestIdRef.current += 1
+    addressBookRequestIdRef.current += 1
     setWalletAction(null)
     setAfterUnlock(null)
     setReceiveAddress(null)
@@ -1626,16 +1725,20 @@ export function WalletDetail({
     setAmount('')
     setSendMax(false)
     setSourceSecret('')
-    setUnlockPhrase('')
+    setExportPassword('')
+    setShowExportPassword(false)
     setRevealedSecret('')
+    setPrivateKeyCopiedNotice(false)
     setPreview(null)
     setPendingEvmAction(null)
     setPendingZcashDirection(null)
+    setPendingDeleteCustom(null)
     setActionBusy(false)
     setActionError(null)
   }
 
   const closeWalletAction = (): void => {
+    if (actionBusyRef.current) return
     const currentPreview = previewRef.current
     previewRef.current = null
     if (currentPreview) {
@@ -1653,7 +1756,12 @@ export function WalletDetail({
   }
 
   const openReceive = async (): Promise<void> => {
+    const requestId = ++actionRequestIdRef.current
+    const contextKey = selectedContextRef.current
+    const profileId = activeProfileIdRef.current
     setWalletAction('receive')
+    setReceiveAddress(null)
+    setQrCode(null)
     setActionBusy(true)
     setActionError(null)
     try {
@@ -1670,6 +1778,7 @@ export function WalletDetail({
                 : apiAssetId,
               networkId: apiNetworkId
             })
+      if (!isActionRequestCurrent(requestId, contextKey, profileId)) return
       const result: WalletReceiveAddress = customAsset
         ? {
             ...nativeResult,
@@ -1687,12 +1796,17 @@ export function WalletDetail({
           light: '#ffffff'
         }
       })
+      if (!isActionRequestCurrent(requestId, contextKey, profileId)) return
       setReceiveAddress(result)
       setQrCode(dataUrl)
     } catch (error) {
-      setActionError(getErrorMessage(error))
+      if (isActionRequestCurrent(requestId, contextKey, profileId)) {
+        setActionError(getErrorMessage(error))
+      }
     } finally {
-      setActionBusy(false)
+      if (isActionRequestCurrent(requestId, contextKey, profileId)) {
+        setActionBusy(false)
+      }
     }
   }
 
@@ -1706,6 +1820,10 @@ export function WalletDetail({
   const selectLinkedWalletRecipient = async (): Promise<void> => {
     if (activeProfile === 'anonymous') return
     const profile = activeProfile === 'main' ? 'agent' : 'main'
+    const requestId = ++addressBookRequestIdRef.current
+    const contextKey = selectedContextRef.current
+    const profileId = activeProfileIdRef.current
+    const networkName = network.name
     setAddressBookBusy(true)
     setActionError(null)
     try {
@@ -1716,19 +1834,44 @@ export function WalletDetail({
           : apiAssetId,
         networkId: customAsset?.networkId ?? apiNetworkId
       })
+      if (
+        !mountedRef.current ||
+        addressBookRequestIdRef.current !== requestId ||
+        selectedContextRef.current !== contextKey ||
+        activeProfileIdRef.current !== profileId
+      ) {
+        return
+      }
       setRecipient(linked.address)
       setAddressBookOpen(false)
-      triggerToast(`${linked.label} ${network.name} address selected`)
+      triggerToast(`${linked.label} ${networkName} address selected`)
     } catch (error) {
-      setActionError(getErrorMessage(error))
+      if (
+        mountedRef.current &&
+        addressBookRequestIdRef.current === requestId &&
+        selectedContextRef.current === contextKey &&
+        activeProfileIdRef.current === profileId
+      ) {
+        setActionError(getErrorMessage(error))
+      }
     } finally {
-      setAddressBookBusy(false)
+      if (
+        mountedRef.current &&
+        addressBookRequestIdRef.current === requestId &&
+        selectedContextRef.current === contextKey &&
+        activeProfileIdRef.current === profileId
+      ) {
+        setAddressBookBusy(false)
+      }
     }
   }
 
   const buildZcashPoolTransferPreview = async (
     direction: 'shield' | 'unshield'
   ): Promise<void> => {
+    const requestId = ++actionRequestIdRef.current
+    const contextKey = selectedContextRef.current
+    const profileId = activeProfileIdRef.current
     setPendingZcashDirection(direction)
     setWalletAction(direction)
     setActionBusy(true)
@@ -1737,12 +1880,20 @@ export function WalletDetail({
       const result = await window.arxWallet.previewZcashPoolTransfer({
         direction
       })
+      if (!isActionRequestCurrent(requestId, contextKey, profileId)) {
+        void window.arxWallet.cancelTransaction(result.id)
+        return
+      }
       previewRef.current = result
       setPreview(result)
     } catch (error) {
-      setActionError(getErrorMessage(error))
+      if (isActionRequestCurrent(requestId, contextKey, profileId)) {
+        setActionError(getErrorMessage(error))
+      }
     } finally {
-      setActionBusy(false)
+      if (isActionRequestCurrent(requestId, contextKey, profileId)) {
+        setActionBusy(false)
+      }
     }
   }
 
@@ -1762,6 +1913,9 @@ export function WalletDetail({
   const buildEvmPendingActionPreview = async (
     target: PendingEvmActionTarget
   ): Promise<void> => {
+    const requestId = ++actionRequestIdRef.current
+    const contextKey = selectedContextRef.current
+    const profileId = activeProfileIdRef.current
     setPendingEvmAction(target)
     setWalletAction(
       target.action === 'speed-up' ? 'speed-up' : 'cancel-transaction'
@@ -1774,12 +1928,20 @@ export function WalletDetail({
         txid: target.txid,
         action: target.action
       })
+      if (!isActionRequestCurrent(requestId, contextKey, profileId)) {
+        void window.arxWallet.cancelTransaction(result.id)
+        return
+      }
       previewRef.current = result
       setPreview(result)
     } catch (error) {
-      setActionError(getErrorMessage(error))
+      if (isActionRequestCurrent(requestId, contextKey, profileId)) {
+        setActionError(getErrorMessage(error))
+      }
     } finally {
-      setActionBusy(false)
+      if (isActionRequestCurrent(requestId, contextKey, profileId)) {
+        setActionBusy(false)
+      }
     }
   }
 
@@ -1816,36 +1978,78 @@ export function WalletDetail({
     }
   }
 
-  const revealPrivateKey = async (): Promise<void> => {
-    if (!requireUnlock('private-key')) return
+  const exportPrivateKeyNow = async (password?: string): Promise<void> => {
+    const requestId = ++actionRequestIdRef.current
+    const contextKey = selectedContextRef.current
+    const profileId = activeProfileIdRef.current
     setWalletAction('private-key')
     setActionBusy(true)
     setActionError(null)
     try {
       const result = await window.arxWallet.exportPrivateKey({
         assetId: apiAssetId,
-        networkId: apiNetworkId
+        networkId: apiNetworkId,
+        ...(password !== undefined ? { password } : {})
       })
+      if (!isActionRequestCurrent(requestId, contextKey, profileId)) return
       setRevealedSecret(result.value)
     } catch (error) {
-      setActionError(getErrorMessage(error))
+      if (isActionRequestCurrent(requestId, contextKey, profileId)) {
+        setActionError(getErrorMessage(error))
+      }
     } finally {
-      setActionBusy(false)
+      setExportPassword('')
+      setShowExportPassword(false)
+      if (isActionRequestCurrent(requestId, contextKey, profileId)) {
+        setActionBusy(false)
+      }
     }
+  }
+
+  const revealPrivateKey = async (): Promise<void> => {
+    if (!requireUnlock('private-key')) return
+    setRevealedSecret('')
+    setPrivateKeyCopiedNotice(false)
+    setExportPassword('')
+    setShowExportPassword(false)
+    setActionError(null)
+    setWalletAction('private-key')
+    if (runtimeStatus?.storageMode === 'password') {
+      return
+    }
+    await exportPrivateKeyNow()
+  }
+
+  const submitPrivateKeyExportPassword = async (
+    event: React.FormEvent
+  ): Promise<void> => {
+    event.preventDefault()
+    if (actionBusyRef.current || exportPassword.length === 0) return
+    await exportPrivateKeyNow(exportPassword)
   }
 
   const exportXpub = async (): Promise<void> => {
     const addressType = bitcoinAddressTypes[network.id]
     if (!addressType) return
+    const requestId = ++actionRequestIdRef.current
+    const contextKey = selectedContextRef.current
+    const profileId = activeProfileIdRef.current
     setWalletAction('xpub')
+    setRevealedSecret('')
     setActionBusy(true)
     setActionError(null)
     try {
-      setRevealedSecret(await window.arxWallet.exportBitcoinXpub(addressType))
+      const xpub = await window.arxWallet.exportBitcoinXpub(addressType)
+      if (!isActionRequestCurrent(requestId, contextKey, profileId)) return
+      setRevealedSecret(xpub)
     } catch (error) {
-      setActionError(getErrorMessage(error))
+      if (isActionRequestCurrent(requestId, contextKey, profileId)) {
+        setActionError(getErrorMessage(error))
+      }
     } finally {
-      setActionBusy(false)
+      if (isActionRequestCurrent(requestId, contextKey, profileId)) {
+        setActionBusy(false)
+      }
     }
   }
 
@@ -1875,8 +2079,50 @@ export function WalletDetail({
       suggestedName: `arx-${asset.id}-${network.id}-transactions.csv`,
       csv: `${csv}\r\n`
     })
-    if (saved) triggerToast('Transaction export saved')
+    if (saved && mountedRef.current) triggerToast('Transaction export saved')
   }
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      actionRequestIdRef.current += 1
+      addressBookRequestIdRef.current += 1
+      refreshRequestIdRef.current += 1
+      removeCustomRequestIdRef.current += 1
+      deferredGenerationRef.current += 1
+      deferredRefreshes.current.clear()
+      if (toastTimer.current !== null) window.clearTimeout(toastTimer.current)
+      if (copiedTransactionTimer.current !== null) {
+        window.clearTimeout(copiedTransactionTimer.current)
+      }
+      if (privateKeyClipboardTimer.current !== null) {
+        window.clearTimeout(privateKeyClipboardTimer.current)
+        privateKeyClipboardTimer.current = null
+      }
+      copiedPrivateKeyRef.current = null
+      if (deferredRefreshTimer.current !== null) {
+        window.clearTimeout(deferredRefreshTimer.current)
+        deferredRefreshTimer.current = null
+      }
+      const currentPreview = previewRef.current
+      previewRef.current = null
+      if (currentPreview) {
+        void window.arxWallet.cancelTransaction(currentPreview.id)
+      }
+    }
+  }, [])
+
+  useEffect(() => {
+    deferredGenerationRef.current += 1
+    refreshRequestIdRef.current += 1
+    removeCustomRequestIdRef.current += 1
+    deferredRefreshes.current.clear()
+    if (deferredRefreshTimer.current !== null) {
+      window.clearTimeout(deferredRefreshTimer.current)
+      deferredRefreshTimer.current = null
+    }
+  }, [activeProfile, runtimeStatus?.profile?.id])
 
   useEffect(() => {
     walletActionRef.current = walletAction
@@ -1893,17 +2139,33 @@ export function WalletDetail({
   useEffect(() => {
     setNetworkMenuOpen(false)
     setOverflowOpen(false)
-    closeWalletAction()
-    // Asset changes intentionally discard any pending transaction preview.
+    if (!actionBusyRef.current) {
+      closeWalletAction()
+    }
+    // Asset changes discard idle previews without interrupting an active broadcast.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeProfile, asset.id, network.id])
 
+  const hasOpenOverlay =
+    networkMenuOpen ||
+    overflowOpen ||
+    addressBookOpen ||
+    (walletAction !== null && walletAction !== 'unlock')
+
   useEffect(() => {
+    if (!hasOpenOverlay) return
+
     const onPointerDown = (event: PointerEvent): void => {
       const target = event.target as Node
-      if (!networkMenuRef.current?.contains(target)) setNetworkMenuOpen(false)
-      if (!overflowRef.current?.contains(target)) setOverflowOpen(false)
-      if (!addressBookRef.current?.contains(target)) setAddressBookOpen(false)
+      if (networkMenuOpen && !networkMenuRef.current?.contains(target)) {
+        setNetworkMenuOpen(false)
+      }
+      if (overflowOpen && !overflowRef.current?.contains(target)) {
+        setOverflowOpen(false)
+      }
+      if (addressBookOpen && !addressBookRef.current?.contains(target)) {
+        setAddressBookOpen(false)
+      }
     }
 
     const onEscape = (event: KeyboardEvent): void => {
@@ -1911,7 +2173,9 @@ export function WalletDetail({
       setNetworkMenuOpen(false)
       setOverflowOpen(false)
       setAddressBookOpen(false)
-      closeWalletAction()
+      if (!actionBusyRef.current) {
+        closeWalletAction()
+      }
     }
 
     window.addEventListener('pointerdown', onPointerDown)
@@ -1919,24 +2183,16 @@ export function WalletDetail({
     return () => {
       window.removeEventListener('pointerdown', onPointerDown)
       window.removeEventListener('keydown', onEscape)
-      if (toastTimer.current !== null) window.clearTimeout(toastTimer.current)
-      if (copiedTransactionTimer.current !== null) {
-        window.clearTimeout(copiedTransactionTimer.current)
-      }
-      if (deferredRefreshTimer.current !== null) {
-        window.clearTimeout(deferredRefreshTimer.current)
-      }
-      const currentPreview = previewRef.current
-      if (currentPreview) {
-        void window.arxWallet.cancelTransaction(currentPreview.id)
-      }
     }
-    // Global listeners intentionally use refs for current preview state.
+    // Global listeners intentionally read current refs for active modal/busy state.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [])
+  }, [addressBookOpen, hasOpenOverlay, networkMenuOpen, overflowOpen])
 
   const refreshBlockchain = async (): Promise<void> => {
     if (refreshing || portfolioRefreshing) return
+    const requestId = ++refreshRequestIdRef.current
+    const profileId = activeProfileIdRef.current
+    const assetName = asset.name
     setRefreshing(true)
     dispatch(setPortfolioRefreshing(true))
     try {
@@ -1944,6 +2200,13 @@ export function WalletDetail({
         const networkSnapshot = await window.arxWallet.refreshCustomAsset({
           assetId: customAsset.id
         })
+        if (
+          !mountedRef.current ||
+          refreshRequestIdRef.current !== requestId ||
+          activeProfileIdRef.current !== profileId
+        ) {
+          return
+        }
         if (networkSnapshot.error) throw new Error(networkSnapshot.error)
         dispatch(
           applyPortfolioSnapshot({
@@ -1957,9 +2220,17 @@ export function WalletDetail({
           assetIds: [apiAssetId],
           networkIds: [apiNetworkId]
         })
+        if (
+          !mountedRef.current ||
+          refreshRequestIdRef.current !== requestId ||
+          activeProfileIdRef.current !== profileId
+        ) {
+          return
+        }
         const refreshedNetwork = snapshot.networks.find(
-          (network) =>
-            network.assetId === apiAssetId && network.networkId === apiNetworkId
+          (candidate) =>
+            candidate.assetId === apiAssetId &&
+            candidate.networkId === apiNetworkId
         )
         if (!refreshedNetwork) {
           throw new Error('The requested wallet network was not refreshed')
@@ -1967,21 +2238,70 @@ export function WalletDetail({
         if (refreshedNetwork.error) throw new Error(refreshedNetwork.error)
         dispatch(applyPortfolioSnapshot(snapshot))
       }
-      triggerToast(`${asset.name} balances are up to date`)
+      triggerToast(`${assetName} balances are up to date`)
     } catch (error) {
-      triggerToast(getErrorMessage(error))
+      if (
+        mountedRef.current &&
+        refreshRequestIdRef.current === requestId &&
+        activeProfileIdRef.current === profileId
+      ) {
+        triggerToast(getErrorMessage(error))
+      }
     } finally {
-      setRefreshing(false)
-      dispatch(setPortfolioRefreshing(false))
+      if (mountedRef.current && refreshRequestIdRef.current === requestId) {
+        setRefreshing(false)
+        dispatch(setPortfolioRefreshing(false))
+      }
+    }
+  }
+
+  const confirmDeleteCustomAsset = async (): Promise<void> => {
+    const target = pendingDeleteCustom
+    if (!target || actionBusyRef.current) return
+    const requestId = ++removeCustomRequestIdRef.current
+    const profileId = activeProfileIdRef.current
+    setActionBusy(true)
+    setActionError(null)
+    try {
+      const catalog =
+        target.kind === 'chain'
+          ? await window.arxWallet.removeCustomEvmNetwork({
+              networkId: target.networkId
+            })
+          : await window.arxWallet.removeCustomAsset({
+              assetId: target.assetId
+            })
+      if (
+        !mountedRef.current ||
+        removeCustomRequestIdRef.current !== requestId ||
+        activeProfileIdRef.current !== profileId
+      ) {
+        return
+      }
+      dispatch(applyAssetCatalog(catalog))
+      clearActionState()
+      triggerToast(`${target.label} removed`)
+    } catch (error) {
+      if (
+        mountedRef.current &&
+        removeCustomRequestIdRef.current === requestId &&
+        activeProfileIdRef.current === profileId
+      ) {
+        setActionError(getErrorMessage(error))
+      }
+    } finally {
+      if (mountedRef.current && removeCustomRequestIdRef.current === requestId) {
+        setActionBusy(false)
+      }
     }
   }
 
   const runMenuAction = (label: string): void => {
     setOverflowOpen(false)
     if (label === 'Export transactions') {
-      void exportTransactions().catch((error: unknown) =>
-        triggerToast(getErrorMessage(error))
-      )
+      void exportTransactions().catch((error: unknown) => {
+        if (mountedRef.current) triggerToast(getErrorMessage(error))
+      })
     } else if (label === 'View private keys') {
       void revealPrivateKey()
     } else if (label === 'Export xPub') {
@@ -1990,28 +2310,30 @@ export function WalletDetail({
       setWalletAction('sweep')
       setActionError(null)
     } else if (label === 'Delete chain' && customAsset?.protocol === 'evm-native') {
-      void window.arxWallet
-        .removeCustomEvmNetwork({
-          networkId: customAsset.networkId as CustomEvmNetworkId
-        })
-        .then((catalog) => {
-          dispatch(applyAssetCatalog(catalog))
-          triggerToast(`${network.name} removed`)
-        })
-        .catch((error: unknown) => triggerToast(getErrorMessage(error)))
+      setPendingDeleteCustom({
+        kind: 'chain',
+        networkId: customAsset.networkId as CustomEvmNetworkId,
+        label: network.name
+      })
+      setWalletAction('confirm-delete')
+      setActionError(null)
     } else if (label === 'Delete coin' && customAsset) {
-      void window.arxWallet
-        .removeCustomAsset({ assetId: customAsset.id })
-        .then((catalog) => {
-          dispatch(applyAssetCatalog(catalog))
-          triggerToast(`${asset.symbol} removed`)
-        })
-        .catch((error: unknown) => triggerToast(getErrorMessage(error)))
+      setPendingDeleteCustom({
+        kind: 'coin',
+        assetId: customAsset.id,
+        label: asset.symbol
+      })
+      setWalletAction('confirm-delete')
+      setActionError(null)
     }
   }
 
   const buildSendPreview = async (event: React.FormEvent): Promise<void> => {
     event.preventDefault()
+    if (actionBusyRef.current) return
+    const requestId = ++actionRequestIdRef.current
+    const contextKey = selectedContextRef.current
+    const profileId = activeProfileIdRef.current
     setActionBusy(true)
     setActionError(null)
     try {
@@ -2020,6 +2342,7 @@ export function WalletDetail({
         networkId: network.id,
         address: recipient
       })
+      if (!isActionRequestCurrent(requestId, contextKey, profileId)) return
       if (!validation.valid) {
         throw new Error(validation.reason ?? `Invalid ${network.name} address`)
       }
@@ -2039,43 +2362,66 @@ export function WalletDetail({
             amount,
             ...(sendMax ? { sendMax: true } : {})
           })
+      if (!isActionRequestCurrent(requestId, contextKey, profileId)) {
+        void window.arxWallet.cancelTransaction(result.id)
+        return
+      }
       previewRef.current = result
       setPreview(result)
     } catch (error) {
-      setActionError(getErrorMessage(error))
+      if (isActionRequestCurrent(requestId, contextKey, profileId)) {
+        setActionError(getErrorMessage(error))
+      }
     } finally {
-      setActionBusy(false)
+      if (isActionRequestCurrent(requestId, contextKey, profileId)) {
+        setActionBusy(false)
+      }
     }
   }
 
   const buildSweepPreview = async (event: React.FormEvent): Promise<void> => {
     event.preventDefault()
+    if (actionBusyRef.current) return
+    const requestId = ++actionRequestIdRef.current
+    const contextKey = selectedContextRef.current
+    const profileId = activeProfileIdRef.current
+    const secret = sourceSecret
     setActionBusy(true)
     setActionError(null)
     try {
       const result = await window.arxWallet.previewSweep({
         assetId: apiAssetId,
         networkId: apiNetworkId,
-        sourceSecret
+        sourceSecret: secret
       })
-      setSourceSecret('')
+      if (!isActionRequestCurrent(requestId, contextKey, profileId)) {
+        void window.arxWallet.cancelTransaction(result.id)
+        return
+      }
       previewRef.current = result
       setPreview(result)
     } catch (error) {
-      setActionError(getErrorMessage(error))
+      if (isActionRequestCurrent(requestId, contextKey, profileId)) {
+        setActionError(getErrorMessage(error))
+      }
     } finally {
-      setActionBusy(false)
+      setSourceSecret('')
+      if (isActionRequestCurrent(requestId, contextKey, profileId)) {
+        setActionBusy(false)
+      }
     }
   }
 
   const confirmPreview = async (): Promise<void> => {
     const current = previewRef.current
-    if (!current) return
+    if (!current || actionBusyRef.current) return
+    const profileId = activeProfileIdRef.current
     previewRef.current = null
     setActionBusy(true)
     setActionError(null)
     try {
       const result = await window.arxWallet.confirmTransaction(current.id)
+      if (!mountedRef.current || activeProfileIdRef.current !== profileId) return
       if (shouldShowImmediatePending(current.networkId)) {
         dispatch(
           upsertLocalPendingTransaction({
@@ -2126,66 +2472,93 @@ export function WalletDetail({
       triggerToast(`Broadcast ${result.txid.slice(0, 12)}…`)
       queuePreviewRefresh(current)
     } catch (error) {
-      setPreview(null)
-      setActionError(getErrorMessage(error))
-      if (shouldShowImmediatePending(current.networkId)) {
-        queuePreviewRefresh(current)
+      if (mountedRef.current && activeProfileIdRef.current === profileId) {
+        setPreview(null)
+        setActionError(getErrorMessage(error))
+        if (shouldShowImmediatePending(current.networkId)) {
+          queuePreviewRefresh(current)
+        }
       }
     } finally {
-      setActionBusy(false)
+      if (mountedRef.current) {
+        setActionBusy(false)
+      }
     }
   }
 
-  const unlockWallet = async (event: React.FormEvent): Promise<void> => {
-    event.preventDefault()
-    setActionBusy(true)
-    setActionError(null)
-    try {
-      const result = await window.arxWallet.unlockWallet(
-        runtimeStatus?.storageMode === 'password'
-          ? { method: 'password', password: unlockPhrase }
-          : runtimeStatus?.storageMode === 'device'
-            ? { method: 'device' }
-            : { method: 'recovery', recoveryPhrase: unlockPhrase }
-      )
-      dispatch(setRuntimeStatus(result.status))
-      setUnlockPhrase('')
-      const nextAction = afterUnlock
-      setAfterUnlock(null)
-      if (nextAction === 'send') {
-        setWalletAction('send')
-      } else if (nextAction === 'private-key') {
-        setWalletAction('private-key')
-        const exported = await window.arxWallet.exportPrivateKey({
-          assetId: apiAssetId,
-          networkId: apiNetworkId
-        })
-        setRevealedSecret(exported.value)
-      } else if (nextAction === 'evm-pending-action' && pendingEvmAction) {
-        await buildEvmPendingActionPreview(pendingEvmAction)
-      } else if (
-        nextAction === 'zcash-pool-transfer' &&
-        pendingZcashDirection
-      ) {
-        await buildZcashPoolTransferPreview(pendingZcashDirection)
-      } else {
-        closeWalletAction()
+  const handleWalletUnlocked = async (
+    status: WalletRuntimeStatus
+  ): Promise<void> => {
+    if (onRuntimeStatusUpdated) {
+      onRuntimeStatusUpdated(status)
+    } else {
+      dispatch(setRuntimeStatus(status))
+    }
+    const nextAction = afterUnlock
+    setAfterUnlock(null)
+    if (nextAction === 'send') {
+      setWalletAction('send')
+    } else if (nextAction === 'private-key') {
+      setRevealedSecret('')
+      setPrivateKeyCopiedNotice(false)
+      setExportPassword('')
+      setShowExportPassword(false)
+      setActionError(null)
+      setWalletAction('private-key')
+      if (status.storageMode !== 'password') {
+        await exportPrivateKeyNow()
       }
-    } catch (error) {
-      setActionError(getErrorMessage(error))
-    } finally {
-      setActionBusy(false)
+    } else if (nextAction === 'evm-pending-action' && pendingEvmAction) {
+      await buildEvmPendingActionPreview(pendingEvmAction)
+    } else if (
+      nextAction === 'zcash-pool-transfer' &&
+      pendingZcashDirection
+    ) {
+      await buildZcashPoolTransferPreview(pendingZcashDirection)
+    } else {
+      clearActionState()
     }
   }
 
   const copyPublicValue = async (value: string): Promise<boolean> => {
     try {
       await navigator.clipboard.writeText(value)
-      triggerToast('Copied to clipboard')
+      if (mountedRef.current) triggerToast('Copied to clipboard')
       return true
     } catch {
-      triggerToast('Clipboard access failed')
+      if (mountedRef.current) triggerToast('Clipboard access failed')
       return false
+    }
+  }
+
+  const copyPrivateKeyValue = async (secret: string): Promise<void> => {
+    try {
+      await navigator.clipboard.writeText(secret)
+      if (!mountedRef.current) return
+      copiedPrivateKeyRef.current = secret
+      setPrivateKeyCopiedNotice(true)
+      triggerToast('Private key copied — clipboard auto-clears in 30s')
+      if (privateKeyClipboardTimer.current !== null) {
+        window.clearTimeout(privateKeyClipboardTimer.current)
+      }
+      privateKeyClipboardTimer.current = window.setTimeout(() => {
+        privateKeyClipboardTimer.current = null
+        const expected = copiedPrivateKeyRef.current
+        copiedPrivateKeyRef.current = null
+        if (mountedRef.current) setPrivateKeyCopiedNotice(false)
+        if (!expected) return
+        void navigator.clipboard
+          .readText()
+          .then((current) => {
+            if (current === expected) {
+              return navigator.clipboard.writeText('')
+            }
+            return undefined
+          })
+          .catch(() => undefined)
+      }, PRIVATE_KEY_CLIPBOARD_CLEAR_MS)
+    } catch {
+      if (mountedRef.current) triggerToast('Clipboard access failed')
     }
   }
 
@@ -2260,19 +2633,21 @@ export function WalletDetail({
           ? 'Shield ZEC'
           : walletAction === 'unshield'
             ? 'Unshield ZEC'
-        : walletAction === 'unlock'
-          ? 'Unlock wallet'
-          : walletAction === 'private-key'
-            ? `${modalAsset.symbol} private key`
-            : walletAction === 'xpub'
-              ? 'Bitcoin xPub'
-              : walletAction === 'sweep'
-                ? `Move ${modalAsset.symbol} funds`
-                : walletAction === 'speed-up'
-                  ? 'Speed up transaction'
-                  : walletAction === 'cancel-transaction'
-                    ? 'Cancel transaction'
-                : ''
+            : walletAction === 'private-key'
+              ? `${modalAsset.symbol} private key`
+              : walletAction === 'xpub'
+                ? 'Bitcoin xPub'
+                : walletAction === 'sweep'
+                  ? `Move ${modalAsset.symbol} funds`
+                  : walletAction === 'speed-up'
+                    ? 'Speed up transaction'
+                    : walletAction === 'cancel-transaction'
+                      ? 'Cancel transaction'
+                      : walletAction === 'confirm-delete'
+                        ? pendingDeleteCustom?.kind === 'chain'
+                          ? `Delete ${pendingDeleteCustom.label}`
+                          : `Delete ${pendingDeleteCustom?.label ?? modalAsset.symbol}`
+                        : ''
 
   const networkStyle = {
     '--network-color': networkColors[network.id] ?? asset.accent
@@ -2308,7 +2683,7 @@ export function WalletDetail({
                   <OverflowOption
                     type="button"
                     role="menuitem"
-                    data-danger={item === 'Delete coin'}
+                    data-danger={item === 'Delete coin' || item === 'Delete chain'}
                     onClick={() => runMenuAction(item)}
                   >
                     {item}
@@ -2501,7 +2876,7 @@ export function WalletDetail({
                 <TransactionRow
                   key={transaction.id}
                   data-wallet-transaction-id={txid}
-                  style={{ animationDelay: `${index * 45}ms` }}
+                  style={{ animationDelay: `${Math.min(index, 8) * 45}ms` }}
                 >
                   <DirectionIcon data-direction={transaction.direction}>
                     {received ? (
@@ -2609,7 +2984,17 @@ export function WalletDetail({
         </Toast>
       )}
 
-      {walletAction && (
+      {walletAction === 'unlock' && (
+        <UnlockWalletModal
+          status={runtimeStatus}
+          titleId="wallet-action-modal-title"
+          onUnlocked={handleWalletUnlocked}
+          onClose={closeWalletAction}
+          onBusyChange={setActionBusy}
+        />
+      )}
+
+      {walletAction && walletAction !== 'unlock' && (
         <ModalBackdrop
           role="presentation"
           onPointerDown={(event) => {
@@ -2626,13 +3011,7 @@ export function WalletDetail({
           >
             <ModalHeader>
               <ModalTitleGroup>
-                {walletAction === 'unlock' ? (
-                  <ModalLockIcon>
-                    <LockKeyhole size={18} strokeWidth={1.8} />
-                  </ModalLockIcon>
-                ) : (
-                  <AssetIcon assetId={modalAsset.id} size={40} symbol={modalAsset.symbol} accent={modalAsset.accent} logoDataUrl={modalAsset.custom?.logoDataUrl} brandIcon={modalAsset.custom?.metadata.displayBrand === 'gram' ? 'gram' : undefined} />
-                )}
+                <AssetIcon assetId={modalAsset.id} size={40} symbol={modalAsset.symbol} accent={modalAsset.accent} logoDataUrl={modalAsset.custom?.logoDataUrl} brandIcon={modalAsset.custom?.metadata.displayBrand === 'gram' ? 'gram' : undefined} />
                 <ModalTitle>
                   <strong id="wallet-action-modal-title">{actionTitle}</strong>
                   <span>{modalNetwork.name}</span>
@@ -2674,47 +3053,36 @@ export function WalletDetail({
               </>
             )}
 
-            {walletAction === 'unlock' && (
-              <ModalForm onSubmit={(event) => void unlockWallet(event)}>
+            {walletAction === 'confirm-delete' && pendingDeleteCustom && (
+              <>
                 <ModalMessage>
-                  {runtimeStatus?.storageMode === 'password'
-                    ? 'Enter the wallet password to enable signing.'
-                    : runtimeStatus?.storageMode === 'device'
-                      ? 'Retry Windows automatic wallet unlock.'
-                      : 'Enter the matching recovery phrase once to migrate this older ARX wallet into encrypted local storage.'}
+                  {pendingDeleteCustom.kind === 'chain'
+                    ? `Remove custom chain ${pendingDeleteCustom.label} and its custom tokens from this wallet profile? Funds remain on-chain and can be re-added later.`
+                    : `Remove custom token ${pendingDeleteCustom.label} from this wallet profile? Funds remain on-chain and can be re-added later.`}
                 </ModalMessage>
-                {runtimeStatus?.storageMode !== 'device' && (
-                  <Field>
-                    {runtimeStatus?.storageMode === 'password'
-                      ? 'Password'
-                      : 'Recovery phrase'}
-                    <SecretInput
-                      value={unlockPhrase}
-                      spellCheck={false}
-                      autoCapitalize="none"
-                      autoCorrect="off"
-                      placeholder={
-                        runtimeStatus?.storageMode === 'password'
-                          ? 'Enter wallet password'
-                          : 'Enter recovery phrase'
-                      }
-                      onChange={(event) => setUnlockPhrase(event.target.value)}
-                    />
-                  </Field>
-                )}
                 {actionError && <ErrorBox role="alert">{actionError}</ErrorBox>}
-                <ModalButton
-                  type="submit"
-                  data-primary="true"
-                  disabled={
-                    actionBusy ||
-                    (runtimeStatus?.storageMode !== 'device' &&
-                      unlockPhrase.length === 0)
-                  }
-                >
-                  {actionBusy ? 'Unlocking…' : 'Unlock wallet'}
-                </ModalButton>
-              </ModalForm>
+                <ModalActions>
+                  <ModalButton
+                    type="button"
+                    disabled={actionBusy}
+                    onClick={closeWalletAction}
+                  >
+                    Cancel
+                  </ModalButton>
+                  <ModalButton
+                    type="button"
+                    data-danger="true"
+                    disabled={actionBusy}
+                    onClick={() => void confirmDeleteCustomAsset()}
+                  >
+                    {actionBusy
+                      ? 'Removing…'
+                      : pendingDeleteCustom.kind === 'chain'
+                        ? 'Delete chain'
+                        : 'Delete coin'}
+                  </ModalButton>
+                </ModalActions>
+              </>
             )}
 
             {(walletAction === 'send' || walletAction === 'sweep') && !preview && (
@@ -2818,14 +3186,25 @@ export function WalletDetail({
                             type="button"
                             data-wallet-send-max="true"
                             aria-pressed={sendMax}
+                            disabled={
+                              actionBusy ||
+                              !Number.isFinite(network.balance) ||
+                              network.balance <= 0
+                            }
                             title={
                               isNativeEvmAsset
                                 ? 'Use the live balance minus the reviewed maximum network fee'
                                 : 'Use the full live token balance; network gas is paid separately'
                             }
                             onClick={() => {
+                              if (
+                                !Number.isFinite(network.balance) ||
+                                network.balance <= 0
+                              ) {
+                                return
+                              }
                               setSendMax(true)
-                              setAmount(String(network.balance || 0))
+                              setAmount(formatPlainDecimal(network.balance))
                               setActionError(null)
                             }}
                           >
@@ -2963,8 +3342,8 @@ export function WalletDetail({
                   )}
                 </Preview>
                 <WarningList>
-                  {preview.warnings.map((warning) => (
-                    <Warning key={warning}>
+                  {preview.warnings.map((warning, index) => (
+                    <Warning key={`${index}:${warning}`}>
                       <AlertTriangle size={14} strokeWidth={1.8} />
                       {warning}
                     </Warning>
@@ -2996,7 +3375,66 @@ export function WalletDetail({
 
             {(walletAction === 'private-key' || walletAction === 'xpub') && (
               <>
-                {actionBusy && <ModalMessage>Deriving account material…</ModalMessage>}
+                {walletAction === 'private-key' &&
+                  runtimeStatus?.storageMode === 'password' &&
+                  !revealedSecret && (
+                    <ModalForm
+                      onSubmit={(event) =>
+                        void submitPrivateKeyExportPassword(event)
+                      }
+                    >
+                      <ModalMessage>
+                        Enter your wallet password to reveal this account’s private key.
+                      </ModalMessage>
+                      <Field>
+                        Password
+                        <PasswordFieldWrap>
+                          <PasswordTextInput
+                            type={showExportPassword ? 'text' : 'password'}
+                            value={exportPassword}
+                            autoFocus
+                            autoComplete="current-password"
+                            disabled={actionBusy}
+                            placeholder="Enter wallet password"
+                            onChange={(event) =>
+                              setExportPassword(event.target.value)
+                            }
+                          />
+                          <PasswordRevealButton
+                            type="button"
+                            aria-label={
+                              showExportPassword
+                                ? 'Hide password'
+                                : 'Show password'
+                            }
+                            onClick={() =>
+                              setShowExportPassword((visible) => !visible)
+                            }
+                          >
+                            {showExportPassword ? (
+                              <EyeOff size={16} strokeWidth={1.7} />
+                            ) : (
+                              <Eye size={16} strokeWidth={1.7} />
+                            )}
+                          </PasswordRevealButton>
+                        </PasswordFieldWrap>
+                      </Field>
+                      {actionError && <ErrorBox role="alert">{actionError}</ErrorBox>}
+                      <ModalButton
+                        type="submit"
+                        data-primary="true"
+                        disabled={actionBusy || exportPassword.length === 0}
+                      >
+                        {actionBusy ? 'Deriving…' : 'Reveal private key'}
+                      </ModalButton>
+                    </ModalForm>
+                  )}
+                {actionBusy &&
+                  !(
+                    walletAction === 'private-key' &&
+                    runtimeStatus?.storageMode === 'password' &&
+                    !revealedSecret
+                  ) && <ModalMessage>Deriving account material…</ModalMessage>}
                 {revealedSecret && (
                   <>
                     <WarningList>
@@ -3016,11 +3454,20 @@ export function WalletDetail({
                       <CopyButton
                         type="button"
                         aria-label={`Copy ${walletAction === 'xpub' ? 'xPub' : 'private key'}`}
-                        onClick={() => void copyPublicValue(revealedSecret)}
+                        onClick={() =>
+                          walletAction === 'private-key'
+                            ? void copyPrivateKeyValue(revealedSecret)
+                            : void copyPublicValue(revealedSecret)
+                        }
                       >
                         <Copy size={15} strokeWidth={1.8} />
                       </CopyButton>
                     </AddressBox>
+                    {walletAction === 'private-key' && privateKeyCopiedNotice && (
+                      <ClipboardNotice role="status">
+                        Copied to clipboard. Clipboard will automatically clear in 30 seconds if unchanged.
+                      </ClipboardNotice>
+                    )}
                   </>
                 )}
               </>
@@ -3028,8 +3475,10 @@ export function WalletDetail({
 
             {actionError &&
               (walletAction === 'receive' ||
-                walletAction === 'private-key' ||
-                walletAction === 'xpub') && (
+                walletAction === 'xpub' ||
+                (walletAction === 'private-key' &&
+                  (runtimeStatus?.storageMode !== 'password' ||
+                    Boolean(revealedSecret)))) && (
               <ErrorBox role="alert">{actionError}</ErrorBox>
             )}
           </Modal>

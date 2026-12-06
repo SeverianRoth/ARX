@@ -1020,9 +1020,9 @@ async function initialize(request: RailgunWorkerInitializeRequest): Promise<void
   const keys = deriveRailgunKeys(entropy, request.profileId)
   let mnemonic: string | undefined
   let localContext: WorkerContext | undefined
+  let engineStarted = false
+  let loadedWalletId: string | undefined
   try {
-    mnemonic = anonymousRailgunMnemonic(entropy)
-    entropy.fill(0)
     await mkdir(railgunDirectory, { recursive: true, mode: 0o700 })
     const databaseDirectory = join(railgunDirectory, 'engine-db')
     const artifactsDirectory = join(railgunDirectory, 'artifacts')
@@ -1043,6 +1043,10 @@ async function initialize(request: RailgunWorkerInitializeRequest): Promise<void
     const parsedState = storedState
       ? parseAnonymousRailgunWalletState(storedState, request.profileId)
       : undefined
+    if (!parsedState || !databaseWasPresent) {
+      mnemonic = anonymousRailgunMnemonic(entropy)
+    }
+    entropy.fill(0)
 
     const database = leveldown(databaseDirectory)
     const artifactStore = createPersistentRailgunArtifactStore(
@@ -1060,16 +1064,18 @@ async function initialize(request: RailgunWorkerInitializeRequest): Promise<void
       undefined,
       false
     )
+    engineStarted = true
     sdk.getProver().setSnarkJSGroth16(snarkjs.groth16)
 
     let walletInfo: RailgunWalletInfoLike
     if (!parsedState) {
       walletInfo = await sdk.createRailgunWallet(
         keys.databaseEncryptionKey,
-        mnemonic,
+        mnemonic!,
         { [shared.NetworkName.Ethereum]: RAILGUN_ETHEREUM_DEPLOYMENT_BLOCK },
         0
       )
+      loadedWalletId = walletInfo.id
       const createdState: AnonymousRailgunWalletState = {
         version: 1,
         profileId: request.profileId,
@@ -1093,13 +1099,15 @@ async function initialize(request: RailgunWorkerInitializeRequest): Promise<void
         parsedState.walletId,
         false
       )
+      loadedWalletId = walletInfo.id
     } else {
       walletInfo = await sdk.createRailgunWallet(
         keys.databaseEncryptionKey,
-        mnemonic,
+        mnemonic!,
         parsedState.creationBlockNumbers,
         0
       )
+      loadedWalletId = walletInfo.id
     }
     if (
       parsedState &&
@@ -1229,10 +1237,24 @@ async function initialize(request: RailgunWorkerInitializeRequest): Promise<void
     updateReadyPhase()
   } catch (error) {
     entropy.fill(0)
-    if (context || localContext) await stop().catch(() => undefined)
-    else {
-      keys.wipe()
-      wakuConfiguration.agent.destroy()
+    if (context || localContext) {
+      await stop().catch(() => undefined)
+    } else {
+      if (loadedWalletId) {
+        try {
+          sdk.unloadWalletByID(loadedWalletId)
+        } catch {
+          // Best-effort wallet unload before stopping the engine.
+        }
+      }
+      if (engineStarted) {
+        await sdk.stopRailgunEngine().catch(() => undefined)
+      }
+      try {
+        wakuConfiguration.agent.destroy()
+      } finally {
+        keys.wipe()
+      }
     }
     updateStatus({
       phase: 'error',
@@ -1681,6 +1703,70 @@ function railgunBroadcasterQuote(
   }
 }
 
+async function resolveBroadcasterAndEstimate<
+  T extends { readonly broadcasterFee: { readonly amount: bigint } }
+>(
+  active: WorkerContext,
+  options: {
+    readonly isUnshield: boolean
+    readonly allowsWethFeeFallback: boolean
+    readonly estimate: (broadcaster: RailgunBroadcasterQuote) => Promise<T>
+  }
+): Promise<{
+  readonly broadcaster: RailgunBroadcasterQuote
+  readonly estimated: T
+}> {
+  const attempts: Array<
+    readonly [
+      RailgunBroadcasterFeeTokenAddress | undefined,
+      RailgunBroadcasterFeeTokenAddress | undefined
+    ]
+  > = []
+  let spendableUsdt = 0n
+  if (options.allowsWethFeeFallback) {
+    spendableUsdt = await spendablePrivateBalance(
+      active,
+      RAILGUN_ETHEREUM_USDT_ADDRESS
+    )
+    if (spendableUsdt > 0n) {
+      attempts.push([
+        RAILGUN_ETHEREUM_USDT_ADDRESS,
+        RAILGUN_ETHEREUM_WETH_ADDRESS
+      ])
+      attempts.push([RAILGUN_ETHEREUM_WETH_ADDRESS, undefined])
+    } else {
+      attempts.push([RAILGUN_ETHEREUM_WETH_ADDRESS, undefined])
+    }
+  } else {
+    attempts.push([undefined, undefined])
+  }
+  for (let index = 0; index < attempts.length; index += 1) {
+    const [primary, fallback] = attempts[index]
+    const broadcaster = await currentBroadcaster(
+      active,
+      options.isUnshield,
+      primary,
+      fallback
+    )
+    const canFallbackToWeth =
+      index + 1 < attempts.length &&
+      broadcaster.tokenAddress.toLowerCase() ===
+        RAILGUN_ETHEREUM_USDT_ADDRESS.toLowerCase()
+    if (!canFallbackToWeth) {
+      return { broadcaster, estimated: await options.estimate(broadcaster) }
+    }
+    try {
+      const estimated = await options.estimate(broadcaster)
+      if (estimated.broadcasterFee.amount <= spendableUsdt) {
+        return { broadcaster, estimated }
+      }
+    } catch {
+      // Fall back to a WETH-denominated broadcaster fee quote on the next pass.
+    }
+  }
+  throw new Error('No approved RAILGUN broadcaster quote is available')
+}
+
 async function currentBroadcaster(
   active: WorkerContext,
   useRelayAdapt: boolean,
@@ -1828,6 +1914,7 @@ function assertFreshBroadcaster(
     quote.tokenAddress.toLowerCase() !==
       expectedFeeTokenAddress.toLowerCase() ||
     quote.useRelayAdapt !== useRelayAdapt ||
+    !Number.isFinite(quote.expiration) ||
     quote.expiration < Date.now() + minimumRemainingMs ||
     BigInt(quote.feePerUnitGas) <= 0n ||
     (useRelayAdapt &&
@@ -1836,6 +1923,20 @@ function assertFreshBroadcaster(
   ) {
     throw new Error('Reviewed RAILGUN broadcaster quote expired or changed')
   }
+}
+
+async function spendablePrivateBalance(
+  active: WorkerContext,
+  tokenAddress: RailgunBroadcasterFeeTokenAddress
+): Promise<bigint> {
+  const wallet = active.sdk.fullWalletForID(active.walletId)
+  const balance = await wallet.getBalanceERC20(
+    active.shared.TXIDVersion.V2_PoseidonMerkle,
+    active.chain,
+    tokenAddress,
+    [active.engine.WalletBalanceBucket.Spendable]
+  )
+  return balance ?? 0n
 }
 
 function refreshedBroadcasterForSend(
@@ -1958,48 +2059,72 @@ async function estimatePrivateSwap(
   const minGasLimit = request.minGasLimit
     ? positiveAtomic(request.minGasLimit, 'Private swap minimum gas limit')
     : undefined
-  let broadcaster = request.reviewedBroadcaster
-  if (broadcaster) {
-    assertFreshBroadcaster(
-      broadcaster,
-      true,
-      RAILGUN_ETHEREUM_USDT_ADDRESS
-    )
-  } else {
-    broadcaster = await currentBroadcaster(active, true)
-  }
+  const allowsWethFeeFallback = direction === 'weth-to-usdt'
   const shieldRecipients = outputMode === 'public-native'
     ? []
     : [{
         tokenAddress: outputToken,
         recipientAddress: active.railgunAddress
       }]
-  const estimated = await active.sdk.gasEstimateForUnprovenCrossContractCalls(
-    active.shared.TXIDVersion.V2_PoseidonMerkle,
-    active.shared.NetworkName.Ethereum,
-    active.walletId,
-    active.keys.databaseEncryptionKey,
-    [{
-      tokenAddress: inputToken,
-      amount: BigInt(amounts.grossInputAmountAtomic ?? amounts.grossUsdtAmountAtomic)
-    }],
-    [],
-    shieldRecipients,
-    [],
-    calls,
-    privateGasDetails(gasPrice, 0n),
-    feeTokenDetails(broadcaster),
-    false,
-    minGasLimit
-  )
-  if (estimated.gasEstimate <= 0n) {
-    throw new Error('RAILGUN returned an invalid private swap gas estimate')
+  const unshieldInputs = [{
+    tokenAddress: inputToken,
+    amount: BigInt(amounts.grossInputAmountAtomic ?? amounts.grossUsdtAmountAtomic)
+  }]
+  const estimateForBroadcaster = async (
+    candidate: RailgunBroadcasterQuote
+  ): Promise<{
+    readonly gasEstimate: bigint
+    readonly broadcasterFee: { readonly tokenAddress: string; readonly amount: bigint }
+  }> => {
+    const estimated = await active.sdk.gasEstimateForUnprovenCrossContractCalls(
+      active.shared.TXIDVersion.V2_PoseidonMerkle,
+      active.shared.NetworkName.Ethereum,
+      active.walletId,
+      active.keys.databaseEncryptionKey,
+      unshieldInputs,
+      [],
+      shieldRecipients,
+      [],
+      calls,
+      privateGasDetails(gasPrice, 0n),
+      feeTokenDetails(candidate),
+      false,
+      minGasLimit
+    )
+    if (estimated.gasEstimate <= 0n) {
+      throw new Error('RAILGUN returned an invalid private swap gas estimate')
+    }
+    const broadcasterFee = active.sdk.calculateBroadcasterFeeERC20Amount(
+      feeTokenDetails(candidate),
+      privateGasDetails(gasPrice, estimated.gasEstimate)
+    )
+    return { gasEstimate: estimated.gasEstimate, broadcasterFee }
   }
-  const gasDetails = privateGasDetails(gasPrice, estimated.gasEstimate)
-  const broadcasterFee = active.sdk.calculateBroadcasterFeeERC20Amount(
-    feeTokenDetails(broadcaster),
-    gasDetails
-  )
+
+  let broadcaster = request.reviewedBroadcaster
+  let estimatedResult: {
+    readonly gasEstimate: bigint
+    readonly broadcasterFee: { readonly tokenAddress: string; readonly amount: bigint }
+  }
+  if (broadcaster) {
+    assertFreshBroadcaster(
+      broadcaster,
+      true,
+      allowsWethFeeFallback
+        ? supportedBroadcasterFeeTokenAddress(broadcaster.tokenAddress)
+        : RAILGUN_ETHEREUM_USDT_ADDRESS
+    )
+    estimatedResult = await estimateForBroadcaster(broadcaster)
+  } else {
+    const resolved = await resolveBroadcasterAndEstimate(active, {
+      isUnshield: true,
+      allowsWethFeeFallback,
+      estimate: estimateForBroadcaster
+    })
+    broadcaster = resolved.broadcaster
+    estimatedResult = resolved.estimated
+  }
+  const { gasEstimate, broadcasterFee } = estimatedResult
   const network = active.shared.NetworkName.Ethereum
   const shieldFee = outputMode === 'public-native'
     ? 0n
@@ -2009,7 +2134,7 @@ async function estimatePrivateSwap(
     : active.cookbook.getShieldedAmountAfterFee(network, minimumWeth)
   if (
     broadcasterFee.tokenAddress.toLowerCase() !==
-      RAILGUN_ETHEREUM_USDT_ADDRESS.toLowerCase() ||
+      broadcaster.tokenAddress.toLowerCase() ||
     broadcasterFee.amount <= 0n ||
     (outputMode === 'private' && shieldFee <= 0n) ||
     (outputMode === 'private' && minimumPrivateWeth + shieldFee !== minimumWeth) ||
@@ -2044,7 +2169,7 @@ async function estimatePrivateSwap(
     minimumWethBeforeShieldAtomic: minimumWeth.toString(),
     minimumPrivateWethAtomic: minimumPrivateWeth.toString(),
     shieldFeeWethAtomic: shieldFee.toString(),
-    gasEstimate: estimated.gasEstimate.toString(),
+    gasEstimate: gasEstimate.toString(),
     gasPrice: gasPrice.toString(),
     broadcasterFeeUsdtAtomic: broadcasterFee.amount.toString(),
     overallBatchMinGasPrice: gasPrice.toString(),
@@ -2097,7 +2222,9 @@ function assertPrivateSwapEstimate(
   assertFreshBroadcaster(
     estimate.broadcaster,
     true,
-    RAILGUN_ETHEREUM_USDT_ADDRESS
+    direction === 'weth-to-usdt'
+      ? supportedBroadcasterFeeTokenAddress(estimate.broadcaster.tokenAddress)
+      : RAILGUN_ETHEREUM_USDT_ADDRESS
   )
   const calculatedFee = active.sdk.calculateBroadcasterFeeERC20Amount(
     feeTokenDetails(estimate.broadcaster),
@@ -2106,7 +2233,11 @@ function assertPrivateSwapEstimate(
       positiveAtomic(estimate.gasEstimate, 'Private swap gas estimate')
     )
   )
-  if (calculatedFee.amount.toString() !== estimate.broadcasterFeeUsdtAtomic) {
+  if (
+    calculatedFee.tokenAddress.toLowerCase() !==
+      estimate.broadcaster.tokenAddress.toLowerCase() ||
+    calculatedFee.amount.toString() !== estimate.broadcasterFeeUsdtAtomic
+  ) {
     throw new Error('Private swap broadcaster fee differs from review')
   }
   return estimate
@@ -2308,7 +2439,7 @@ async function preparePrivateSwap(
         recipientAddress: active.railgunAddress
       }]
   const broadcasterFeeRecipient = {
-    tokenAddress: RAILGUN_ETHEREUM_USDT_ADDRESS,
+    tokenAddress: estimate.broadcaster.tokenAddress,
     amount: BigInt(estimate.broadcasterFeeUsdtAtomic),
     recipientAddress: estimate.broadcaster.railgunAddress
   }
@@ -2402,6 +2533,7 @@ async function selectedNullifiersForTransfer(
       readonly recipientAddress: string
     }
     readonly broadcasterFee: bigint
+    readonly broadcasterFeeTokenAddress: RailgunBroadcasterFeeTokenAddress
     readonly overallBatchMinGasPrice: bigint
   }
 ): Promise<readonly string[]> {
@@ -2416,7 +2548,7 @@ async function selectedNullifiersForTransfer(
     [input.recipient],
     [],
     {
-      tokenAddress: RAILGUN_ETHEREUM_USDT_ADDRESS,
+      tokenAddress: input.broadcasterFeeTokenAddress,
       amount: input.broadcasterFee
     },
     false,
@@ -2444,29 +2576,45 @@ async function estimatePrivateTransfer(
     request.amountAtomic ?? request.amountUsdtAtomic ?? ''
   )
   const gasPrice = positiveGasPrice(request.gasPrice)
-  const broadcaster = await currentBroadcaster(active, false)
-  const estimated = await active.sdk.gasEstimateForUnprovenTransfer(
-    active.shared.TXIDVersion.V2_PoseidonMerkle,
-    active.shared.NetworkName.Ethereum,
-    active.walletId,
-    active.keys.databaseEncryptionKey,
-    undefined,
-    [recipient],
-    [],
-    privateGasDetails(gasPrice, 0n),
-    feeTokenDetails(broadcaster),
-    false
-  )
-  if (estimated.gasEstimate <= 0n) {
-    throw new Error('RAILGUN returned an invalid private transfer gas estimate')
+  const estimateForBroadcaster = async (
+    candidate: RailgunBroadcasterQuote
+  ): Promise<{
+    readonly gasEstimate: bigint
+    readonly broadcasterFee: { readonly tokenAddress: string; readonly amount: bigint }
+  }> => {
+    const estimated = await active.sdk.gasEstimateForUnprovenTransfer(
+      active.shared.TXIDVersion.V2_PoseidonMerkle,
+      active.shared.NetworkName.Ethereum,
+      active.walletId,
+      active.keys.databaseEncryptionKey,
+      undefined,
+      [recipient],
+      [],
+      privateGasDetails(gasPrice, 0n),
+      feeTokenDetails(candidate),
+      false
+    )
+    if (estimated.gasEstimate <= 0n) {
+      throw new Error('RAILGUN returned an invalid private transfer gas estimate')
+    }
+    const broadcasterFee = active.sdk.calculateBroadcasterFeeERC20Amount(
+      feeTokenDetails(candidate),
+      privateGasDetails(gasPrice, estimated.gasEstimate)
+    )
+    return { gasEstimate: estimated.gasEstimate, broadcasterFee }
   }
-  const broadcasterFee = active.sdk.calculateBroadcasterFeeERC20Amount(
-    feeTokenDetails(broadcaster),
-    privateGasDetails(gasPrice, estimated.gasEstimate)
-  )
+
+  const resolved = await resolveBroadcasterAndEstimate(active, {
+    isUnshield: false,
+    allowsWethFeeFallback: asset === '0zk-weth',
+    estimate: estimateForBroadcaster
+  })
+  const broadcaster = resolved.broadcaster
+  const estimatedResult = resolved.estimated
+  const { gasEstimate, broadcasterFee } = estimatedResult
   if (
     broadcasterFee.tokenAddress.toLowerCase() !==
-      RAILGUN_ETHEREUM_USDT_ADDRESS.toLowerCase() ||
+      broadcaster.tokenAddress.toLowerCase() ||
     broadcasterFee.amount <= 0n
   ) {
     throw new Error('RAILGUN returned an invalid private transfer broadcaster fee')
@@ -2474,6 +2622,7 @@ async function estimatePrivateTransfer(
   const selectedNullifiers = await selectedNullifiersForTransfer(active, {
     recipient,
     broadcasterFee: broadcasterFee.amount,
+    broadcasterFeeTokenAddress: broadcaster.tokenAddress,
     overallBatchMinGasPrice: gasPrice
   })
   return {
@@ -2485,7 +2634,7 @@ async function estimatePrivateTransfer(
       | typeof RAILGUN_ETHEREUM_WETH_ADDRESS,
     amountAtomic: recipient.amount.toString(),
     amountUsdtAtomic: recipient.amount.toString(),
-    gasEstimate: estimated.gasEstimate.toString(),
+    gasEstimate: gasEstimate.toString(),
     gasPrice: gasPrice.toString(),
     broadcasterFeeUsdtAtomic: broadcasterFee.amount.toString(),
     overallBatchMinGasPrice: gasPrice.toString(),
@@ -2534,7 +2683,9 @@ function assertPrivateTransferEstimate(
   assertFreshBroadcaster(
     estimate.broadcaster,
     false,
-    RAILGUN_ETHEREUM_USDT_ADDRESS
+    asset === '0zk-weth'
+      ? supportedBroadcasterFeeTokenAddress(estimate.broadcaster.tokenAddress)
+      : RAILGUN_ETHEREUM_USDT_ADDRESS
   )
   const fee = active.sdk.calculateBroadcasterFeeERC20Amount(
     feeTokenDetails(estimate.broadcaster),
@@ -2543,7 +2694,11 @@ function assertPrivateTransferEstimate(
       positiveAtomic(estimate.gasEstimate, 'Private transfer gas estimate')
     )
   )
-  if (fee.amount.toString() !== estimate.broadcasterFeeUsdtAtomic) {
+  if (
+    fee.tokenAddress.toLowerCase() !==
+      estimate.broadcaster.tokenAddress.toLowerCase() ||
+    fee.amount.toString() !== estimate.broadcasterFeeUsdtAtomic
+  ) {
     throw new Error('Private transfer broadcaster fee differs from review')
   }
   return { estimate, recipient }
@@ -2558,6 +2713,7 @@ async function preparePrivateTransfer(
   const selected = await selectedNullifiersForTransfer(active, {
     recipient,
     broadcasterFee: BigInt(estimate.broadcasterFeeUsdtAtomic),
+    broadcasterFeeTokenAddress: estimate.broadcaster.tokenAddress,
     overallBatchMinGasPrice: BigInt(estimate.overallBatchMinGasPrice)
   })
   if (
@@ -2570,7 +2726,7 @@ async function preparePrivateTransfer(
     throw new Error('RAILGUN selected notes changed after private transfer review')
   }
   const broadcasterFeeRecipient = {
-    tokenAddress: RAILGUN_ETHEREUM_USDT_ADDRESS,
+    tokenAddress: estimate.broadcaster.tokenAddress,
     amount: BigInt(estimate.broadcasterFeeUsdtAtomic),
     recipientAddress: estimate.broadcaster.railgunAddress
   }
@@ -3019,13 +3175,15 @@ async function broadcastPrivateTransaction(
     )
   }
   assertOperationId(prepared.operationId)
-  const unshieldAllowsAlternateFeeToken =
+  const allowsAlternateFeeToken =
     prepared.operationKind === 'usdt' ||
-    prepared.operationKind === 'weth-to-native-eth'
+    prepared.operationKind === 'weth-to-native-eth' ||
+    prepared.operationKind === 'private-weth-to-usdt' ||
+    prepared.operationKind === 'private-weth-transfer'
   assertFreshBroadcaster(
     prepared.broadcaster,
     prepared.useRelayAdapt,
-    unshieldAllowsAlternateFeeToken
+    allowsAlternateFeeToken
       ? supportedBroadcasterFeeTokenAddress(prepared.broadcaster.tokenAddress)
       : RAILGUN_ETHEREUM_USDT_ADDRESS,
     RAILGUN_BROADCASTER_SEND_MINIMUM_TTL_MS
@@ -3105,19 +3263,29 @@ async function stop(): Promise<void> {
     emitStatus(status)
     return
   }
-  await active.broadcasterLifecycle.deactivate().catch(() => undefined)
-  active.wakuStarted = false
-  if (active.providerLoaded) {
-    await active.sdk
-      .unloadProvider(active.shared.NetworkName.Ethereum)
-      .catch(() => undefined)
+  try {
+    await active.broadcasterLifecycle.deactivate().catch(() => undefined)
+    active.wakuStarted = false
+    if (active.providerLoaded) {
+      await active.sdk
+        .unloadProvider(active.shared.NetworkName.Ethereum)
+        .catch(() => undefined)
+    }
+    try {
+      active.sdk.unloadWalletByID(active.walletId)
+    } catch {
+      // Continue shutdown so the engine, Waku agent, and derived keys are always released.
+    }
+    if (active.engineStarted) {
+      await active.sdk.stopRailgunEngine().catch(() => undefined)
+    }
+  } finally {
+    try {
+      active.wakuAgent.destroy()
+    } finally {
+      active.keys.wipe()
+    }
   }
-  active.sdk.unloadWalletByID(active.walletId)
-  if (active.engineStarted) {
-    await active.sdk.stopRailgunEngine().catch(() => undefined)
-  }
-  active.wakuAgent.destroy()
-  active.keys.wipe()
   status = emptyAnonymousRailgunStatus()
   emitStatus(status)
 }

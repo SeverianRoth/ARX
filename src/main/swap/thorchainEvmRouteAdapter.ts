@@ -37,6 +37,12 @@ import {
 import type { CrossChainRouteAdapter } from './crossChainRouteCoordinator'
 import { getDirectEvmSwapRuntime } from './directEvmSwapServices'
 import {
+  erc20SourceBalanceCheck,
+  recoverEvmCrossChainSourceOperation,
+  reviewedCrossChainGasFeeCapAtomic,
+  runEvmCrossChainExclusiveWithProviders
+} from './evmCrossChainGuard'
+import {
   expectedEvmGasPrice,
   maximumEvmGasPrice
 } from './evmGasPricing'
@@ -217,6 +223,7 @@ export class ThorchainEvmRouteAdapter implements CrossChainRouteAdapter {
   readonly supportedNetworkPairs?: ReadonlySet<string>
   readonly #transport: NetworkTransport
   readonly #store: PublicStateStore
+  readonly #evmTransactions: EvmTransactionCoordinator
   readonly #runtime: ThresholdEvmRuntime
   readonly #settlement: ThorchainSettlementTracker
   readonly #configuration: ThresholdEvmRouteConfiguration
@@ -226,13 +233,14 @@ export class ThorchainEvmRouteAdapter implements CrossChainRouteAdapter {
   constructor(
     transport: NetworkTransport,
     store: PublicStateStore,
-    _evmTransactions: EvmTransactionCoordinator,
+    evmTransactions: EvmTransactionCoordinator,
     runtime: ThorchainRuntime | ThresholdEvmRuntime,
     walletAccess = new SwapWalletAccess(),
     configuration?: ThresholdEvmRouteConfiguration
   ) {
     this.#transport = transport
     this.#store = store
+    this.#evmTransactions = evmTransactions
     const thorRuntime = runtime as ThorchainRuntime
     const resolvedConfiguration =
       configuration ??
@@ -607,9 +615,22 @@ export class ThorchainEvmRouteAdapter implements CrossChainRouteAdapter {
       }
       const runtime = getDirectEvmSwapRuntime(underlying.networkId)
       let durable = false
-      return this.#withExecutionProviders(
+      const reviewedMaxGasFeeAtomic = reviewedCrossChainGasFeeCapAtomic(
+        internal.publicQuote
+      )
+      const tokenBalanceCheck = erc20SourceBalanceCheck({
+        isNative: internal.sourceAsset.native,
+        tokenAddress: internal.sourceAsset.tokenAddress,
+        requiredAmount: internal.amountInAtomic,
+        tokenSymbol: internal.sourceAsset.symbol
+      })
+      const next = await runEvmCrossChainExclusiveWithProviders({
+        evmTransactions: this.#evmTransactions,
         runtime,
-        async (publicProvider, privateProvider) => {
+        transport: this.#transport,
+        owner: signer.address,
+        shouldRetry: () => !durable,
+        operation: async (publicProvider, privateProvider) => {
           await this.#validateLiveRouter(internal, publicProvider)
           validateThorchainEvmTransaction({
             intent: internal.intent,
@@ -644,7 +665,11 @@ export class ThorchainEvmRouteAdapter implements CrossChainRouteAdapter {
             authorizations: authorization.intents,
             sourceTransaction: internal.sourceTransaction,
             sourceGasLimit: internal.sourceGasLimit,
-            sourceExpiresAt: internal.publicQuote.expiresAt
+            sourceExpiresAt: internal.publicQuote.expiresAt,
+            ...(tokenBalanceCheck ? { tokenBalanceCheck } : {}),
+            ...(reviewedMaxGasFeeAtomic !== undefined
+              ? { reviewedMaxGasFeeAtomic }
+              : {})
           })
           const now = new Date().toISOString()
           const operation: UnifiedCrossChainSwapOperation = {
@@ -694,7 +719,7 @@ export class ThorchainEvmRouteAdapter implements CrossChainRouteAdapter {
             runtime,
             publicProvider,
             privateProvider,
-            persist: (next) => this.#settlement.persist(next),
+            persist: (nextOp) => this.#settlement.persist(nextOp),
             validateSource: (transaction) =>
               this.#validatePersistedSource(
                 transaction,
@@ -702,7 +727,7 @@ export class ThorchainEvmRouteAdapter implements CrossChainRouteAdapter {
                 internal.sourceAsset
               )
           })
-          const next =
+          const settled =
             submitted.status === 'source-confirmed'
               ? ({
                   ...submitted,
@@ -712,64 +737,63 @@ export class ThorchainEvmRouteAdapter implements CrossChainRouteAdapter {
                   updatedAt: new Date().toISOString()
                 } satisfies UnifiedCrossChainSwapOperation)
               : submitted
-          if (next !== submitted) await this.#settlement.persist(next)
-          const reconciled =
-            next.status === 'settling'
-              ? await this.#settlement.track(next).catch(() => next)
-              : next
-          const processed = await this.#postProcessCompleted(
-            profile,
-            seed,
-            reconciled
-          )
-          return {
-            txHash: processed.sourceTransaction.txHash,
-            status:
-              processed.status === 'source-confirmed' ||
-              processed.status === 'settling' ||
-              processed.status === 'completed'
-                ? 'confirmed'
-                : 'submitted',
-            explorerUrl: getTransactionExplorerUrl(
-              internal.sourceAsset.networkId,
-              processed.sourceTransaction.txHash
-            ),
-            ...(processed.sourceBlockNumber !== undefined
-              ? { blockNumber: processed.sourceBlockNumber }
-              : {}),
-            ...(processed.destinationTxHash
-              ? {
-                  destinationTxHash: processed.destinationTxHash,
-                  ...(processed.destinationExplorerUrl
-                    ? {
-                        destinationExplorerUrl:
-                          processed.destinationExplorerUrl
-                      }
-                    : {})
-                }
-              : {}),
-            ...(processed.authorizationTransactions.find(
-              (entry) => entry.kind === 'reset'
-            )
-              ? {
-                  resetTxHash: processed.authorizationTransactions.find(
-                    (entry) => entry.kind === 'reset'
-                  )!.txHash
-                }
-              : {}),
-            ...(processed.authorizationTransactions.find(
-              (entry) => entry.kind === 'approval'
-            )
-              ? {
-                  approvalTxHash: processed.authorizationTransactions.find(
-                    (entry) => entry.kind === 'approval'
-                  )!.txHash
-                }
-              : {})
-          }
-        },
-        () => !durable
+          if (settled !== submitted) await this.#settlement.persist(settled)
+          return settled
+        }
+      })
+      const reconciled =
+        next.status === 'settling'
+          ? await this.#settlement.track(next).catch(() => next)
+          : next
+      const processed = await this.#postProcessCompleted(
+        profile,
+        seed,
+        reconciled
       )
+      return {
+        txHash: processed.sourceTransaction.txHash,
+        status:
+          processed.status === 'source-confirmed' ||
+          processed.status === 'settling' ||
+          processed.status === 'completed'
+            ? 'confirmed'
+            : 'submitted',
+        explorerUrl: getTransactionExplorerUrl(
+          internal.sourceAsset.networkId,
+          processed.sourceTransaction.txHash
+        ),
+        ...(processed.sourceBlockNumber !== undefined
+          ? { blockNumber: processed.sourceBlockNumber }
+          : {}),
+        ...(processed.destinationTxHash
+          ? {
+              destinationTxHash: processed.destinationTxHash,
+              ...(processed.destinationExplorerUrl
+                ? {
+                    destinationExplorerUrl: processed.destinationExplorerUrl
+                  }
+                : {})
+            }
+          : {}),
+        ...(processed.authorizationTransactions.find(
+          (entry) => entry.kind === 'reset'
+        )
+          ? {
+              resetTxHash: processed.authorizationTransactions.find(
+                (entry) => entry.kind === 'reset'
+              )!.txHash
+            }
+          : {}),
+        ...(processed.authorizationTransactions.find(
+          (entry) => entry.kind === 'approval'
+        )
+          ? {
+              approvalTxHash: processed.authorizationTransactions.find(
+                (entry) => entry.kind === 'approval'
+              )!.txHash
+            }
+          : {})
+      }
     } finally {
       seed.fill(0)
     }
@@ -914,29 +938,17 @@ export class ThorchainEvmRouteAdapter implements CrossChainRouteAdapter {
           continue
         }
         const runtime = getDirectEvmSwapRuntime(underlying.networkId)
-        let current = await this.#withExecutionProviders(
+        let current = await recoverEvmCrossChainSourceOperation({
+          evmTransactions: this.#evmTransactions,
+          store: this.#store,
           runtime,
-          (publicProvider, privateProvider) =>
-            submitSignedEvmCrossChainOperation({
-              operation: initial,
-              runtime,
-              publicProvider,
-              privateProvider,
-              persist: (next) => this.#settlement.persist(next),
-              validateSource: (transaction) =>
-                this.#validatePersistedSource(transaction, initial, sourceAsset)
-            }),
-          () => false
-        )
-        if (current.status === 'source-confirmed') {
-          current = {
-            ...current,
-            status: 'settling',
-            statusMessage: `Source confirmed; ${this.#configuration.label} is executing the swap`,
-            updatedAt: new Date().toISOString()
-          }
-          await this.#settlement.persist(current)
-        }
+          transport: this.#transport,
+          initial,
+          settlingMessage: `Source confirmed; ${this.#configuration.label} is executing the swap`,
+          persist: (next) => this.#settlement.persist(next),
+          validateSource: (transaction, operation) =>
+            this.#validatePersistedSource(transaction, operation, sourceAsset)
+        })
         if (current.status === 'settling') {
           current = await this.#settlement.track(current)
         }
@@ -997,27 +1009,6 @@ export class ThorchainEvmRouteAdapter implements CrossChainRouteAdapter {
           operation
         )
       : operation
-  }
-
-  async #withExecutionProviders<T>(
-    runtime: ReturnType<typeof getDirectEvmSwapRuntime>,
-    operation: (
-      publicProvider: JsonRpcProvider,
-      privateProvider: JsonRpcProvider
-    ) => Promise<T>,
-    shouldRetry: () => boolean
-  ): Promise<T> {
-    return withEvmProvider(
-      runtime.network,
-      this.#transport,
-      (publicProvider) =>
-        runtime.withPrivateProvider(
-          this.#transport,
-          (privateProvider) => operation(publicProvider, privateProvider),
-          { shouldRetryOperation: shouldRetry }
-        ),
-      { shouldRetryOperation: shouldRetry }
-    )
   }
 
   #consumeQuote(

@@ -35,7 +35,7 @@ import type {
 import type { NetworkTransport } from '../network/transport'
 import { parseDecimalUnits } from '../wallet/amounts'
 import { deriveEvmPrivateKey } from '../wallet/derivation'
-import { withEvmProvider } from '../wallet/evmRpc'
+import { EvmTransactionCoordinator } from '../wallet/evmTransactionCoordinator'
 import type { PublicStateStore } from '../wallet/publicStateStore'
 import {
   CircleV2FinalityThreshold,
@@ -52,6 +52,12 @@ import {
 } from './crossChainEvmTransactions'
 import type { CrossChainRouteAdapter } from './crossChainRouteCoordinator'
 import { getDirectEvmSwapRuntime } from './directEvmSwapServices'
+import {
+  erc20SourceBalanceCheck,
+  recoverEvmCrossChainSourceOperation,
+  reviewedCrossChainGasFeeCapAtomic,
+  runEvmCrossChainExclusiveWithProviders
+} from './evmCrossChainGuard'
 import {
   getWormholeAutomaticAsset,
   isWormholeAutomaticEvmNetwork,
@@ -557,13 +563,19 @@ export class CircleCctpEvmRouteAdapter implements CrossChainRouteAdapter {
   readonly supportedNetworkIds = wormholeNetworkSet(this.supportedPairs)
   readonly #transport: NetworkTransport
   readonly #store: PublicStateStore
+  readonly #evmTransactions: EvmTransactionCoordinator
   readonly #settlement: WormholeSettlementTracker
   readonly #variants: readonly CctpVariant[]
   readonly #quotes = new Map<string, InternalCctpEvmQuote>()
 
-  constructor(transport: NetworkTransport, store: PublicStateStore) {
+  constructor(
+    transport: NetworkTransport,
+    store: PublicStateStore,
+    evmTransactions = new EvmTransactionCoordinator()
+  ) {
     this.#transport = transport
     this.#store = store
+    this.#evmTransactions = evmTransactions
     this.#settlement = new WormholeSettlementTracker(transport, store)
     registerArxCctpExecutorPlatforms()
     const config = {
@@ -795,13 +807,26 @@ export class CircleCctpEvmRouteAdapter implements CrossChainRouteAdapter {
       }
       const runtime = getDirectEvmSwapRuntime(internal.sourceAsset.networkId)
       let durable = false
-      return this.#withExecutionProviders(
+      const reviewedMaxGasFeeAtomic = reviewedCrossChainGasFeeCapAtomic(
+        internal.publicQuote
+      )
+      const next = await runEvmCrossChainExclusiveWithProviders({
+        evmTransactions: this.#evmTransactions,
         runtime,
-        async (publicProvider, privateProvider) => {
+        transport: this.#transport,
+        owner: signer.address,
+        shouldRetry: () => !durable,
+        operation: async (publicProvider, privateProvider) => {
           const amountInAtomic = parseDecimalUnits(
             internal.publicQuote.amountIn,
             internal.sourceAsset.decimals
           )
+          const tokenBalanceCheck = erc20SourceBalanceCheck({
+            isNative: internal.sourceAsset.native,
+            tokenAddress: internal.sourceAsset.token,
+            requiredAmount: amountInAtomic,
+            tokenSymbol: internal.sourceAsset.symbol
+          })
           const amountOutMinimumAtomic = parseDecimalUnits(
             internal.publicQuote.amountOutMinimum,
             internal.destinationAsset.decimals
@@ -847,7 +872,11 @@ export class CircleCctpEvmRouteAdapter implements CrossChainRouteAdapter {
             signer: signer.connect(publicProvider),
             authorizations: authorization.intents,
             sourceTransaction: internal.sourceTransaction,
-            sourceExpiresAt: internal.protocolQuote.expires!.toISOString()
+            sourceExpiresAt: internal.protocolQuote.expires!.toISOString(),
+            ...(tokenBalanceCheck ? { tokenBalanceCheck } : {}),
+            ...(reviewedMaxGasFeeAtomic !== undefined
+              ? { reviewedMaxGasFeeAtomic }
+              : {})
           })
           const now = new Date().toISOString()
           const operation: UnifiedCrossChainSwapOperation = {
@@ -892,11 +921,11 @@ export class CircleCctpEvmRouteAdapter implements CrossChainRouteAdapter {
             runtime,
             publicProvider,
             privateProvider,
-            persist: (next) => this.#settlement.persist(next),
+            persist: (nextOp) => this.#settlement.persist(nextOp),
             validateSource: (transaction) =>
               this.#validatePersistedSource(transaction, operation)
           })
-          const next =
+          const settled =
             submitted.status === 'source-confirmed'
               ? ({
                   ...submitted,
@@ -906,54 +935,53 @@ export class CircleCctpEvmRouteAdapter implements CrossChainRouteAdapter {
                   updatedAt: new Date().toISOString()
                 } satisfies UnifiedCrossChainSwapOperation)
               : submitted
-          if (next !== submitted) await this.#settlement.persist(next)
-          const reconciled =
-            next.status === 'settling'
-              ? await this.#settlement.track(next).catch(() => next)
-              : next
-          return {
-            txHash: reconciled.sourceTransaction.txHash,
-            status:
-              ['source-confirmed', 'settling', 'completed'].includes(
-                reconciled.status
-              )
-                ? 'confirmed'
-                : 'submitted',
-            explorerUrl: wormholeTransactionExplorerUrl(
-              internal.sourceAsset.networkId,
-              reconciled.sourceTransaction.txHash
-            ),
-            ...(reconciled.sourceBlockNumber !== undefined
-              ? { blockNumber: reconciled.sourceBlockNumber }
-              : {}),
-            ...(reconciled.destinationTxHash
-              ? {
-                  destinationTxHash: reconciled.destinationTxHash,
-                  destinationExplorerUrl: reconciled.destinationExplorerUrl
-                }
-              : {}),
-            ...(reconciled.authorizationTransactions.find(
-              (entry) => entry.kind === 'reset'
-            )
-              ? {
-                  resetTxHash: reconciled.authorizationTransactions.find(
-                    (entry) => entry.kind === 'reset'
-                  )!.txHash
-                }
-              : {}),
-            ...(reconciled.authorizationTransactions.find(
-              (entry) => entry.kind === 'approval'
-            )
-              ? {
-                  approvalTxHash: reconciled.authorizationTransactions.find(
-                    (entry) => entry.kind === 'approval'
-                  )!.txHash
-                }
-              : {})
-          }
-        },
-        () => !durable
-      )
+          if (settled !== submitted) await this.#settlement.persist(settled)
+          return settled
+        }
+      })
+      const reconciled =
+        next.status === 'settling'
+          ? await this.#settlement.track(next).catch(() => next)
+          : next
+      return {
+        txHash: reconciled.sourceTransaction.txHash,
+        status: ['source-confirmed', 'settling', 'completed'].includes(
+          reconciled.status
+        )
+          ? 'confirmed'
+          : 'submitted',
+        explorerUrl: wormholeTransactionExplorerUrl(
+          internal.sourceAsset.networkId,
+          reconciled.sourceTransaction.txHash
+        ),
+        ...(reconciled.sourceBlockNumber !== undefined
+          ? { blockNumber: reconciled.sourceBlockNumber }
+          : {}),
+        ...(reconciled.destinationTxHash
+          ? {
+              destinationTxHash: reconciled.destinationTxHash,
+              destinationExplorerUrl: reconciled.destinationExplorerUrl
+            }
+          : {}),
+        ...(reconciled.authorizationTransactions.find(
+          (entry) => entry.kind === 'reset'
+        )
+          ? {
+              resetTxHash: reconciled.authorizationTransactions.find(
+                (entry) => entry.kind === 'reset'
+              )!.txHash
+            }
+          : {}),
+        ...(reconciled.authorizationTransactions.find(
+          (entry) => entry.kind === 'approval'
+        )
+          ? {
+              approvalTxHash: reconciled.authorizationTransactions.find(
+                (entry) => entry.kind === 'approval'
+              )!.txHash
+            }
+          : {})
+      }
     } finally {
       seed.fill(0)
     }
@@ -1081,27 +1109,6 @@ export class CircleCctpEvmRouteAdapter implements CrossChainRouteAdapter {
     }
   }
 
-  async #withExecutionProviders<T>(
-    runtime: ReturnType<typeof getDirectEvmSwapRuntime>,
-    operation: (
-      publicProvider: JsonRpcProvider,
-      privateProvider: JsonRpcProvider
-    ) => Promise<T>,
-    shouldRetry: () => boolean
-  ): Promise<T> {
-    return withEvmProvider(
-      runtime.network,
-      this.#transport,
-      (publicProvider) =>
-        runtime.withPrivateProvider(
-          this.#transport,
-          (privateProvider) => operation(publicProvider, privateProvider),
-          { shouldRetryOperation: shouldRetry }
-        ),
-      { shouldRetryOperation: shouldRetry }
-    )
-  }
-
   #validatePersistedSource(
     transaction: Transaction,
     operation: UnifiedCrossChainSwapOperation
@@ -1173,53 +1180,20 @@ export class CircleCctpEvmRouteAdapter implements CrossChainRouteAdapter {
           continue
         }
         const runtime = getDirectEvmSwapRuntime(initial.sourceNetworkId as never)
-        let current = await this.#withExecutionProviders(
+        const current = await recoverEvmCrossChainSourceOperation({
+          evmTransactions: this.#evmTransactions,
+          store: this.#store,
           runtime,
-          (publicProvider, privateProvider) =>
-            submitSignedEvmCrossChainOperation({
-              operation: initial,
-              runtime,
-              publicProvider,
-              privateProvider,
-              persist: (next) => this.#settlement.persist(next),
-              validateSource: (transaction) =>
-                this.#validatePersistedSource(transaction, initial)
-            }),
-          () => false
-        )
-        if (current.status === 'source-submitted') {
-          const receipt = await withEvmProvider(
-            runtime.network,
-            this.#transport,
-            (provider) =>
-              provider.getTransactionReceipt(current.sourceTransaction.txHash)
-          )
-          if (receipt) {
-            current = {
-              ...current,
-              status: receipt.status === 1 ? 'settling' : 'failed',
-              sourceBlockNumber: receipt.blockNumber,
-              statusMessage:
-                receipt.status === 1
-                  ? 'USDC burn confirmed; automatic destination mint is in progress'
-                  : 'The CCTP source transaction reverted',
-              updatedAt: new Date().toISOString(),
-              ...(receipt.status === 1
-                ? {}
-                : { completedAt: new Date().toISOString() })
-            }
-            await this.#settlement.persist(current)
-          }
-        } else if (current.status === 'source-confirmed') {
-          current = {
-            ...current,
-            status: 'settling',
-            statusMessage:
-              'USDC burn confirmed; automatic destination mint is in progress',
-            updatedAt: new Date().toISOString()
-          }
-          await this.#settlement.persist(current)
-        }
+          transport: this.#transport,
+          initial,
+          settlingMessage:
+            'USDC burn confirmed; automatic destination mint is in progress',
+          revertedMessage: 'The CCTP source transaction reverted',
+          checkSubmittedReceipt: true,
+          persist: (next) => this.#settlement.persist(next),
+          validateSource: (transaction, operation) =>
+            this.#validatePersistedSource(transaction, operation)
+        })
         if (current.status === 'settling') await this.#settlement.track(current)
       } catch {
         // Signed bytes and the Circle attestation identity remain durable.

@@ -9,17 +9,19 @@ import {
   Plus,
   X
 } from 'lucide-react'
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 
 import type {
   AddCustomAssetRequest,
   CustomAssetBuiltinNetworkId,
+  CustomAssetDefinition,
   CustomEvmNetworkDefinition,
   CustomEvmNetworkId,
   CustomEvmNetworkInput,
   WalletAssetCatalog
 } from '../../../shared/assets'
 import type { EvmWalletNetworkId } from '../../../shared/wallet'
+import { stripIpcErrorPrefix } from '../features/ipcError'
 import type { AssetId, WalletAsset } from '../features/wallet/types'
 import { AssetIcon } from './AssetIcon'
 
@@ -403,10 +405,56 @@ const CHAINS: readonly ChainChoice[] = [
 type Step = 'chain' | 'custom-network' | 'asset' | 'success'
 
 function errorMessage(error: unknown): string {
-  if (error instanceof Error) {
-    return error.message.replace(/^Error invoking remote method '[^']+': Error: /u, '')
-  }
-  return 'Unable to add this asset'
+  return stripIpcErrorPrefix(error, 'Unable to add this asset')
+}
+
+function findAddedCustomAsset(
+  catalog: WalletAssetCatalog,
+  payload: AddCustomAssetRequest
+): CustomAssetDefinition | undefined {
+  const primaryNeedle = (() => {
+    switch (payload.protocol) {
+      case 'evm-erc20':
+      case 'tron-trc20':
+        return payload.contractAddress.trim().toLowerCase()
+      case 'solana-spl':
+        return payload.mintAddress.trim().toLowerCase()
+      case 'ton-jetton':
+        return payload.masterAddress.trim().toLowerCase()
+      case 'sui-coin':
+      case 'aptos-coin':
+        return payload.coinType.trim().toLowerCase()
+      case 'aptos-fa':
+        return payload.metadataAddress.trim().toLowerCase()
+      case 'stellar-issued':
+      case 'xrp-issued':
+        return payload.issuer.trim().toLowerCase()
+    }
+  })()
+  const secondaryNeedle =
+    payload.protocol === 'stellar-issued'
+      ? payload.assetCode.trim().toLowerCase()
+      : payload.protocol === 'xrp-issued'
+        ? payload.currencyCode.trim().toLowerCase()
+        : null
+  const matched = catalog.customAssets.find((asset) => {
+    if (asset.protocol !== payload.protocol) return false
+    const values = [
+      asset.adapterAssetId,
+      ...Object.values(asset.metadata)
+    ].map((value) => value.toLowerCase())
+    if (!primaryNeedle || !values.some((value) => value.includes(primaryNeedle))) {
+      return false
+    }
+    if (secondaryNeedle) {
+      return (
+        asset.symbol.toLowerCase() === secondaryNeedle ||
+        values.some((value) => value.includes(secondaryNeedle))
+      )
+    }
+    return true
+  })
+  return matched ?? catalog.customAssets.at(-1)
 }
 
 interface AddCoinModalProps {
@@ -430,6 +478,20 @@ export function AddCoinModal({ assets, customEvmNetworks, onClose, onCatalog }: 
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [addedSymbol, setAddedSymbol] = useState('')
+  const mountedRef = useRef(true)
+  const submittingRef = useRef(false)
+  const closeTimerRef = useRef<number | null>(null)
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      if (closeTimerRef.current !== null) {
+        window.clearTimeout(closeTimerRef.current)
+        closeTimerRef.current = null
+      }
+    }
+  }, [])
 
   const availableChains = useMemo<readonly ChainChoice[]>(
     () => [
@@ -579,38 +641,58 @@ export function AddCoinModal({ assets, customEvmNetworks, onClose, onCatalog }: 
 
   const submitAsset = async (event: React.FormEvent): Promise<void> => {
     event.preventDefault()
+    if (busy || submittingRef.current) return
     const payload = request
     if (!payload) return
+    submittingRef.current = true
     setBusy(true)
     setError(null)
     try {
       const catalog = await window.arxWallet.addCustomAsset(payload)
-      const newest = catalog.customAssets.at(-1)
-      setAddedSymbol(newest?.symbol ?? 'Asset')
+      if (!mountedRef.current) return
+      const added = findAddedCustomAsset(catalog, payload)
+      setAddedSymbol(added?.symbol ?? 'Asset')
       onCatalog(catalog)
       setStep('success')
-      window.setTimeout(onClose, 850)
+      if (closeTimerRef.current !== null) {
+        window.clearTimeout(closeTimerRef.current)
+      }
+      closeTimerRef.current = window.setTimeout(() => {
+        closeTimerRef.current = null
+        if (mountedRef.current) onClose()
+      }, 850)
     } catch (caught) {
-      setError(errorMessage(caught))
+      if (mountedRef.current) setError(errorMessage(caught))
     } finally {
-      setBusy(false)
+      submittingRef.current = false
+      if (mountedRef.current) setBusy(false)
     }
   }
 
   const submitCustomNetwork = async (event: React.FormEvent): Promise<void> => {
     event.preventDefault()
+    if (busy || submittingRef.current) return
+    submittingRef.current = true
     setBusy(true)
     setError(null)
     try {
       const catalog = await window.arxWallet.addCustomEvmNetwork(customNetwork)
+      if (!mountedRef.current) return
       setAddedSymbol(customNetwork.nativeSymbol.trim().toUpperCase())
       onCatalog(catalog)
       setStep('success')
-      window.setTimeout(onClose, 850)
+      if (closeTimerRef.current !== null) {
+        window.clearTimeout(closeTimerRef.current)
+      }
+      closeTimerRef.current = window.setTimeout(() => {
+        closeTimerRef.current = null
+        if (mountedRef.current) onClose()
+      }, 850)
     } catch (caught) {
-      setError(errorMessage(caught))
+      if (mountedRef.current) setError(errorMessage(caught))
     } finally {
-      setBusy(false)
+      submittingRef.current = false
+      if (mountedRef.current) setBusy(false)
     }
   }
 

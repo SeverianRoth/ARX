@@ -411,6 +411,13 @@ export class WalletVaultStore {
   readonly #argon2idParameters: Argon2idParameters
   #writeQueue: Promise<void> = Promise.resolve()
   #operationQueue: Promise<void> = Promise.resolve()
+  #metadataCache:
+    | {
+        readonly mtimeMs: number
+        readonly size: number
+        readonly metadata: WalletVaultMetadata
+      }
+    | null = null
 
   constructor(
     filePath: string,
@@ -423,8 +430,50 @@ export class WalletVaultStore {
   }
 
   async getMetadata(): Promise<WalletVaultMetadata | null> {
-    const vault = await this.#readOptional()
-    return vault ? cloneMetadata(vault) : null
+    return this.#withExclusive(async () => {
+      try {
+        const file = await stat(this.#filePath)
+        if (!file.isFile() || file.size > MAX_VAULT_FILE_BYTES) {
+          this.#metadataCache = null
+          throw new Error(
+            'Encrypted wallet vault exceeds the safe file-size limit'
+          )
+        }
+        if (
+          this.#metadataCache &&
+          this.#metadataCache.mtimeMs === file.mtimeMs &&
+          this.#metadataCache.size === file.size
+        ) {
+          return structuredClone(this.#metadataCache.metadata)
+        }
+        const vault = await this.#readOptional()
+        if (!vault) {
+          this.#metadataCache = null
+          return null
+        }
+        const metadata = cloneMetadata(vault)
+        this.#metadataCache = {
+          mtimeMs: file.mtimeMs,
+          size: file.size,
+          metadata: structuredClone(metadata)
+        }
+        return metadata
+      } catch (error) {
+        if (
+          typeof error === 'object' &&
+          error !== null &&
+          'code' in error &&
+          error.code === 'ENOENT'
+        ) {
+          this.#metadataCache = null
+          return null
+        }
+        this.#metadataCache = null
+        throw new Error('ARX wallet vault is invalid or unreadable', {
+          cause: error
+        })
+      }
+    })
   }
 
   async createDeviceVault(
@@ -551,18 +600,16 @@ export class WalletVaultStore {
       try {
         key = (await this.#deviceProtector.unwrapKey(vault.wrappedKey.ciphertext)).key
         const secrets = this.#decryptSecrets(vault, key)
-        const wrappedKey = await this.#wrapPasswordKey(
-          key,
+        // Rotate the data key and re-encrypt the payload under the current ARX
+        // AAD so legacy device vaults migrate cleanly and prior DPAPI backups
+        // cannot decrypt the password-protected vault.
+        await this.#replaceVault(
+          secrets,
+          vault.profile,
+          'password',
           password,
-          vault.profile.id
+          vault.createdAt
         )
-        await this.#write({
-          ...vault,
-          mode: 'password',
-          recoveryBox: wrapAnonymousRecoveryKey(secrets, vault.profile, key),
-          updatedAt: new Date().toISOString(),
-          wrappedKey
-        })
       } finally {
         key?.fill(0)
       }
@@ -572,36 +619,32 @@ export class WalletVaultStore {
   async changePassword(
     currentPassword: string,
     newPassword: string
-  ): Promise<void> {
+  ): Promise<WalletVaultSecrets> {
     validateNewWalletPassword(newPassword)
-    await this.#withExclusive(async () => {
+    return this.#withExclusive(async () => {
       const vault = await this.#readRequired()
       if (vault.mode !== 'password') {
         throw new Error('This wallet does not have a password')
       }
 
       let key: Buffer | null = null
+      let secrets: WalletVaultSecrets
       try {
         key = await this.#unwrapPasswordKey(vault, currentPassword)
-        this.#authenticatePayload(vault, key)
+        secrets = this.#decryptSecrets(vault, key)
       } catch (error) {
         key?.fill(0)
         throw new Error('Current password is incorrect', { cause: error })
       }
       try {
-        const wrappedKey = await this.#wrapPasswordKey(
-          key,
+        await this.#replaceVault(
+          secrets,
+          vault.profile,
+          'password',
           newPassword,
-          vault.profile.id
+          vault.createdAt
         )
-        await this.#write({
-          ...vault,
-          recoveryBox: vault.recoveryBox ?? wrapAnonymousRecoveryKey(
-            this.#decryptSecrets(vault, key), vault.profile, key
-          ),
-          updatedAt: new Date().toISOString(),
-          wrappedKey
-        })
+        return secrets
       } finally {
         key.fill(0)
       }
@@ -616,25 +659,22 @@ export class WalletVaultStore {
       }
 
       let key: Buffer | null = null
+      let secrets: WalletVaultSecrets
       try {
         key = await this.#unwrapPasswordKey(vault, currentPassword)
-        this.#authenticatePayload(vault, key)
+        secrets = this.#decryptSecrets(vault, key)
       } catch (error) {
         key?.fill(0)
         throw new Error('Current password is incorrect', { cause: error })
       }
       try {
-        const ciphertext = await this.#deviceProtector.wrapKey(key)
-        const { recoveryBox: _recoveryBox, ...deviceVault } = vault
-        await this.#write({
-          ...deviceVault,
-          mode: 'device',
-          updatedAt: new Date().toISOString(),
-          wrappedKey: {
-            kind: 'electron-safe-storage',
-            ciphertext
-          }
-        })
+        await this.#replaceVault(
+          secrets,
+          vault.profile,
+          'device',
+          undefined,
+          vault.createdAt
+        )
       } finally {
         key.fill(0)
       }
@@ -1085,6 +1125,12 @@ export class WalletVaultStore {
         encoding: 'utf8',
         mode: 0o600
       })
+      const file = await stat(this.#filePath)
+      this.#metadataCache = {
+        mtimeMs: file.mtimeMs,
+        size: file.size,
+        metadata: cloneMetadata(validated as WalletVault)
+      }
     })
     this.#writeQueue = operation.then(
       () => undefined,

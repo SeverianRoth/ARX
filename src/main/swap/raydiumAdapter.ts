@@ -35,6 +35,9 @@ import {
 const RAYDIUM_DEPLOYMENT_ID =
   'raydium-sdk-v2-0.2.60-alpha-fb2d829a'
 const POOL_CACHE_TTL_MS = 10 * 60_000
+const RAYDIUM_CLIENT_CACHE_TTL_MS = 5 * 60_000
+const RAYDIUM_CLIENT_CACHE_MAX_ENTRIES = 16
+const RAYDIUM_FALLBACK_CONCURRENCY = 2
 const RAYDIUM_POOL_API = 'https://api-v3.raydium.io/pools/info/list-v2'
 const RAYDIUM_POOL_SEARCH_SIZE = 12
 const RAYDIUM_POOL_API_TIMEOUT_MS = 8_000
@@ -256,26 +259,31 @@ export async function discoverRaydiumPoolBasics(
   }
 
   const fallbackPools: BasicPoolInfo[] = []
-  for (const middle of SOLANA_SWAP_ASSETS) {
-    if (middle.mint.equals(first) || middle.mint.equals(second)) continue
-    try {
-      const firstLeg = await fetchRaydiumPoolPair(
-        transport,
-        first,
-        middle.mint
-      )
-      const secondLeg = await fetchRaydiumPoolPair(
-        transport,
-        middle.mint,
-        second
-      )
-      if (firstLeg.length > 0 && secondLeg.length > 0) {
-        fallbackPools.push(...firstLeg, ...secondLeg)
+  const candidates = SOLANA_SWAP_ASSETS.filter(
+    (middle) => !middle.mint.equals(first) && !middle.mint.equals(second)
+  )
+  let nextIndex = 0
+  const workers = Array.from(
+    { length: Math.min(RAYDIUM_FALLBACK_CONCURRENCY, candidates.length) },
+    async () => {
+      while (nextIndex < candidates.length) {
+        const middle = candidates[nextIndex]
+        nextIndex += 1
+        try {
+          const [firstLeg, secondLeg] = await Promise.all([
+            fetchRaydiumPoolPair(transport, first, middle.mint),
+            fetchRaydiumPoolPair(transport, middle.mint, second)
+          ])
+          if (firstLeg.length > 0 && secondLeg.length > 0) {
+            fallbackPools.push(...firstLeg, ...secondLeg)
+          }
+        } catch (error) {
+          failures.push(error)
+        }
       }
-    } catch (error) {
-      failures.push(error)
     }
-  }
+  )
+  await Promise.all(workers)
   if (fallbackPools.length === 0 && failures.length > 0) throw failures[0]
   return groupRaydiumPools(fallbackPools)
 }
@@ -380,6 +388,10 @@ export class RaydiumSwapAdapter implements SolanaSwapVenueAdapter {
   readonly #poolCache = new Map<string, {
     readonly expiresAt: number
     readonly value: ReturnType<typeof discoverRaydiumPoolBasics>
+  }>()
+  readonly #clientCache = new Map<string, {
+    readonly expiresAt: number
+    readonly value: Promise<Raydium>
   }>()
 
   constructor(transport: NetworkTransport) {
@@ -585,6 +597,47 @@ export class RaydiumSwapAdapter implements SolanaSwapVenueAdapter {
     }
   }
 
+  async #client(connection: Connection, owner: PublicKey): Promise<Raydium> {
+    const now = Date.now()
+    for (const [key, entry] of this.#clientCache) {
+      if (entry.expiresAt <= now) this.#clientCache.delete(key)
+    }
+    const cacheKey = `${owner.toBase58()}:${connection.rpcEndpoint}`
+    const cached = this.#clientCache.get(cacheKey)
+    if (cached && cached.expiresAt > now) {
+      const raydium = await cached.value
+      raydium.setConnection(connection)
+      return raydium
+    }
+    if (this.#clientCache.size >= RAYDIUM_CLIENT_CACHE_MAX_ENTRIES) {
+      const oldest = this.#clientCache.keys().next().value
+      if (oldest !== undefined) this.#clientCache.delete(oldest)
+    }
+    const value = Raydium.load({
+      connection,
+      owner,
+      cluster: 'mainnet',
+      disableFeatureCheck: true,
+      disableLoadToken: true,
+      blockhashCommitment: 'confirmed',
+      loopMultiTxStatus: false
+    })
+    this.#clientCache.set(cacheKey, {
+      expiresAt: now + RAYDIUM_CLIENT_CACHE_TTL_MS,
+      value
+    })
+    try {
+      const raydium = await value
+      raydium.setConnection(connection)
+      return raydium
+    } catch (error) {
+      if (this.#clientCache.get(cacheKey)?.value === value) {
+        this.#clientCache.delete(cacheKey)
+      }
+      throw error
+    }
+  }
+
   async #computeRoutes(
     connection: Connection,
     ownerValue: string,
@@ -595,16 +648,10 @@ export class RaydiumSwapAdapter implements SolanaSwapVenueAdapter {
     includeReference = false
   ): Promise<ComputedRaydiumRoutes> {
     const owner = new PublicKey(ownerValue)
-    const raydium = await Raydium.load({
-      connection,
-      owner,
-      cluster: 'mainnet',
-      disableFeatureCheck: true,
-      disableLoadToken: true,
-      blockhashCommitment: 'confirmed',
-      loopMultiTxStatus: false
-    })
-    const pools = await this.#pools(fromAsset.mint, toAsset.mint)
+    const [raydium, pools] = await Promise.all([
+      this.#client(connection, owner),
+      this.#pools(fromAsset.mint, toAsset.mint)
+    ])
     const routeBasics = raydium.tradeV2.getAllRoute({
       inputMint: fromAsset.mint,
       outputMint: toAsset.mint,

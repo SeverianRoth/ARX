@@ -6,6 +6,7 @@ import type {
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import type { NetworkTransport } from '../src/main/network/transport'
+import { ChainAdapterError } from '../src/main/chains/foundation/errors'
 import {
   EVM_NETWORKS,
   type EvmNetworkConfig
@@ -280,5 +281,128 @@ describe('EVM provider proxy and network boundary', () => {
     expect(() => assertEvmRpcChainId(EVM_NETWORKS.ethereum, null)).toThrow(
       /invalid chain ID/u
     )
+  })
+
+  it('fails over on ChainAdapterError network_unavailable after eth_chainId and stops on network_blocked', async () => {
+    expect(
+      isRetryableEvmProviderError(
+        new ChainAdapterError(
+          'network_unavailable',
+          'The chain endpoint is unavailable through the configured proxy'
+        )
+      )
+    ).toBe(true)
+    expect(
+      isRetryableEvmProviderError(
+        new ChainAdapterError(
+          'network_blocked',
+          'Network access is blocked until the configured proxy is verified'
+        )
+      )
+    ).toBe(false)
+    expect(
+      isRetryableEvmProviderError(
+        Object.assign(new Error('This operation was aborted'), {
+          name: 'AbortError'
+        })
+      )
+    ).toBe(true)
+    expect(
+      isRetryableEvmProviderError(new Error('net::ERR_CONNECTION_RESET'))
+    ).toBe(true)
+
+    const network = withOnlyEndpoints(EVM_NETWORKS.bsc, 2)
+    const calls: Array<{ url: string; method: string }> = []
+    const transport: NetworkTransport = {
+      async fetch() {
+        throw new Error('not used')
+      },
+      async connectTls() {
+        throw new Error('not used')
+      },
+      async getEthersUrl(request) {
+        const payload = JSON.parse(
+          Buffer.from(request.body ?? []).toString('utf8')
+        ) as RpcPayload
+        calls.push({ url: request.url, method: payload.method })
+        if (
+          request.url === network.rpcUrls[0] &&
+          payload.method === 'eth_blockNumber'
+        ) {
+          throw new ChainAdapterError(
+            'network_unavailable',
+            'The chain endpoint is unavailable through the configured proxy'
+          )
+        }
+        const result = payload.method === 'eth_chainId' ? '0x38' : '0x42'
+        return {
+          statusCode: 200,
+          statusMessage: 'OK',
+          headers: { 'content-type': 'application/json' },
+          body: new TextEncoder().encode(
+            JSON.stringify({ jsonrpc: '2.0', id: payload.id, result })
+          )
+        }
+      }
+    }
+
+    const blockNumber = await withEvmProvider(network, transport, (provider) =>
+      provider.getBlockNumber()
+    )
+    expect(blockNumber).toBe(0x42)
+    expect(calls).toEqual([
+      { url: network.rpcUrls[0], method: 'eth_chainId' },
+      { url: network.rpcUrls[0], method: 'eth_blockNumber' },
+      { url: network.rpcUrls[1], method: 'eth_chainId' },
+      { url: network.rpcUrls[1], method: 'eth_blockNumber' }
+    ])
+  })
+
+  it('disables JSON-RPC batching for endpoints without batchRequests supported', async () => {
+    const publicEndpoint = EVM_NETWORKS.bsc.rpcEndpoints.find(
+      (endpoint) => endpoint.url === 'https://bsc-dataseed-public.bnbchain.org'
+    )
+    expect(publicEndpoint?.capabilities.batchRequests).toBe('unsupported')
+
+    let sawBatchArray = false
+    const transport: NetworkTransport = {
+      async fetch() {
+        throw new Error('not used')
+      },
+      async connectTls() {
+        throw new Error('not used')
+      },
+      async getEthersUrl(request) {
+        const parsed = JSON.parse(
+          Buffer.from(request.body ?? []).toString('utf8')
+        ) as RpcPayload | RpcPayload[]
+        if (Array.isArray(parsed)) {
+          sawBatchArray = true
+          throw new Error('Batch request sent to non-batch endpoint')
+        }
+        const result = parsed.method === 'eth_chainId' ? '0x38' : '0x1'
+        return {
+          statusCode: 200,
+          statusMessage: 'OK',
+          headers: { 'content-type': 'application/json' },
+          body: new TextEncoder().encode(
+            JSON.stringify({ jsonrpc: '2.0', id: parsed.id, result })
+          )
+        }
+      }
+    }
+
+    const singleOnlyNetwork = {
+      ...EVM_NETWORKS.bsc,
+      rpcEndpoints: [publicEndpoint!],
+      rpcUrls: [publicEndpoint!.url]
+    }
+    const [a, b] = await withEvmProvider(
+      singleOnlyNetwork,
+      transport,
+      (provider) => Promise.all([provider.getBlockNumber(), provider.getBlockNumber()])
+    )
+    expect([a, b]).toEqual([1, 1])
+    expect(sawBatchArray).toBe(false)
   })
 })

@@ -372,7 +372,16 @@ describe('wallet vault cryptographic envelope', () => {
     await expect(vault.unlockDevice()).rejects.toThrow(/could not unlock/iu)
   })
 
-  it('re-wraps one random data key without re-encrypting the seed payload', async () => {
+  it('migrates a legacy fort-wallet-vault device vault cleanly when enabling a password', async () => {
+    const { filePath, vault } = await createVault()
+    await writeLegacyDeviceVault(filePath)
+    expect(await vault.unlockDevice()).toBe(MNEMONIC)
+
+    await vault.enablePassword(PASSWORD)
+    expect(await vault.unlockPassword(PASSWORD)).toBe(MNEMONIC)
+  })
+
+  it('rotates the data key and re-encrypts the seed payload on password transitions', async () => {
     const { filePath, vault } = await createVault()
     await vault.createDeviceVault(MNEMONIC, getProfile())
     const original = JSON.parse(await readFile(filePath, 'utf8')) as {
@@ -387,7 +396,7 @@ describe('wallet vault cryptographic envelope', () => {
       payload: unknown
       wrappedKey: unknown
     }
-    expect(passwordProtected.payload).toEqual(original.payload)
+    expect(passwordProtected.payload).not.toEqual(original.payload)
     expect(passwordProtected.wrappedKey).not.toEqual(original.wrappedKey)
 
     await vault.changePassword(PASSWORD, 'Changed-Vault-Password')
@@ -395,7 +404,7 @@ describe('wallet vault cryptographic envelope', () => {
       payload: unknown
       wrappedKey: unknown
     }
-    expect(changed.payload).toEqual(original.payload)
+    expect(changed.payload).not.toEqual(passwordProtected.payload)
     expect(changed.wrappedKey).not.toEqual(passwordProtected.wrappedKey)
     await expect(vault.unlockPassword(PASSWORD)).rejects.toThrow(
       /incorrect password/iu
@@ -411,7 +420,7 @@ describe('wallet vault cryptographic envelope', () => {
       wrappedKey: unknown
     }
     expect(deviceProtected.mode).toBe('device')
-    expect(deviceProtected.payload).toEqual(original.payload)
+    expect(deviceProtected.payload).not.toEqual(changed.payload)
     expect(deviceProtected.wrappedKey).not.toEqual(changed.wrappedKey)
     expect(await vault.unlockDevice()).toBe(MNEMONIC)
   })

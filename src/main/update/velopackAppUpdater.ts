@@ -25,18 +25,22 @@ interface VelopackCandidate extends AppUpdateCandidate {
 // release authenticity.
 export const TRUSTED_UPDATE_SIGNATURES_ENFORCED = false
 
-export function parseRuntimeUpdateFeedUrl(value: unknown): string {
+export function parseRuntimeUpdateFeedUrl(
+  value: unknown,
+  options?: { readonly allowLoopbackHttp?: boolean }
+): string {
   if (typeof value !== 'string' || value.trim().length === 0) {
     throw new Error('ARX update configuration has no feed URL')
   }
 
   const parsed = new URL(value.trim())
+  const allowLoopbackHttp = options?.allowLoopbackHttp ?? true
   const loopbackHost = ['127.0.0.1', 'localhost', '[::1]'].includes(
     parsed.hostname
   )
   if (
     parsed.protocol !== 'https:' &&
-    !(parsed.protocol === 'http:' && loopbackHost)
+    !(allowLoopbackHttp && parsed.protocol === 'http:' && loopbackHost)
   ) {
     throw new Error(
       'ARX update feed must use HTTPS, except loopback HTTP during development'
@@ -51,10 +55,21 @@ export function parseRuntimeUpdateFeedUrl(value: unknown): string {
   return parsed.toString().replace(/\/$/u, '')
 }
 
-function readUpdateFeedUrl(configurationPath: string): string {
+function readUpdateFeedUrl(
+  configurationPath: string,
+  allowLoopbackHttp: boolean
+): string {
   const configuration = readFileSync(configurationPath, 'utf8')
-  const rawUrl = /^url:\s*(\S+)\s*$/mu.exec(configuration)?.[1]
-  return parseRuntimeUpdateFeedUrl(rawUrl)
+  const match = /^url:\s*(.+?)\s*$/mu.exec(configuration)
+  let rawUrl = match?.[1]?.trim()
+  if (
+    rawUrl &&
+    ((rawUrl.startsWith('"') && rawUrl.endsWith('"')) ||
+      (rawUrl.startsWith("'") && rawUrl.endsWith("'")))
+  ) {
+    rawUrl = rawUrl.slice(1, -1)
+  }
+  return parseRuntimeUpdateFeedUrl(rawUrl, { allowLoopbackHttp })
 }
 
 export function createVelopackUpdaterPort(
@@ -104,7 +119,9 @@ function disabledUpdaterPort(): AppUpdaterPort {
   }
 }
 
-export function createVelopackAppUpdateService(): AppUpdateService {
+export function createVelopackAppUpdateService(options?: {
+  readonly isDirectNetworkAllowed?: () => boolean
+}): AppUpdateService {
   const configurationPath = join(process.resourcesPath, 'app-update.yml')
   let enabled = isInstalledUpdateBuild({
     isPackaged: app.isPackaged,
@@ -117,11 +134,34 @@ export function createVelopackAppUpdateService(): AppUpdateService {
 
   if (enabled) {
     try {
-      const manager = new UpdateManager(readUpdateFeedUrl(configurationPath))
+      const feedUrl = readUpdateFeedUrl(configurationPath, !app.isPackaged)
+      const manager = new UpdateManager(feedUrl)
       if (manager.isPortable()) {
         enabled = false
       } else {
-        updater = createVelopackUpdaterPort(manager)
+        const inner = createVelopackUpdaterPort(manager)
+        // Velopack's native downloader does not honor ARX's local SOCKS5 proxy
+        // boundary. Fail closed whenever direct network access is not allowed.
+        const assertDirectAllowed = (): void => {
+          if (options?.isDirectNetworkAllowed && !options.isDirectNetworkAllowed()) {
+            throw new Error(
+              'Automatic updates are paused while ARX proxy-only routing is active'
+            )
+          }
+        }
+        updater = {
+          getPendingUpdate: () => inner.getPendingUpdate(),
+          checkForUpdates: async () => {
+            assertDirectAllowed()
+            return await inner.checkForUpdates()
+          },
+          downloadUpdate: async (candidate, onProgress) => {
+            assertDirectAllowed()
+            return await inner.downloadUpdate(candidate, onProgress)
+          },
+          waitExitThenApplyUpdate: (candidate) =>
+            inner.waitExitThenApplyUpdate(candidate)
+        }
       }
     } catch (error: unknown) {
       enabled = false

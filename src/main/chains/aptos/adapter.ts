@@ -656,23 +656,23 @@ export class AptosChainAdapter implements ChainAdapter<AptosAdapterTypeMap> {
         'refreshBalances',
         ledger.ledgerVersion
       ),
-      client.getAssetMetadata(assets, 'refreshBalances')
+      client.getAssetMetadata(assets, 'refreshBalances', {
+        allowMissingNonNative: true
+      })
     ])
     const balances: ChainBalance[] = []
     for (const asset of assets) {
       const assetMetadata = metadata.get(asset.assetId)
       if (!assetMetadata) {
-        throw new ChainAdapterError(
-          'verification_failed',
-          'Verified Aptos asset metadata disappeared during balance refresh',
-          {
-            chainId: APTOS_CHAIN_ID,
-            networkId: request.networkId,
-            operation: 'refreshBalances'
-          }
-        )
+        // Optional non-native asset absent from indexer metadata must not
+        // break native APT or other verified asset balance refreshes.
+        continue
       }
-      const amountAtomic = accountInfo
+      // Primary fungible stores (e.g. native USDC/USDT) can hold balances
+      // before an 0x1::account::Account resource exists on-chain.
+      const shouldQueryBalance =
+        accountInfo !== undefined || asset.standard === 'fungible-asset'
+      const amountAtomic = shouldQueryBalance
         ? await client.getBalance(
             account.address,
             asset,
@@ -731,21 +731,14 @@ export class AptosChainAdapter implements ChainAdapter<AptosAdapterTypeMap> {
         }
       )
     }
-    const accountInfo = await client.getAccountInfo(
+    // Still verify account endpoint health, but do not skip history when
+    // 0x1::account::Account returns 404 because primary fungible stores can
+    // receive FA transfers before account creation.
+    await client.getAccountInfo(
       account.address,
       'refreshHistory',
       requestedSnapshotVersion
     )
-    if (!accountInfo) {
-      return {
-        chainId: APTOS_CHAIN_ID,
-        networkId: request.networkId,
-        accountId: request.account.accountId,
-        observedAt: isoTimestamp(this.#context.now()),
-        items: [],
-        complete: true
-      }
-    }
     const page = await client.getHistoryActivities({
       address: account.address,
       assets,
@@ -785,12 +778,32 @@ export class AptosChainAdapter implements ChainAdapter<AptosAdapterTypeMap> {
       string,
       Awaited<ReturnType<AptosProxyClient['getTransactionByVersion']>>
     >()
+    const uniqueVersions: string[] = []
+    const seenVersions = new Set<string>()
     for (const activity of activities) {
-      if (!transactions.has(activity.transactionVersion)) {
-        transactions.set(
-          activity.transactionVersion,
-          await client.getTransactionByVersion(activity.transactionVersion)
-        )
+      if (!seenVersions.has(activity.transactionVersion)) {
+        seenVersions.add(activity.transactionVersion)
+        uniqueVersions.push(activity.transactionVersion)
+      }
+    }
+    const HISTORY_TX_FETCH_CONCURRENCY = 5
+    for (
+      let start = 0;
+      start < uniqueVersions.length;
+      start += HISTORY_TX_FETCH_CONCURRENCY
+    ) {
+      const batch = uniqueVersions.slice(
+        start,
+        start + HISTORY_TX_FETCH_CONCURRENCY
+      )
+      const fetched = await Promise.all(
+        batch.map(async (version) => [
+          version,
+          await client.getTransactionByVersion(version)
+        ] as const)
+      )
+      for (const [version, transaction] of fetched) {
+        transactions.set(version, transaction)
       }
     }
 

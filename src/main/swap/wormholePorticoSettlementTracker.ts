@@ -34,6 +34,10 @@ const REQUEST_TIMEOUT_MS = 15_000
 const PORTICO_SWAP_FINISHED_TOPIC =
   '0xc2addcb063016f6dc1647fc8cd7206c3436cc4293c4acffe4feac288459ca7fc'
 
+const PORTICO_SWAP_FINISHED = new Interface([
+  'event PorticoSwapFinish(bool swapCompleted, uint256 finaluserAmount, uint256 relayerFeeAmount, (bytes32 flags, address finalTokenAddress, address recipientAddress, uint256 canonAssetAmount, uint256 minAmountFinish, uint256 relayerFee) data)'
+])
+
 const ERC20_TRANSFER = new Interface([
   'event Transfer(address indexed from,address indexed to,uint256 value)'
 ])
@@ -197,15 +201,53 @@ export class WormholePorticoSettlementTracker {
           throw new Error('Portico destination transaction is not confirmed')
         }
         const portico = wormholePorticoAddress(destinationAsset.chain, group)
-        const completed = receipt.logs.some(
-          (log) =>
-            log.address.toLowerCase() === portico.toLowerCase() &&
-            log.topics[0]?.toLowerCase() === PORTICO_SWAP_FINISHED_TOPIC
-        )
-        if (!completed) {
-          throw new Error('Portico completion event is absent on the destination')
+        let finishEvent:
+          | { readonly swapCompleted: boolean; readonly finalUserAmount: bigint }
+          | undefined
+        for (const log of receipt.logs) {
+          if (
+            log.address.toLowerCase() !== portico.toLowerCase() ||
+            log.topics[0]?.toLowerCase() !== PORTICO_SWAP_FINISHED_TOPIC
+          ) {
+            continue
+          }
+          try {
+            const parsed = PORTICO_SWAP_FINISHED.parseLog(log)
+            if (!parsed || parsed.name !== 'PorticoSwapFinish') continue
+            const data = parsed.args.data as {
+              readonly finalTokenAddress: string
+              readonly recipientAddress: string
+            }
+            if (
+              !exactAddress(
+                String(data.recipientAddress),
+                initial.destinationAddress
+              ) ||
+              !exactAddress(
+                String(data.finalTokenAddress),
+                destinationEvmAsset.address
+              )
+            ) {
+              continue
+            }
+            finishEvent = {
+              swapCompleted: Boolean(parsed.args.swapCompleted),
+              finalUserAmount: BigInt(parsed.args.finaluserAmount)
+            }
+            break
+          } catch {
+            // Ignore malformed completion logs.
+          }
         }
-        if (destinationAsset.native) return minimumFromMessage
+        if (!finishEvent || !finishEvent.swapCompleted) {
+          throw new Error('Portico completion event is absent or did not settle the final asset')
+        }
+        if (destinationAsset.native) {
+          if (finishEvent.finalUserAmount < BigInt(initial.amountOutMinimumAtomic)) {
+            throw new Error('Portico delivered less than the reviewed minimum')
+          }
+          return finishEvent.finalUserAmount
+        }
         let received = 0n
         for (const log of receipt.logs) {
           if (log.address.toLowerCase() !== destinationAsset.token.toLowerCase()) {
@@ -247,3 +289,4 @@ export class WormholePorticoSettlementTracker {
     return completed
   }
 }
+

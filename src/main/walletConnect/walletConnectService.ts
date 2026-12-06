@@ -39,8 +39,10 @@ import type {
   WalletConnectSession,
   WalletConnectState
 } from '../../shared/walletConnect'
+import type { ARXProxyStatus } from '../../shared/proxy'
 import type { JsonObject } from '../chains/foundation/adapter'
 import type { ProxyService } from '../network/proxyService'
+import { deriveBtcAddressFromXpub } from '../wallet/derivation'
 import {
   EVM_NETWORKS,
   getEvmNetworkConfigByChainId,
@@ -66,9 +68,18 @@ const SERVICE_STORAGE_KEY = 'arx:walletconnect:service-state:v1'
 const MAX_PAIRING_URI_BYTES = 4_096
 const MAX_MESSAGE_BYTES = 64 * 1024
 const MAX_TYPED_DATA_BYTES = 128 * 1024
+const MAX_PENDING_REQUESTS = 32
+const MAX_TYPED_DATA_DEPTH = 32
 const REQUEST_FALLBACK_TTL_SECONDS = 5 * 60
 const MAX_REQUEST_TTL_SECONDS = 7 * 24 * 60 * 60
 const COMPLETED_REQUEST_RETENTION_MS = 30 * 24 * 60 * 60 * 1_000
+const EIP712_DOMAIN_FIELD_NAMES = Object.freeze([
+  'name',
+  'version',
+  'chainId',
+  'verifyingContract',
+  'salt'
+] as const)
 
 const SUPPORTED_METHODS = Object.freeze([
   'eth_accounts',
@@ -743,6 +754,9 @@ function parsePersonalMessage(params: unknown): ParsedPersonalMessage {
   if (typeof payload !== 'string') {
     throw new Error('personal_sign message must be text or hex bytes')
   }
+  if (Buffer.byteLength(payload, 'utf8') > MAX_MESSAGE_BYTES) {
+    throw new Error('WalletConnect message exceeds the 64 KiB signing limit')
+  }
   const hex = isHexString(payload) && payload.length % 2 === 0
   const bytes = hex ? getBytes(payload) : Buffer.from(payload, 'utf8')
   if (bytes.byteLength > MAX_MESSAGE_BYTES) {
@@ -922,6 +936,55 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   )
 }
 
+function filterTypedDataValue(
+  value: unknown,
+  typeName: string,
+  types: Readonly<Record<string, readonly TypedDataField[]>>,
+  depth = 0
+): unknown {
+  if (depth > MAX_TYPED_DATA_DEPTH) {
+    throw new Error('WalletConnect typed-data nesting exceeds safety limit')
+  }
+  if (/\[[0-9]*\]$/u.test(typeName)) {
+    if (!Array.isArray(value)) return value
+    const elementType = typeName.replace(/\[[0-9]*\]$/u, '')
+    return value.map((item) =>
+      filterTypedDataValue(item, elementType, types, depth + 1)
+    )
+  }
+  if (Object.prototype.hasOwnProperty.call(types, typeName)) {
+    if (!isPlainObject(value)) return value
+    const filtered: Record<string, unknown> = {}
+    for (const field of types[typeName]) {
+      if (Object.prototype.hasOwnProperty.call(value, field.name)) {
+        filtered[field.name] = filterTypedDataValue(
+          value[field.name],
+          field.type,
+          types,
+          depth + 1
+        )
+      }
+    }
+    return filtered
+  }
+  return value
+}
+
+function filterTypedDataDomain(
+  domain: Record<string, unknown>
+): Record<string, unknown> {
+  const filtered: Record<string, unknown> = {}
+  for (const fieldName of EIP712_DOMAIN_FIELD_NAMES) {
+    if (
+      Object.prototype.hasOwnProperty.call(domain, fieldName) &&
+      domain[fieldName] !== undefined
+    ) {
+      filtered[fieldName] = domain[fieldName]
+    }
+  }
+  return filtered
+}
+
 export function parseWalletConnectTypedData(
   params: unknown,
   caipChainId: string,
@@ -985,22 +1048,28 @@ export function parseWalletConnectTypedData(
   if (encoder.primaryType !== primaryType) {
     throw new Error('WalletConnect typed-data primary type is inconsistent')
   }
+  const filteredDomain = filterTypedDataDomain(domain)
   if (
-    domain.chainId === undefined ||
-    domain.chainId === null ||
-    BigInt(domain.chainId as string | number | bigint) !==
+    filteredDomain.chainId === undefined ||
+    filteredDomain.chainId === null ||
+    BigInt(filteredDomain.chainId as string | number | bigint) !==
       BigInt(expectedChain.chainId)
   ) {
     throw new Error(
       'WalletConnect typed-data domain must bind the authorized session chain'
     )
   }
+  const filteredMessage = filterTypedDataValue(
+    message,
+    primaryType,
+    encoderTypes
+  ) as Record<string, unknown>
   let digest: string
   try {
     digest = TypedDataEncoder.hash(
-      domain as TypedDataDomain,
+      filteredDomain as TypedDataDomain,
       encoderTypes,
-      message
+      filteredMessage
     )
   } catch (error) {
     throw new Error('WalletConnect typed-data values are invalid', {
@@ -1009,15 +1078,15 @@ export function parseWalletConnectTypedData(
   }
   return {
     address,
-    domain: domain as TypedDataDomain,
+    domain: filteredDomain as TypedDataDomain,
     types: parsedTypes,
     primaryType,
-    message,
+    message: filteredMessage,
     presentation: {
       primaryType,
-      domain: JSON.stringify(domain, null, 2),
+      domain: JSON.stringify(filteredDomain, null, 2),
       types: JSON.stringify(parsedTypes, null, 2),
-      message: JSON.stringify(message, null, 2),
+      message: JSON.stringify(filteredMessage, null, 2),
       payloadHash: digest
     }
   }
@@ -1182,6 +1251,174 @@ function responseError(id: number, code: number, message: string): {
   return { id, jsonrpc: '2.0', error: { code, message } }
 }
 
+function proxyEndpointKey(status: ARXProxyStatus): string | undefined {
+  if (!status.ready || !status.endpoint) return undefined
+  return `${status.endpoint.protocol}:${status.endpoint.host}:${status.endpoint.port}`
+}
+
+export async function recoverWalletConnectSessionBinding(
+  session: SessionTypes.Struct,
+  profiles: WalletProfileManager
+): Promise<
+  | { readonly status: 'recovered'; readonly binding: StoredBinding }
+  | { readonly status: 'unverifiable-locked' }
+  | { readonly status: 'orphaned' }
+> {
+  const rawAccounts = Object.values(session.namespaces).flatMap(
+    (namespace) => namespace.accounts
+  )
+  let hadLockedUnverifiableChain = false
+  for (const profile of ['main', 'agent', 'anonymous'] as const) {
+    const engine = profiles.getEngine(profile)
+    const status = await engine.getStatus()
+    if (!status.profile) continue
+    let customNetworks: CustomEvmNetworkDefinition[] = []
+    try {
+      customNetworks = await engine.getCustomEvmNetworks()
+    } catch {
+      customNetworks = []
+    }
+    const recoveredAccounts: StoredBinding['accounts'] = {}
+    let matchedCount = 0
+    let mismatch = false
+    for (const caipAccount of rawAccounts) {
+      const parts = caipAccount.split(':')
+      const chainId = parts.slice(0, 2).join(':')
+      const address = parts.slice(2).join(':')
+      if (!chainId || !address) continue
+      let chain: WalletConnectResolvedChain
+      try {
+        chain = parseCaipWalletConnectChain(chainId, customNetworks)
+      } catch {
+        continue
+      }
+      if (chain.evm) {
+        if (
+          isAddress(address) &&
+          getAddress(address) === getAddress(status.profile.evmAddress)
+        ) {
+          matchedCount += 1
+          recoveredAccounts[chainId] = {
+            chainId,
+            networkId: chain.networkId,
+            networkName: chain.networkName,
+            address: getAddress(address)
+          }
+        } else {
+          mismatch = true
+          break
+        }
+        continue
+      }
+      if (chain.builtIn?.networkId === 'solana') {
+        if (
+          status.profile.solanaAddress &&
+          address === status.profile.solanaAddress
+        ) {
+          matchedCount += 1
+          recoveredAccounts[chainId] = {
+            chainId,
+            networkId: chain.networkId,
+            networkName: chain.networkName,
+            address
+          }
+        } else {
+          mismatch = true
+          break
+        }
+        continue
+      }
+      if (chain.builtIn?.networkId === 'bitcoin-taproot') {
+        const taproot = status.profile.bitcoin?.taproot
+        let btcMatched = false
+        let btcVerified = false
+        if (taproot?.xpub) {
+          btcVerified = true
+          const maxIndex = Math.min(
+            Math.max(0, Number(taproot.receiveIndex) || 0),
+            200
+          )
+          for (let index = 0; index <= maxIndex; index += 1) {
+            try {
+              if (deriveBtcAddressFromXpub(taproot, 0, index) === address) {
+                btcMatched = true
+                break
+              }
+            } catch {
+              btcVerified = false
+              break
+            }
+          }
+        }
+        if (!btcMatched) {
+          try {
+            const received = await engine.getReceiveAddress({
+              assetId: chain.assetId,
+              networkId: chain.networkId as WalletNetworkId
+            })
+            btcVerified = true
+            btcMatched = received.address === address
+          } catch {
+            // Fall back to local xpub verification result when offline/locked.
+          }
+        }
+        if (btcMatched) {
+          matchedCount += 1
+          recoveredAccounts[chainId] = {
+            chainId,
+            networkId: chain.networkId,
+            networkName: chain.networkName,
+            address
+          }
+        } else if (btcVerified) {
+          mismatch = true
+          break
+        } else if (!status.unlocked) {
+          hadLockedUnverifiableChain = true
+        }
+        continue
+      }
+      if (chain.builtIn) {
+        try {
+          const received = await engine.getReceiveAddress({
+            assetId: chain.assetId,
+            networkId: chain.networkId as WalletNetworkId
+          })
+          if (received.address === address) {
+            matchedCount += 1
+            recoveredAccounts[chainId] = {
+              chainId,
+              networkId: chain.networkId,
+              networkName: chain.networkName,
+              address
+            }
+          } else {
+            mismatch = true
+            break
+          }
+        } catch {
+          if (!status.unlocked) hadLockedUnverifiableChain = true
+        }
+      }
+    }
+    if (matchedCount > 0 && !mismatch) {
+      return {
+        status: 'recovered',
+        binding: {
+          profile,
+          profileLabel: profileLabel(profile),
+          profileId: status.profile.id,
+          account: getAddress(status.profile.evmAddress),
+          accounts: recoveredAccounts
+        }
+      }
+    }
+  }
+  return hadLockedUnverifiableChain
+    ? { status: 'unverifiable-locked' }
+    : { status: 'orphaned' }
+}
+
 export class WalletConnectService {
   readonly #profiles: WalletProfileManager
   readonly #proxyService: ProxyService
@@ -1190,11 +1427,15 @@ export class WalletConnectService {
   readonly #proposalPeers = new Map<number, WalletConnectPeer>()
   readonly #sessionBindings = new Map<string, StoredBinding>()
   readonly #completedRequests = new Map<string, StoredCompletion>()
-  readonly #requests = new Map<number, InternalRequest>()
+  readonly #requests = new Map<string, InternalRequest>()
+  readonly #inFlightRequests = new Set<string>()
   readonly #proposalVerify = new Map<number, Verify.Context>()
   readonly #requestVerify = new Map<string, Verify.Context>()
+  readonly #unregisterProxyRouteChange: () => void
   #walletKit: WalletKitClient | null = null
+  #unregisterWalletKitEvents: (() => void) | null = null
   #networkBoundary: InstalledWalletConnectNetworkBoundary | null = null
+  #proxyEndpointKey: string | undefined
   #runtime: WalletConnectState['runtime'] = 'blocked'
   #error: string | undefined
   #initialization: Promise<void> | null = null
@@ -1208,6 +1449,10 @@ export class WalletConnectService {
     this.#profiles = options.profiles
     this.#proxyService = options.proxyService
     this.#storage = options.storage
+    this.#unregisterProxyRouteChange =
+      this.#proxyService.onRouteChange?.((proxyStatus) => {
+        void this.#handleProxyRouteChange(proxyStatus).catch(() => undefined)
+      }) ?? (() => undefined)
   }
 
   async initialize(): Promise<void> {
@@ -1223,9 +1468,12 @@ export class WalletConnectService {
       this.#runtime = 'initializing'
       this.#error = undefined
       this.#initialization = this.#initialize().catch((error: unknown) => {
+        this.#unregisterWalletKitEvents?.()
+        this.#unregisterWalletKitEvents = null
         this.#runtime = 'error'
         this.#error = cleanError(error)
         this.#walletKit = null
+        this.#proxyEndpointKey = undefined
         this.#networkBoundary?.restore()
         this.#networkBoundary = null
       })
@@ -1385,147 +1633,167 @@ export class WalletConnectService {
     id: number,
     expectedPreviewId?: string
   ): Promise<WalletConnectState> {
-    const walletKit = await this.#requireWalletKit()
-    const request = this.#requests.get(id)
+    const walletKit = this.#walletKit ?? (await this.#requireWalletKit())
+    const request = this.#findRequestById(id, expectedPreviewId)
     if (!request) throw new Error('WalletConnect request is unavailable')
-    if (request.peer.isScam || request.peer.validation === 'INVALID') {
-      throw new Error('Reown Verify rejected this WalletConnect origin')
-    }
-    await this.#assertBindingReady(request.binding)
-    if (Date.parse(request.expiresAt) <= Date.now()) {
-      await this.#removeRequest(request)
-      throw new Error('WalletConnect request expired')
-    }
     const completionKey = requestKey(request.topic, request.id)
-    const existing = this.#completedRequests.get(completionKey)
-    if (!existing) await this.#assertRequestNetworksCurrent(request)
-    let result: WalletConnectJson
-    if (existing) {
-      result = existing.result
-    } else if (
-      request.kind === 'transaction' ||
-      request.kind === 'chain-transaction'
-    ) {
-      const engine = this.#profiles.getEngine(request.binding.profile)
-      if (
-        !expectedPreviewId ||
-        !request.preview ||
-        request.preview.id !== expectedPreviewId
-      ) {
-        throw new Error(
-          'WalletConnect transaction approval did not match the reviewed preview'
-        )
-      }
-      if (Date.parse(request.preview.expiresAt) <= Date.now()) {
-        engine.cancelTransaction(request.preview.id, 'walletconnect')
-        request.preview = undefined
-        await this.#refreshRequest(request)
-        throw new Error(
-          'WalletConnect transaction preview expired; review the refreshed preview'
-        )
-      }
-      engine.getTransactionAuthorization(request.preview.id, 'walletconnect')
-      if (
-        request.kind === 'chain-transaction' &&
-        request.action.type === 'solana-transaction' &&
-        !request.action.broadcast
-      ) {
-        const signed = await engine.signWalletConnectTransaction(
-          request.preview.id
-        )
-        result = { transaction: signed.signedTransactionBase64 }
-      } else {
-        const txid = (
-          await engine.confirmTransaction(request.preview.id, 'walletconnect')
-        ).txid
-        result =
-          request.kind === 'chain-transaction'
-            ? request.action.type === 'solana-transaction'
-              ? { signature: txid }
-              : { txid }
-            : txid
-      }
-      request.preview = undefined
-    } else if (request.kind === 'personal-sign') {
-      result = await this.#profiles
-        .getEngine(request.binding.profile)
-        .signWalletConnectPersonalMessage({
-          address: request.personal.address,
-          payload: request.personal.payload
-        })
-    } else if (request.kind === 'typed-data') {
-      const chain = parseCaipEvmChainId(
-        request.chainId,
-        request.customNetwork ? [request.customNetwork] : []
-      )
-      result = await this.#profiles
-        .getEngine(request.binding.profile)
-        .signWalletConnectTypedData({
-          address: request.typed.address,
-          expectedChainId: chain.chainId,
-          domain: request.typed.domain,
-          types: request.typed.types,
-          primaryType: request.typed.primaryType,
-          message: request.typed.message
-        })
-    } else if (request.kind === 'chain-message') {
-      if (request.method !== 'solana_signMessage') {
-        throw new Error('WalletConnect chain-message method is unsupported')
-      }
-      result = {
-        signature: await this.#profiles
-          .getEngine(request.binding.profile)
-          .signWalletConnectSolanaMessage({
-            address: request.signer,
-            payload: request.message.payload
-          })
-      }
-    } else {
-      result = null
+    if (this.#inFlightRequests.has(completionKey)) {
+      throw new Error('WalletConnect request approval is already in progress')
     }
-
-    if (!existing) {
-      this.#completedRequests.set(completionKey, {
-        topic: request.topic,
-        requestId: request.id,
-        result,
-        completedAt: new Date().toISOString()
-      })
-      await this.#persistState()
-    }
-    await walletKit.respondSessionRequest({
-      topic: request.topic,
-      response: { id: request.id, jsonrpc: '2.0', result }
-    })
-    if (request.kind === 'switch-chain') {
-      await walletKit.emitSessionEvent({
-        topic: request.topic,
-        chainId: request.target.chainId,
-        event: {
-          name: 'chainChanged',
-          data: `0x${parseCaipEvmChainId(
-            request.target.chainId,
-            request.target.customNetwork
-              ? [request.target.customNetwork]
-              : []
-          ).chainId.toString(16)}`
+    this.#inFlightRequests.add(completionKey)
+    try {
+      if (request.peer.isScam || request.peer.validation === 'INVALID') {
+        throw new Error('Reown Verify rejected this WalletConnect origin')
+      }
+      await this.#assertBindingReady(request.binding)
+      if (Date.parse(request.expiresAt) <= Date.now()) {
+        await this.#removeRequest(request)
+        throw new Error('WalletConnect request expired')
+      }
+      const existing = this.#completedRequests.get(completionKey)
+      if (!existing) await this.#assertRequestNetworksCurrent(request)
+      let result: WalletConnectJson
+      if (existing) {
+        result = existing.result
+      } else if (
+        request.kind === 'transaction' ||
+        request.kind === 'chain-transaction'
+      ) {
+        const engine = this.#profiles.getEngine(request.binding.profile)
+        if (
+          !expectedPreviewId ||
+          !request.preview ||
+          request.preview.id !== expectedPreviewId
+        ) {
+          throw new Error(
+            'WalletConnect transaction approval did not match the reviewed preview'
+          )
         }
+        if (Date.parse(request.preview.expiresAt) <= Date.now()) {
+          engine.cancelTransaction(request.preview.id, 'walletconnect')
+          request.preview = undefined
+          await this.#refreshRequest(request)
+          throw new Error(
+            'WalletConnect transaction preview expired; review the refreshed preview'
+          )
+        }
+        engine.getTransactionAuthorization(request.preview.id, 'walletconnect')
+        if (
+          request.kind === 'chain-transaction' &&
+          request.action.type === 'solana-transaction' &&
+          !request.action.broadcast
+        ) {
+          const signed = await engine.signWalletConnectTransaction(
+            request.preview.id
+          )
+          result = { transaction: signed.signedTransactionBase64 }
+        } else {
+          const txid = (
+            await engine.confirmTransaction(request.preview.id, 'walletconnect')
+          ).txid
+          result =
+            request.kind === 'chain-transaction'
+              ? request.action.type === 'solana-transaction'
+                ? { signature: txid }
+                : { txid }
+              : txid
+        }
+        request.preview = undefined
+      } else if (request.kind === 'personal-sign') {
+        result = await this.#profiles
+          .getEngine(request.binding.profile)
+          .signWalletConnectPersonalMessage({
+            address: request.personal.address,
+            payload: request.personal.payload
+          })
+      } else if (request.kind === 'typed-data') {
+        const chain = parseCaipEvmChainId(
+          request.chainId,
+          request.customNetwork ? [request.customNetwork] : []
+        )
+        result = await this.#profiles
+          .getEngine(request.binding.profile)
+          .signWalletConnectTypedData({
+            address: request.typed.address,
+            expectedChainId: chain.chainId,
+            domain: request.typed.domain,
+            types: request.typed.types,
+            primaryType: request.typed.primaryType,
+            message: request.typed.message
+          })
+      } else if (request.kind === 'chain-message') {
+        if (request.method !== 'solana_signMessage') {
+          throw new Error('WalletConnect chain-message method is unsupported')
+        }
+        result = {
+          signature: await this.#profiles
+            .getEngine(request.binding.profile)
+            .signWalletConnectSolanaMessage({
+              address: request.signer,
+              payload: request.message.payload
+            })
+        }
+      } else {
+        result = null
+      }
+
+      if (!existing) {
+        this.#completedRequests.set(completionKey, {
+          topic: request.topic,
+          requestId: request.id,
+          result,
+          completedAt: new Date().toISOString()
+        })
+        await this.#persistState()
+      }
+      await walletKit.respondSessionRequest({
+        topic: request.topic,
+        response: { id: request.id, jsonrpc: '2.0', result }
       })
+      try {
+        if (request.kind === 'switch-chain') {
+          await walletKit.emitSessionEvent({
+            topic: request.topic,
+            chainId: request.target.chainId,
+            event: {
+              name: 'chainChanged',
+              data: `0x${parseCaipEvmChainId(
+                request.target.chainId,
+                request.target.customNetwork
+                  ? [request.target.customNetwork]
+                  : []
+              ).chainId.toString(16)}`
+            }
+          })
+        }
+      } finally {
+        await this.#removeRequest(request, false)
+      }
+      return this.getState()
+    } finally {
+      this.#inFlightRequests.delete(completionKey)
     }
-    await this.#removeRequest(request, false)
-    return this.getState()
   }
 
   async rejectRequest(id: number): Promise<WalletConnectState> {
-    const walletKit = await this.#requireWalletKit()
-    const request = this.#requests.get(id)
+    const walletKit = this.#walletKit ?? (await this.#requireWalletKit())
+    const request = this.#findRequestById(id)
     if (!request) throw new Error('WalletConnect request is unavailable')
-    await walletKit.respondSessionRequest({
-      topic: request.topic,
-      response: responseError(request.id, 4001, 'User rejected the request')
-    })
-    await this.#removeRequest(request)
-    return this.getState()
+    const completionKey = requestKey(request.topic, request.id)
+    if (this.#inFlightRequests.has(completionKey)) {
+      throw new Error('WalletConnect request approval is already in progress')
+    }
+    this.#inFlightRequests.add(completionKey)
+    try {
+      await walletKit.respondSessionRequest({
+        topic: request.topic,
+        response: responseError(request.id, 4001, 'User rejected the request')
+      })
+      await this.#removeRequest(request)
+      return this.getState()
+    } finally {
+      this.#inFlightRequests.delete(completionKey)
+    }
   }
 
   async disconnectSession(topic: string): Promise<WalletConnectState> {
@@ -1548,6 +1816,17 @@ export class WalletConnectService {
   async dispose(): Promise<void> {
     if (this.#disposed) return
     this.#disposed = true
+    this.#unregisterProxyRouteChange()
+    await this.#teardownRuntime('blocked', undefined)
+    this.#storage.dispose()
+  }
+
+  async #teardownRuntime(
+    nextRuntime: WalletConnectState['runtime'],
+    nextError: string | undefined
+  ): Promise<void> {
+    this.#unregisterWalletKitEvents?.()
+    this.#unregisterWalletKitEvents = null
     for (const request of this.#requests.values()) {
       if (
         (request.kind === 'transaction' ||
@@ -1560,19 +1839,60 @@ export class WalletConnectService {
       }
     }
     this.#requests.clear()
+    this.#inFlightRequests.clear()
+    const walletKit = this.#walletKit
+    this.#walletKit = null
+    this.#initialization = null
+    this.#proxyEndpointKey = undefined
+    this.#runtime = nextRuntime
+    this.#error = nextError
     try {
-      await this.#walletKit?.core.relayer.transportClose()
+      await walletKit?.core.relayer.transportClose()
     } catch {
       // Shutdown is best-effort after durable state has already been written.
     }
-    this.#walletKit = null
     this.#networkBoundary?.restore()
     this.#networkBoundary = null
-    this.#storage.dispose()
+  }
+
+  async #handleProxyRouteChange(proxyStatus: ARXProxyStatus): Promise<void> {
+    if (this.#disposed) return
+    const nextKey = proxyEndpointKey(proxyStatus)
+    if (!nextKey) {
+      await this.#teardownRuntime(
+        'blocked',
+        'WalletConnect is blocked until the SOCKS5 proxy is configured and verified'
+      )
+      return
+    }
+    if (this.#walletKit && this.#proxyEndpointKey && nextKey !== this.#proxyEndpointKey) {
+      await this.#teardownRuntime('blocked', undefined)
+    }
+  }
+
+  #findRequestById(
+    id: number,
+    expectedPreviewId?: string
+  ): InternalRequest | undefined {
+    const matches = [...this.#requests.values()].filter(
+      (candidate) => candidate.id === id
+    )
+    if (matches.length <= 1) return matches[0]
+    if (expectedPreviewId) {
+      const matched = matches.find(
+        (candidate) =>
+          (candidate.kind === 'transaction' ||
+            candidate.kind === 'chain-transaction') &&
+          candidate.preview?.id === expectedPreviewId
+      )
+      if (matched) return matched
+    }
+    return undefined
   }
 
   async #initialize(): Promise<void> {
     await this.#loadState()
+    this.#proxyEndpointKey = proxyEndpointKey(this.#proxyService.getStatus())
     this.#networkBoundary = installWalletConnectNetworkBoundary(this.#proxyService)
     const [{ Core }, { WalletKit }] = await Promise.all([
       import('@walletconnect/core'),
@@ -1613,30 +1933,54 @@ export class WalletConnectService {
   }
 
   #registerEvents(walletKit: WalletKitClient): void {
-    walletKit.on('session_proposal', (event) => {
+    this.#unregisterWalletKitEvents?.()
+    const onProposal = (
+      event: SignClientTypes.EventArguments['session_proposal']
+    ): void => {
       void this.#captureProposal(event).catch((error: unknown) => {
         this.#error = cleanError(error)
       })
-    })
-    walletKit.on('session_request', (event) => {
+    }
+    const onRequest = (
+      event: SignClientTypes.EventArguments['session_request']
+    ): void => {
       void this.#captureRequest(event).catch((error: unknown) => {
         this.#error = cleanError(error)
       })
-    })
-    walletKit.on('session_delete', (event) => {
+    }
+    const onDelete = (
+      event: SignClientTypes.EventArguments['session_delete']
+    ): void => {
       void this.#removeSession(event.topic).catch(() => undefined)
-    })
-    walletKit.on('proposal_expire', (event) => {
+    }
+    const onProposalExpire = (
+      event: SignClientTypes.EventArguments['proposal_expire']
+    ): void => {
       this.#proposalBindings.delete(event.id)
       this.#proposalPeers.delete(event.id)
       this.#proposalVerify.delete(event.id)
       void this.#persistState().catch(() => undefined)
-    })
-    walletKit.on('session_request_expire', (event) => {
-      const request = this.#requests.get(event.id)
-      if (request) void this.#removeRequest(request).catch(() => undefined)
-    })
-    walletKit.on('session_authenticate', (event) => {
+    }
+    const onRequestExpire = (
+      event: SignClientTypes.EventArguments['session_request_expire']
+    ): void => {
+      const pendingKeys = new Set(
+        walletKit
+          .getPendingSessionRequests()
+          .map((pending) => requestKey(pending.topic, pending.id))
+      )
+      for (const request of [...this.#requests.values()]) {
+        if (
+          request.id === event.id &&
+          !pendingKeys.has(requestKey(request.topic, request.id))
+        ) {
+          void this.#removeRequest(request).catch(() => undefined)
+        }
+      }
+    }
+    const onAuthenticate = (
+      event: SignClientTypes.EventArguments['session_authenticate']
+    ): void => {
       void (async () => {
         const { getSdkError } = await import('@walletconnect/utils')
         await walletKit.rejectSessionAuthenticate({
@@ -1644,7 +1988,21 @@ export class WalletConnectService {
           reason: getSdkError('USER_REJECTED')
         })
       })().catch(() => undefined)
-    })
+    }
+    walletKit.on('session_proposal', onProposal)
+    walletKit.on('session_request', onRequest)
+    walletKit.on('session_delete', onDelete)
+    walletKit.on('proposal_expire', onProposalExpire)
+    walletKit.on('session_request_expire', onRequestExpire)
+    walletKit.on('session_authenticate', onAuthenticate)
+    this.#unregisterWalletKitEvents = () => {
+      walletKit.off('session_proposal', onProposal)
+      walletKit.off('session_request', onRequest)
+      walletKit.off('session_delete', onDelete)
+      walletKit.off('proposal_expire', onProposalExpire)
+      walletKit.off('session_request_expire', onRequestExpire)
+      walletKit.off('session_authenticate', onAuthenticate)
+    }
   }
 
   async #captureProposal(
@@ -1687,12 +2045,27 @@ export class WalletConnectService {
       })
       return
     }
-    if (this.#requests.has(id)) {
-      const existing = this.#requests.get(id)
-      if (existing?.topic === topic) return
+    const key = requestKey(topic, id)
+    if (this.#requests.has(key)) return
+    if (
+      [...this.#requests.values()].some(
+        (candidate) => candidate.id === id && candidate.topic !== topic
+      )
+    ) {
       await walletKit.respondSessionRequest({
         topic,
         response: responseError(id, -32600, 'Duplicate WalletConnect request ID')
+      })
+      return
+    }
+    if (this.#requests.size >= MAX_PENDING_REQUESTS) {
+      await walletKit.respondSessionRequest({
+        topic,
+        response: responseError(
+          id,
+          -32005,
+          'Too many pending WalletConnect requests'
+        )
       })
       return
     }
@@ -1941,8 +2314,8 @@ export class WalletConnectService {
       } else {
         throw new Error('WalletConnect method is not supported')
       }
-      this.#requests.set(id, request)
-      this.#requestVerify.set(requestKey(topic, id), event.verifyContext)
+      this.#requests.set(key, request)
+      this.#requestVerify.set(key, event.verifyContext)
       await this.#refreshRequest(request)
     } catch (error) {
       await walletKit.respondSessionRequest({
@@ -1953,11 +2326,16 @@ export class WalletConnectService {
   }
 
   async #refreshRequests(): Promise<void> {
-    const pendingIds = new Set(
-      this.#walletKit?.getPendingSessionRequests().map((request) => request.id) ?? []
+    const pendingKeys = new Set(
+      this.#walletKit
+        ?.getPendingSessionRequests()
+        .map((request) => requestKey(request.topic, request.id)) ?? []
     )
     for (const request of [...this.#requests.values()]) {
-      if (!pendingIds.has(request.id) || Date.parse(request.expiresAt) <= Date.now()) {
+      if (
+        !pendingKeys.has(requestKey(request.topic, request.id)) ||
+        Date.parse(request.expiresAt) <= Date.now()
+      ) {
         await this.#removeRequest(request)
         continue
       }
@@ -2421,54 +2799,14 @@ export class WalletConnectService {
     let changed = false
     for (const session of sessions) {
       if (this.#sessionBindings.has(session.topic)) continue
-      const accounts = unique(
-        Object.values(session.namespaces)
-          .flatMap((namespace) => namespace.accounts)
-          .map((account) => account.split(':')[2])
-          .filter((account): account is string => Boolean(account && isAddress(account)))
-          .map(getAddress)
+      const recovery = await recoverWalletConnectSessionBinding(
+        session,
+        this.#profiles
       )
-      let recovered: StoredBinding | undefined
-      for (const profile of ['main', 'agent', 'anonymous'] as const) {
-        const status = await this.#profiles.getEngine(profile).getStatus()
-        if (
-          status.profile &&
-          accounts.includes(getAddress(status.profile.evmAddress))
-        ) {
-          recovered = {
-            profile,
-            profileLabel: profileLabel(profile),
-            profileId: status.profile.id,
-            account: getAddress(status.profile.evmAddress),
-            accounts: Object.values(session.namespaces)
-              .flatMap((namespace) => namespace.accounts)
-              .reduce<StoredBinding['accounts']>((result, caipAccount) => {
-                  const parts = caipAccount.split(':')
-                  const chainId = parts.slice(0, 2).join(':')
-                  const address = parts.slice(2).join(':')
-                  if (!chainId || !address) return result
-                  let chain: WalletConnectResolvedChain | undefined
-                  try {
-                    chain = parseCaipWalletConnectChain(chainId)
-                  } catch {
-                    return result
-                  }
-                  result[chainId] = {
-                    chainId,
-                    networkId: chain.networkId,
-                    networkName: chain.networkName,
-                    address
-                  }
-                  return result
-                }, {})
-          }
-          break
-        }
-      }
-      if (recovered) {
-        this.#sessionBindings.set(session.topic, recovered)
+      if (recovery.status === 'recovered') {
+        this.#sessionBindings.set(session.topic, recovery.binding)
         changed = true
-      } else {
+      } else if (recovery.status === 'orphaned') {
         const { getSdkError } = await import('@walletconnect/utils')
         await this.#walletKit?.disconnectSession({
           topic: session.topic,
@@ -2496,8 +2834,9 @@ export class WalletConnectService {
         .getEngine(request.binding.profile)
         .cancelTransaction(request.preview.id, 'walletconnect')
     }
-    this.#requests.delete(request.id)
-    this.#requestVerify.delete(requestKey(request.topic, request.id))
+    const key = requestKey(request.topic, request.id)
+    this.#requests.delete(key)
+    this.#requestVerify.delete(key)
   }
 
   async #removeSession(topic: string): Promise<void> {

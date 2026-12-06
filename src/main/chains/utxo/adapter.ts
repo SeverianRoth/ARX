@@ -223,33 +223,42 @@ async function withVerifiedUtxoClient<T>(options: {
   }
   for (const endpoint of options.source.endpoints) {
     const client = new ProxyElectrumClient(options.context.transport, endpoint)
-    try {
-      await verifyElectrumNetwork({ client, network: options.network })
-    } catch (error) {
-      if (
-        error instanceof ChainAdapterError &&
-        (error.code === 'chain_mismatch' ||
-          error.code === 'invalid_request' ||
-          error.code === 'network_blocked' ||
-          error.code === 'network_policy_violation')
-      ) {
-        throw error
+    const runOnEndpoint = async (): Promise<
+      { ok: true; value: T } | { ok: false; error: unknown }
+    > => {
+      try {
+        await verifyElectrumNetwork({ client, network: options.network })
+      } catch (error) {
+        if (
+          error instanceof ChainAdapterError &&
+          (error.code === 'chain_mismatch' ||
+            error.code === 'invalid_request' ||
+            error.code === 'network_blocked' ||
+            error.code === 'network_policy_violation')
+        ) {
+          throw error
+        }
+        return { ok: false, error }
       }
-      lastFailure = error
-      continue
-    }
-    try {
-      return await options.operation(client)
-    } catch (error) {
-      if (
-        error instanceof ElectrumRpcError ||
-        (error instanceof ChainAdapterError &&
-          error.code !== 'network_unavailable')
-      ) {
-        throw error
+      try {
+        return { ok: true, value: await options.operation(client) }
+      } catch (error) {
+        if (
+          error instanceof ElectrumRpcError ||
+          (error instanceof ChainAdapterError &&
+            error.code !== 'network_unavailable')
+        ) {
+          throw error
+        }
+        return { ok: false, error }
       }
-      lastFailure = error
     }
+    const outcome =
+      options.context.transport.policy.mode === 'deterministic-fake'
+        ? await runOnEndpoint()
+        : await client.withSession(runOnEndpoint)
+    if (outcome.ok) return outcome.value
+    lastFailure = outcome.error
   }
   throw normalizeChainError(lastFailure, {
     code: 'network_unavailable',
@@ -528,63 +537,116 @@ async function discoverAccountTargets(options: {
   const seenScripts = new Set([
     Buffer.from(external.scriptPubKey).toString('hex')
   ])
-  let nextIndex = 0
-  let lastUsedIndex = -1
-  let consecutiveUnused = 0
 
-  while (consecutiveUnused < CHANGE_DISCOVERY_GAP) {
-    if (nextIndex >= MAX_CHANGE_DISCOVERY_INDEX) {
-      throw new ChainAdapterError(
-        'verification_failed',
-        'Internal-address discovery exceeded its safety limit'
-      )
+  let nextExternalIndex = 0
+  let externalConsecutiveUnused = 0
+  let nextInternalIndex = 0
+  let lastUsedChangeIndex = -1
+  let internalConsecutiveUnused = 0
+
+  while (
+    externalConsecutiveUnused < CHANGE_DISCOVERY_GAP ||
+    internalConsecutiveUnused < CHANGE_DISCOVERY_GAP
+  ) {
+    const pendingProbes: { change: 0 | 1; addressIndex: number }[] = []
+
+    if (externalConsecutiveUnused < CHANGE_DISCOVERY_GAP) {
+      const needed = CHANGE_DISCOVERY_GAP - externalConsecutiveUnused
+      let added = 0
+      while (added < needed) {
+        if (nextExternalIndex >= MAX_CHANGE_DISCOVERY_INDEX) {
+          throw new ChainAdapterError(
+            'verification_failed',
+            'External-address discovery exceeded its safety limit'
+          )
+        }
+        const candidateIndex = nextExternalIndex
+        nextExternalIndex += 1
+        if (candidateIndex === options.account.addressIndex) {
+          // Primary account address is already in targets[0]; keep scanning
+          // a full gap window past it so higher receive indices are discovered.
+          externalConsecutiveUnused = 0
+          continue
+        }
+        pendingProbes.push({ change: 0, addressIndex: candidateIndex })
+        added += 1
+      }
     }
-    const batchSize = Math.min(
-      CHANGE_DISCOVERY_GAP,
-      MAX_CHANGE_DISCOVERY_INDEX - nextIndex
-    )
+
+    if (internalConsecutiveUnused < CHANGE_DISCOVERY_GAP) {
+      const needed = CHANGE_DISCOVERY_GAP - internalConsecutiveUnused
+      if (nextInternalIndex >= MAX_CHANGE_DISCOVERY_INDEX) {
+        throw new ChainAdapterError(
+          'verification_failed',
+          'Internal-address discovery exceeded its safety limit'
+        )
+      }
+      const count = Math.min(
+        needed,
+        MAX_CHANGE_DISCOVERY_INDEX - nextInternalIndex
+      )
+      for (let offset = 0; offset < count; offset += 1) {
+        pendingProbes.push({
+          change: 1,
+          addressIndex: nextInternalIndex + offset
+        })
+      }
+      nextInternalIndex += count
+    }
+
+    if (pendingProbes.length === 0) break
+
     const batch = await Promise.all(
-      Array.from({ length: batchSize }, (_, offset) =>
-        deriveAt({
+      pendingProbes.map(async (probe) => {
+        const derived = await deriveAt({
           definition: options.definition,
           network: options.network,
           context: options.context,
           key: options.account.signingKey,
           accountIndex: options.account.accountIndex,
-          addressIndex: nextIndex + offset,
-          change: 1,
+          addressIndex: probe.addressIndex,
+          change: probe.change,
           addressType: options.account.addressType
         })
-      )
-    )
-    const histories = await options.client.requestBatch<unknown>(
-      batch.map((derived) => {
         const decoded = decodeUtxoAddress(
           options.definition,
           options.network,
           derived.address
         )
-        return {
-          method: 'blockchain.scripthash.get_history',
-          params: [scriptHashForElectrum(decoded.scriptPubKey)]
-        }
+        return { ...probe, derived, decoded }
       })
     )
+    const histories = await options.client.requestBatch<unknown>(
+      batch.map((item) => ({
+        method: 'blockchain.scripthash.get_history',
+        params: [scriptHashForElectrum(item.decoded.scriptPubKey)]
+      }))
+    )
+
     for (let offset = 0; offset < batch.length; offset += 1) {
       const history = histories[offset]
+      const item = batch[offset]
       if (!Array.isArray(history)) {
         throw new ChainAdapterError(
           'verification_failed',
-          'Electrum internal-address history response is malformed'
+          item.change === 1
+            ? 'Electrum internal-address history response is malformed'
+            : 'Electrum external-address history response is malformed'
         )
       }
-      const derived = batch[offset]
-      const decoded = decodeUtxoAddress(
-        options.definition,
-        options.network,
-        derived.address
-      )
-      const scriptHex = Buffer.from(decoded.scriptPubKey).toString('hex')
+      if (
+        item.change === 0 &&
+        externalConsecutiveUnused >= CHANGE_DISCOVERY_GAP
+      ) {
+        continue
+      }
+      if (
+        item.change === 1 &&
+        internalConsecutiveUnused >= CHANGE_DISCOVERY_GAP
+      ) {
+        continue
+      }
+      const scriptHex = Buffer.from(item.decoded.scriptPubKey).toString('hex')
       if (seenScripts.has(scriptHex)) {
         throw new ChainAdapterError(
           'verification_failed',
@@ -593,25 +655,30 @@ async function discoverAccountTargets(options: {
       }
       seenScripts.add(scriptHex)
       targets.push({
-        scriptPubKey: decoded.scriptPubKey,
+        scriptPubKey: item.decoded.scriptPubKey,
         addressType: options.account.addressType,
-        derivationPath: derived.derivationPath,
+        derivationPath: item.derived.derivationPath,
         historyUsed: history.length > 0
       })
-      const addressIndex = nextIndex + offset
-      if (history.length > 0) {
-        lastUsedIndex = addressIndex
-        consecutiveUnused = 0
+      if (item.change === 0) {
+        if (history.length > 0) {
+          externalConsecutiveUnused = 0
+        } else {
+          externalConsecutiveUnused += 1
+        }
       } else {
-        consecutiveUnused += 1
+        if (history.length > 0) {
+          lastUsedChangeIndex = item.addressIndex
+          internalConsecutiveUnused = 0
+        } else {
+          internalConsecutiveUnused += 1
+        }
       }
-      if (consecutiveUnused >= CHANGE_DISCOVERY_GAP) break
     }
-    nextIndex += batch.length
   }
   return {
     targets,
-    nextChangeIndex: lastUsedIndex + 1
+    nextChangeIndex: lastUsedChangeIndex + 1
   }
 }
 

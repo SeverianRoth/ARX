@@ -9,6 +9,7 @@ import {
 import { useState } from 'react'
 
 import type { WalletExperienceMode } from '../../../shared/wallet'
+import { stripIpcErrorPrefix } from '../features/ipcError'
 
 const Backdrop = styled.div`
   position: fixed;
@@ -189,12 +190,7 @@ interface WalletExperienceSetupProps {
 }
 
 function cleanError(error: unknown): string {
-  return error instanceof Error
-    ? error.message.replace(
-        /^Error invoking remote method '[^']+': Error: /u,
-        ''
-      )
-    : 'Unable to configure the ARX experience'
+  return stripIpcErrorPrefix(error, 'Unable to configure the ARX experience')
 }
 
 export function WalletExperienceSetup({

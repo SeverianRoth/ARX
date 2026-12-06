@@ -345,6 +345,7 @@ interface PreviewKeyLease {
     owner: string
     replacement: boolean
   }
+  accountLane?: string
   customEvmNetwork?: CustomEvmNetworkDefinition
 }
 
@@ -499,6 +500,7 @@ export class TransactionService {
   readonly #publicStateStore?: PublicStateStore
   readonly #evmTransactions: EvmTransactionCoordinator
   readonly #leases = new Map<string, PreviewKeyLease>()
+  readonly #accountSendQueues = new Map<string, Promise<void>>()
   readonly accountDeriver: ChainAccountDeriver
 
   constructor(
@@ -608,13 +610,20 @@ export class TransactionService {
     seed: Buffer,
     draft: WalletSendDraft
   ): Promise<WalletTransactionPreview> {
-    const chainId = existingChainIdForNetwork(draft.networkId)
-    if (draft.sendMax && chainId !== 'evm') {
-      throw new Error(
-        'Send Max is currently available only for EVM native assets and tokens'
-      )
+    let key: SigningKeyReference
+    let chainId: ReturnType<typeof existingChainIdForNetwork>
+    try {
+      chainId = existingChainIdForNetwork(draft.networkId)
+      if (draft.sendMax && chainId !== 'evm') {
+        throw new Error(
+          'Send Max is currently available only for EVM native assets and tokens'
+        )
+      }
+      key = this.#keys.addVault(chainId, seed, profile.accountIndex)
+    } catch (error) {
+      seed.fill(0)
+      throw error
     }
-    const key = this.#keys.addVault(chainId, seed, profile.accountIndex)
     try {
       const adapter = await this.#adapter(draft.networkId)
       const account = walletChainAccount(profile, draft.networkId, key)
@@ -969,11 +978,18 @@ export class TransactionService {
   ): Promise<WalletTransactionPreview> {
     const adapterAssetId =
       draft.assetId === 'trx' ? TRON_ASSET_TRX : TRON_ASSET_USDT
+    let amountAtomic: string
+    try {
+      amountAtomic = parseDecimalUnits(draft.amount, 6).toString()
+    } catch (error) {
+      entropy.fill(0)
+      throw error
+    }
     const preview = await this.previewTronSend(profile, entropy, {
       networkId: draft.networkId,
       assetId: adapterAssetId,
       to: draft.to,
-      amountAtomic: parseDecimalUnits(draft.amount, 6).toString(),
+      amountAtomic,
       ...(draft.memo ? { memo: draft.memo } : {}),
       ...(draft.rawMemoHex ? { rawMemoHex: draft.rawMemoHex } : {})
     })
@@ -2005,7 +2021,7 @@ export class TransactionService {
       checkpoint: WalletSignedTransactionCheckpoint
     ) => Promise<void> | void
   ): Promise<WalletBroadcastResult> {
-    const lease = this.#leases.get(previewId)
+    const lease = this.#takeLease(previewId)
     const profileId = lease?.profileId
     const confirmPrepared = () =>
       this.#store.confirm(
@@ -2084,6 +2100,18 @@ export class TransactionService {
               : await adapter!.broadcastPrepared(verified)
           } catch (error) {
             if (
+              checkpoint &&
+              this.#journal &&
+              error instanceof ChainAdapterError &&
+              (!error.retryable ||
+                error.code === 'insufficient_balance' ||
+                error.code === 'invalid_request' ||
+                error.code === 'stale_state' ||
+                error.code === 'preview_expired')
+            ) {
+              await this.#journal.markFailed(checkpoint).catch(() => undefined)
+            }
+            if (
               tronCheckpoint &&
               this.#tronJournal &&
               error instanceof ChainAdapterError &&
@@ -2158,7 +2186,15 @@ export class TransactionService {
         }
       )
     try {
-      if (!lease?.evmLane) return await confirmPrepared()
+      if (!lease?.evmLane) {
+        if (lease?.accountLane) {
+          return await this.#runAccountExclusive(
+            lease.accountLane,
+            confirmPrepared
+          )
+        }
+        return await confirmPrepared()
+      }
       return await this.#evmTransactions.runExclusive(
         lease.evmLane.networkId,
         lease.evmLane.owner,
@@ -2189,11 +2225,12 @@ export class TransactionService {
         }
       )
     } finally {
-      this.#release(previewId)
+      this.#disposeLease(lease)
     }
   }
 
   async signOnly(previewId: string): Promise<WalletSignedTransactionResult> {
+    const lease = this.#takeLease(previewId)
     try {
       return await this.#store.confirm(
         previewId,
@@ -2210,7 +2247,7 @@ export class TransactionService {
         })
       )
     } finally {
-      this.#release(previewId)
+      this.#disposeLease(lease)
     }
   }
 
@@ -2224,21 +2261,28 @@ export class TransactionService {
     seed: Buffer,
     request: EvmPendingTransactionActionRequest
   ): Promise<WalletTransactionPreview> {
-    if (!this.#journal) {
-      throw new Error('The EVM transaction journal is unavailable')
+    let key: SigningKeyReference
+    let original: Awaited<ReturnType<EvmTransactionJournal['getTransaction']>>
+    try {
+      if (!this.#journal) {
+        throw new Error('The EVM transaction journal is unavailable')
+      }
+      original = await this.#journal.getTransaction(profile.id, request.txid)
+      if (
+        !original ||
+        original.networkId !== request.networkId ||
+        (original.operation !== 'send' && original.operation !== 'speed-up') ||
+        (original.status !== 'signed' &&
+          original.status !== 'submitted' &&
+          original.status !== 'reorged')
+      ) {
+        throw new Error('This EVM transaction is no longer replaceable')
+      }
+      key = this.#keys.addVault('evm', seed, profile.accountIndex)
+    } catch (error) {
+      seed.fill(0)
+      throw error
     }
-    const original = await this.#journal.getTransaction(profile.id, request.txid)
-    if (
-      !original ||
-      original.networkId !== request.networkId ||
-      (original.operation !== 'send' && original.operation !== 'speed-up') ||
-      (original.status !== 'signed' &&
-        original.status !== 'submitted' &&
-        original.status !== 'reorged')
-    ) {
-      throw new Error('This EVM transaction is no longer replaceable')
-    }
-    const key = this.#keys.addVault('evm', seed, profile.accountIndex)
     try {
       const transaction = await prepareEvmPendingTransactionAction(
         this.#transport,
@@ -2486,24 +2530,59 @@ export class TransactionService {
             replacement: Boolean(transaction.chainData.replacement)
           }
         : undefined
+    const accountLane =
+      !evmLane && transaction.intent.from
+        ? `${transaction.networkId}:${transaction.intent.from.toLowerCase()}`
+        : undefined
     this.#leases.set(preview.id, {
       key,
       timer,
       profileId,
       ...options,
-      ...(evmLane ? { evmLane } : {})
+      ...(evmLane ? { evmLane } : {}),
+      ...(accountLane ? { accountLane } : {})
     })
     return preview
   }
 
-  #release(previewId: string): void {
+  #takeLease(previewId: string): PreviewKeyLease | undefined {
     const lease = this.#leases.get(previewId)
-    if (!lease) return
+    if (!lease) return undefined
     this.#leases.delete(previewId)
+    clearTimeout(lease.timer)
+    return lease
+  }
+
+  #disposeLease(lease: PreviewKeyLease | undefined): void {
+    if (!lease) return
     clearTimeout(lease.timer)
     this.#keys.dispose(lease.key)
     if (lease.disposeAdapter) {
       void Promise.resolve(lease.disposeAdapter()).catch(() => undefined)
+    }
+  }
+
+  #release(previewId: string): void {
+    this.#disposeLease(this.#takeLease(previewId))
+  }
+
+  async #runAccountExclusive<T>(
+    laneKey: string,
+    operation: () => Promise<T>
+  ): Promise<T> {
+    const previous = this.#accountSendQueues.get(laneKey) ?? Promise.resolve()
+    const current = previous.then(operation, operation)
+    const cleanup = current.then(
+      () => undefined,
+      () => undefined
+    )
+    this.#accountSendQueues.set(laneKey, cleanup)
+    try {
+      return await current
+    } finally {
+      if (this.#accountSendQueues.get(laneKey) === cleanup) {
+        this.#accountSendQueues.delete(laneKey)
+      }
     }
   }
 }

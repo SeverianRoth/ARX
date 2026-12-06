@@ -22,7 +22,9 @@ import {
 
 const RESET_APPROVAL_GAS_FALLBACK = 55_000n
 const EXACT_APPROVAL_GAS_FALLBACK = 65_000n
-const NONCE_CANCEL_GAS_LIMIT = 21_000n
+export const NONCE_CANCEL_GAS_LIMIT = 21_000n
+const CANCEL_FEE_BUMP_NUMERATOR = 120n
+const CANCEL_FEE_BUMP_DENOMINATOR = 100n
 const GAS_MARGIN_NUMERATOR = 125n
 const GAS_MARGIN_DENOMINATOR = 100n
 const CONFIRMATION_TIMEOUT_MS = 180_000
@@ -32,6 +34,7 @@ const SHORT_DEADLINE_PRIORITY_FEE_FLOOR_WEI = 5_000_000n
 const SHORT_DEADLINE_PRIORITY_FEE_CAP_WEI = 2_000_000_000n
 
 export const CROSS_CHAIN_ERC20_INTERFACE = new Interface([
+  'function balanceOf(address owner) view returns (uint256)',
   'function allowance(address owner,address spender) view returns (uint256)',
   'function approve(address spender,uint256 amount) returns (bool)'
 ])
@@ -125,6 +128,20 @@ function decodeUint(data: string, label: string): bigint {
     throw new Error(`ERC-20 ${label} returned an invalid value`)
   }
   return value
+}
+
+export async function readErc20Balance(
+  provider: JsonRpcProvider,
+  tokenAddress: string,
+  owner: string
+): Promise<bigint> {
+  const data = await provider.call({
+    to: getAddress(tokenAddress),
+    data: CROSS_CHAIN_ERC20_INTERFACE.encodeFunctionData('balanceOf', [
+      getAddress(owner)
+    ])
+  })
+  return decodeUint(data, 'balanceOf')
 }
 
 export async function readExactAllowance(
@@ -345,6 +362,44 @@ function feeFields(
   )
 }
 
+function bumpReplacementFee(value: bigint): bigint {
+  if (value <= 0n) return 1n
+  const bumped =
+    (value * CANCEL_FEE_BUMP_NUMERATOR + CANCEL_FEE_BUMP_DENOMINATOR - 1n) /
+    CANCEL_FEE_BUMP_DENOMINATOR
+  return bumped > value ? bumped : value + 1n
+}
+
+/**
+ * Produces >=20%-bumped replacement fee fields so a pre-signed same-nonce
+ * cancellation can replace a pending transaction in standard EVM mempools.
+ */
+export function crossChainEvmReplacementFeeFields(
+  fees: TransactionRequest
+): TransactionRequest {
+  if (
+    fees.type === 2 &&
+    fees.maxFeePerGas != null &&
+    fees.maxPriorityFeePerGas != null
+  ) {
+    const maxFeePerGas = bumpReplacementFee(BigInt(fees.maxFeePerGas))
+    const bumpedPriority = bumpReplacementFee(BigInt(fees.maxPriorityFeePerGas))
+    return {
+      type: 2,
+      maxFeePerGas,
+      maxPriorityFeePerGas:
+        bumpedPriority > maxFeePerGas ? maxFeePerGas : bumpedPriority
+    }
+  }
+  if (fees.gasPrice != null) {
+    return {
+      type: 0,
+      gasPrice: bumpReplacementFee(BigInt(fees.gasPrice))
+    }
+  }
+  throw new Error('Cross-chain replacement fee fields are missing gas pricing')
+}
+
 function transactionIntent(input: TransactionRequest): {
   readonly to: string
   readonly data: string
@@ -386,6 +441,12 @@ function assertSignedIntent(
   }
 }
 
+export interface EvmCrossChainTokenBalanceCheck {
+  readonly tokenAddress: string
+  readonly requiredAmount: bigint
+  readonly tokenSymbol?: string
+}
+
 export async function signEvmCrossChainBatch(input: {
   readonly runtime: DirectEvmSwapRuntime
   readonly publicProvider: JsonRpcProvider
@@ -405,6 +466,16 @@ export async function signEvmCrossChainBatch(input: {
    * approval transaction ahead of it has confirmed.
    */
   readonly sourceGasLimit?: bigint
+  /**
+   * Optional explicit ERC-20 source balance check so signing/approvals fail
+   * closed before touching nonce or approval state when balance is insufficient.
+   */
+  readonly tokenBalanceCheck?: EvmCrossChainTokenBalanceCheck
+  /**
+   * Optional reviewed maximum total gas fee (in wei, excluding protocol value)
+   * covering authorizations + source transaction execution.
+   */
+  readonly reviewedMaxGasFeeAtomic?: bigint
 }): Promise<SignedEvmCrossChainBatch> {
   const owner = getAddress(input.signer.address)
   const sourceIntent = transactionIntent(input.sourceTransaction)
@@ -413,6 +484,32 @@ export async function signEvmCrossChainBatch(input: {
     BigInt(input.sourceTransaction.chainId) !== BigInt(input.runtime.chainId)
   ) {
     throw new Error('Cross-chain source transaction names the wrong chain')
+  }
+  const exactApproval = [...input.authorizations]
+    .reverse()
+    .find((authorization) => authorization.kind === 'approval')
+  const effectiveTokenCheck =
+    input.tokenBalanceCheck ??
+    (exactApproval && typeof input.publicProvider.call === 'function'
+      ? {
+          tokenAddress: exactApproval.tokenAddress,
+          requiredAmount: exactApproval.amount
+        }
+      : undefined)
+  if (effectiveTokenCheck) {
+    if (effectiveTokenCheck.requiredAmount <= 0n) {
+      throw new Error('Cross-chain source token amount must be positive')
+    }
+    const tokenBalance = await readErc20Balance(
+      input.publicProvider,
+      effectiveTokenCheck.tokenAddress,
+      owner
+    )
+    if (tokenBalance < effectiveTokenCheck.requiredAmount) {
+      throw new Error(
+        `Insufficient ${effectiveTokenCheck.tokenSymbol ?? 'token'} balance for the cross-chain route`
+      )
+    }
   }
   const [baseNonce, currentFeeData, estimatedSourceGas] = await Promise.all([
     input.runtime.getPendingNonce(input.privateProvider, owner),
@@ -432,6 +529,57 @@ export async function signEvmCrossChainBatch(input: {
     currentFeeData,
     input.minimumPriorityFeePerGas
   )
+  const sourceGasLimit = crossChainEvmGasLimitWithMargin(estimatedSourceGas)
+  const maximumFeeValue =
+    'maxFeePerGas' in fees ? fees.maxFeePerGas : fees.gasPrice
+  if (maximumFeeValue == null) {
+    throw new Error(
+      `${input.runtime.displayName} RPC omitted its maximum gas fee`
+    )
+  }
+  const maximumFeePerGas = BigInt(maximumFeeValue)
+  const normalGasLimit =
+    sourceGasLimit +
+    input.authorizations.reduce(
+      (total, authorization) =>
+        total + crossChainEvmGasLimitWithMargin(authorization.gasLimit),
+      0n
+    )
+  if (input.reviewedMaxGasFeeAtomic !== undefined) {
+    if (
+      input.reviewedMaxGasFeeAtomic <= 0n ||
+      normalGasLimit * maximumFeePerGas > input.reviewedMaxGasFeeAtomic
+    ) {
+      throw new Error(
+        'The cross-chain transaction exceeds the reviewed maximum gas fee limit'
+      )
+    }
+  }
+  const cancelFees = exactApproval
+    ? crossChainEvmReplacementFeeFields(fees)
+    : undefined
+  const cancelMaximumFeePerGas = cancelFees
+    ? BigInt(
+        'maxFeePerGas' in cancelFees && cancelFees.maxFeePerGas != null
+          ? cancelFees.maxFeePerGas
+          : cancelFees.gasPrice!
+      )
+    : 0n
+  const requiredBalance =
+    sourceIntent.value +
+    crossChainEvmMaximumRequiredGasLimit(
+      estimatedSourceGas,
+      input.authorizations
+    ) *
+      maximumFeePerGas +
+    (exactApproval ? NONCE_CANCEL_GAS_LIMIT * cancelMaximumFeePerGas : 0n)
+  const availableBalance = await input.publicProvider.getBalance(owner)
+  if (availableBalance < requiredBalance) {
+    throw new Error(
+      `Insufficient ${input.runtime.nativeSymbol} for the source amount, maximum gas, and conditional approval cleanup`
+    )
+  }
+
   const authorizationTransactions: CrossChainAuthorizationTransaction[] = []
   for (const [index, authorization] of input.authorizations.entries()) {
     const nonce = baseNonce + index
@@ -471,28 +619,6 @@ export async function signEvmCrossChainBatch(input: {
   }
 
   const sourceNonce = baseNonce + authorizationTransactions.length
-  const sourceGasLimit = crossChainEvmGasLimitWithMargin(estimatedSourceGas)
-  const maximumFeeValue =
-    'maxFeePerGas' in fees ? fees.maxFeePerGas : fees.gasPrice
-  if (maximumFeeValue == null) {
-    throw new Error(
-      `${input.runtime.displayName} RPC omitted its maximum gas fee`
-    )
-  }
-  const maximumFeePerGas = BigInt(maximumFeeValue)
-  const requiredBalance =
-    sourceIntent.value +
-    crossChainEvmMaximumRequiredGasLimit(
-      estimatedSourceGas,
-      input.authorizations
-    ) *
-      maximumFeePerGas
-  const availableBalance = await input.publicProvider.getBalance(owner)
-  if (availableBalance < requiredBalance) {
-    throw new Error(
-      `Insufficient ${input.runtime.nativeSymbol} for the source amount, maximum gas, and conditional approval cleanup`
-    )
-  }
   const sourceRawTransaction = await input.signer.signTransaction({
     chainId: input.runtime.chainId,
     nonce: sourceNonce,
@@ -508,10 +634,7 @@ export async function signEvmCrossChainBatch(input: {
     ...sourceIntent
   })
   const approvalCleanupTransactions: CrossChainApprovalCleanupTransaction[] = []
-  const exactApproval = [...input.authorizations]
-    .reverse()
-    .find((authorization) => authorization.kind === 'approval')
-  if (exactApproval) {
+  if (exactApproval && cancelFees) {
     const cancelRawTransaction = await input.signer.signTransaction({
       chainId: input.runtime.chainId,
       nonce: sourceNonce,
@@ -519,7 +642,7 @@ export async function signEvmCrossChainBatch(input: {
       data: '0x',
       value: 0n,
       gasLimit: NONCE_CANCEL_GAS_LIMIT,
-      ...fees
+      ...cancelFees
     })
     const cancel = Transaction.from(cancelRawTransaction)
     assertSignedIntent(cancel, {

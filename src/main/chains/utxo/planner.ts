@@ -42,6 +42,7 @@ interface Candidate {
   inputs: readonly HydratedUtxo[]
   outputs: readonly PlannedOutput[]
   fee: bigint
+  noChangeFee: bigint
   estimatedVbytes: number
   amount: bigint
   change: bigint
@@ -222,6 +223,7 @@ function candidateFor(
         }))
       ],
       fee: withChangeEstimate.fee,
+      noChangeFee: noChangeEstimate.fee,
       estimatedVbytes: withChangeEstimate.vbytes,
       amount,
       change,
@@ -239,6 +241,7 @@ function candidateFor(
       }))
     ],
     fee: total - amount,
+    noChangeFee: noChangeEstimate.fee,
     estimatedVbytes: noChangeEstimate.vbytes,
     amount,
     change: 0n,
@@ -246,25 +249,81 @@ function candidateFor(
   }
 }
 
-function candidateScore(candidate: Candidate): readonly [bigint, number, string] {
-  const waste = candidate.fee + candidate.change
+function inputVbytes(
+  definition: UtxoChainDefinition,
+  addressType: UtxoAddressType
+): bigint {
+  const weight = definition.inputWeights[addressType]
+  return BigInt(
+    addressType === 'legacy'
+      ? weight.baseBytes
+      : Math.ceil((weight.baseBytes * 4 + weight.witnessBytes) / 4)
+  )
+}
+
+function candidateScore(
+  candidate: Candidate,
+  definition: UtxoChainDefinition,
+  changeScript: Uint8Array,
+  feeRate: bigint
+): readonly [bigint, bigint, number, string] {
+  // Bitcoin Core Murch waste metric in quarter-units for exact bigint math:
+  // returned change is NOT wasted fee; only input rate-delta, change
+  // creation+future-spend cost, or burned changeless excess count as waste.
+  const feeRateScaled = feeRate * 4n
+  const minimumRateScaled = definition.minimumFeeRateAtomicPerVbyte * 4n
+  const maximumLongTermScaled = feeRate * 3n
+  const longTermRateScaled =
+    minimumRateScaled < maximumLongTermScaled
+      ? minimumRateScaled
+      : maximumLongTermScaled
+  const inputRateDelta = feeRateScaled - longTermRateScaled
+  const totalInputVbytes = candidate.inputs.reduce(
+    (total, input) => total + inputVbytes(definition, input.addressType),
+    0n
+  )
+  const inputWasteScaled = totalInputVbytes * inputRateDelta
+  let outputWasteScaled: bigint
+  if (candidate.change > 0n) {
+    const changeCreationScaled =
+      BigInt(outputBytes(changeScript)) * feeRateScaled
+    const changeSpendVbytes = BigInt(isWitnessProgram(changeScript) ? 67 : 148)
+    outputWasteScaled =
+      changeCreationScaled + changeSpendVbytes * longTermRateScaled
+  } else {
+    const burnedExcess =
+      candidate.fee > candidate.noChangeFee
+        ? candidate.fee - candidate.noChangeFee
+        : 0n
+    outputWasteScaled = burnedExcess * 4n
+  }
+  const wasteScaled = inputWasteScaled + outputWasteScaled
   const outpoints = candidate.inputs
     .map((input) => `${input.txid}:${input.vout.toString().padStart(10, '0')}`)
     .join('|')
-  return [waste, candidate.inputs.length, outpoints]
+  return [wasteScaled, candidate.fee, candidate.inputs.length, outpoints]
 }
 
-function betterCandidate(left: Candidate | undefined, right: Candidate): Candidate {
+function betterCandidate(
+  left: Candidate | undefined,
+  right: Candidate,
+  definition: UtxoChainDefinition,
+  changeScript: Uint8Array,
+  feeRate: bigint
+): Candidate {
   if (!left) return right
-  const leftScore = candidateScore(left)
-  const rightScore = candidateScore(right)
+  const leftScore = candidateScore(left, definition, changeScript, feeRate)
+  const rightScore = candidateScore(right, definition, changeScript, feeRate)
   if (rightScore[0] !== leftScore[0]) {
     return rightScore[0] < leftScore[0] ? right : left
   }
   if (rightScore[1] !== leftScore[1]) {
     return rightScore[1] < leftScore[1] ? right : left
   }
-  return rightScore[2] < leftScore[2] ? right : left
+  if (rightScore[2] !== leftScore[2]) {
+    return rightScore[2] < leftScore[2] ? right : left
+  }
+  return rightScore[3] < leftScore[3] ? right : left
 }
 
 function searchCandidates(
@@ -287,7 +346,9 @@ function searchCandidates(
       feeRate,
       trailingOutputs
     )
-    if (candidate) best = betterCandidate(best, candidate)
+    if (candidate) {
+      best = betterCandidate(best, candidate, definition, changeScript, feeRate)
+    }
   }
 
   for (const utxo of available) consider([utxo])
@@ -462,6 +523,7 @@ export function planUtxoSpend(input: PlanUtxoSpendInput): UtxoPlan {
           }))
         ],
         fee,
+        noChangeFee: fee,
         estimatedVbytes: estimated.vbytes,
         amount,
         change: 0n,

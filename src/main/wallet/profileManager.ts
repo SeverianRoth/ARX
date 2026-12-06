@@ -132,6 +132,8 @@ export class WalletProfileManager {
   }
   readonly #visibilityListeners = new Set<ProfileVisibilityListener>()
   #initialization: Promise<void> | null = null
+  #operationQueue: Promise<void> = Promise.resolve()
+  #writeQueue: Promise<void> = Promise.resolve()
 
   constructor(options: {
     main: WalletEngine
@@ -239,151 +241,163 @@ export class WalletProfileManager {
   async configureExperience(
     mode: WalletExperienceMode
   ): Promise<WalletProfileState> {
-    await this.initialize()
-    if (!WALLET_EXPERIENCE_MODES.includes(mode)) {
-      throw new Error('ARX wallet experience is invalid')
-    }
-    if (this.#experienceMode !== null) {
-      if (this.#experienceMode !== mode) {
-        throw new Error(
-          'The first-run experience is already configured; manage wallets and assets in Settings'
+    return this.#runExclusive(async () => {
+      await this.initialize()
+      if (!WALLET_EXPERIENCE_MODES.includes(mode)) {
+        throw new Error('ARX wallet experience is invalid')
+      }
+      if (this.#experienceMode !== null) {
+        if (this.#experienceMode !== mode) {
+          throw new Error(
+            'The first-run experience is already configured; manage wallets and assets in Settings'
+          )
+        }
+        return this.getProfileState()
+      }
+
+      if (mode === 'privacy') {
+        if (!(await this.#engines.anonymous.getStatus()).hasProfile) {
+          await this.#engines.anonymous.createWallet()
+        }
+        this.#availableProfiles.anonymous = true
+        this.#visibleProfiles.anonymous = true
+        await Promise.all([
+          this.#engines.main.initializeAssetVisibility(
+            PRIVACY_DEFAULT_VISIBLE_ASSET_IDS,
+            true
+          ),
+          this.#engines.anonymous.initializeAssetVisibility(
+            PRIVACY_DEFAULT_VISIBLE_ASSET_IDS,
+            true
+          )
+        ])
+      } else {
+        await this.#engines.main.initializeAssetVisibility(
+          SIMPLE_DEFAULT_VISIBLE_ASSET_IDS,
+          true
         )
       }
+
+      if (this.#availableProfiles.agent) {
+        await this.#engines.agent.initializeAssetVisibility(
+          mode === 'privacy'
+            ? PRIVACY_DEFAULT_VISIBLE_ASSET_IDS
+            : SIMPLE_DEFAULT_VISIBLE_ASSET_IDS
+        )
+      }
+      this.#experienceMode = mode
+      await this.#persistSelection()
       return this.getProfileState()
-    }
-
-    if (mode === 'privacy') {
-      if (!(await this.#engines.anonymous.getStatus()).hasProfile) {
-        await this.#engines.anonymous.createWallet()
-      }
-      this.#availableProfiles.anonymous = true
-      this.#visibleProfiles.anonymous = true
-      await Promise.all([
-        this.#engines.main.initializeAssetVisibility(
-          PRIVACY_DEFAULT_VISIBLE_ASSET_IDS,
-          true
-        ),
-        this.#engines.anonymous.initializeAssetVisibility(
-          PRIVACY_DEFAULT_VISIBLE_ASSET_IDS,
-          true
-        )
-      ])
-    } else {
-      await this.#engines.main.initializeAssetVisibility(
-        SIMPLE_DEFAULT_VISIBLE_ASSET_IDS,
-        true
-      )
-    }
-
-    if (this.#availableProfiles.agent) {
-      await this.#engines.agent.initializeAssetVisibility(
-        mode === 'privacy'
-          ? PRIVACY_DEFAULT_VISIBLE_ASSET_IDS
-          : SIMPLE_DEFAULT_VISIBLE_ASSET_IDS
-      )
-    }
-    this.#experienceMode = mode
-    await this.#persistSelection()
-    return this.getProfileState()
+    })
   }
 
   async switchProfile(
     profile: OperationalWalletProfileKind
   ): Promise<WalletProfileState> {
-    await this.initialize()
-    if (profile === this.#activeProfile) return this.getProfileState()
-    const status = await this.#engines[profile].getStatus()
-    if (!status.hasProfile) {
-      throw new Error(`${this.#profileLabel(profile)} wallet has not been created`)
-    }
-    if (profile !== 'main' && !this.#visibleProfiles[profile]) {
-      throw new Error(`${this.#profileLabel(profile)} wallet is hidden`)
-    }
-    this.getActiveEngine().cancelPendingAuthorizations()
-    this.#activeProfile = profile
-    await this.#persistSelection()
-    return this.getProfileState()
+    return this.#runExclusive(async () => {
+      await this.initialize()
+      if (profile === this.#activeProfile) return this.getProfileState()
+      const status = await this.#engines[profile].getStatus()
+      if (!status.hasProfile) {
+        throw new Error(`${this.#profileLabel(profile)} wallet has not been created`)
+      }
+      if (profile !== 'main' && !this.#visibleProfiles[profile]) {
+        throw new Error(`${this.#profileLabel(profile)} wallet is hidden`)
+      }
+      this.getActiveEngine().cancelPendingAuthorizations()
+      this.#activeProfile = profile
+      await this.#persistSelection()
+      return this.getProfileState()
+    })
   }
 
   async createAgentWallet(): Promise<WalletProfileState> {
-    await this.initialize()
-    const existing = await this.#engines.agent.getStatus()
-    if (!existing.hasProfile) {
-      await this.#engines.agent.createWallet()
-      await this.#engines.agent.initializeAssetVisibility(
-        this.#experienceMode === 'privacy'
-          ? PRIVACY_DEFAULT_VISIBLE_ASSET_IDS
-          : SIMPLE_DEFAULT_VISIBLE_ASSET_IDS
-      )
-    }
-    this.#availableProfiles.agent = true
-    this.#visibleProfiles.agent = true
-    await this.#persistSelection()
-    return this.getProfileState()
+    return this.#runExclusive(async () => {
+      await this.initialize()
+      const existing = await this.#engines.agent.getStatus()
+      if (!existing.hasProfile) {
+        await this.#engines.agent.createWallet()
+        await this.#engines.agent.initializeAssetVisibility(
+          this.#experienceMode === 'privacy'
+            ? PRIVACY_DEFAULT_VISIBLE_ASSET_IDS
+            : SIMPLE_DEFAULT_VISIBLE_ASSET_IDS
+        )
+      }
+      this.#availableProfiles.agent = true
+      this.#visibleProfiles.agent = true
+      await this.#persistSelection()
+      return this.getProfileState()
+    })
   }
 
   async createAnonymousWallet(): Promise<WalletProfileState> {
-    await this.initialize()
-    const existing = await this.#engines.anonymous.getStatus()
-    if (!existing.hasProfile) {
-      await this.#engines.anonymous.createWallet()
-    }
-    this.#availableProfiles.anonymous = true
-    this.#visibleProfiles.anonymous = true
+    return this.#runExclusive(async () => {
+      await this.initialize()
+      const existing = await this.#engines.anonymous.getStatus()
+      if (!existing.hasProfile) {
+        await this.#engines.anonymous.createWallet()
+      }
+      this.#availableProfiles.anonymous = true
+      this.#visibleProfiles.anonymous = true
 
-    if (this.#experienceMode !== 'privacy') {
-      // Persist the transition before touching each catalog. If ARX is closed
-      // between writes, initialization resumes the exact same expansion.
-      this.#experienceMode = 'privacy'
-      this.#privacyUpgradePending = true
+      if (this.#experienceMode !== 'privacy') {
+        // Persist the transition before touching each catalog. If ARX is closed
+        // between writes, initialization resumes the exact same expansion.
+        this.#experienceMode = 'privacy'
+        this.#privacyUpgradePending = true
+        await this.#persistSelection()
+        await this.#applyPrivacyExpansion()
+      } else if (!existing.hasProfile) {
+        await this.#engines.anonymous.initializeAssetVisibility(
+          PRIVACY_DEFAULT_VISIBLE_ASSET_IDS
+        )
+      }
       await this.#persistSelection()
-      await this.#applyPrivacyExpansion()
-    } else if (!existing.hasProfile) {
-      await this.#engines.anonymous.initializeAssetVisibility(
-        PRIVACY_DEFAULT_VISIBLE_ASSET_IDS
-      )
-    }
-    await this.#persistSelection()
-    return this.getProfileState()
+      return this.getProfileState()
+    })
   }
 
   async completePrivacyUpgrade(): Promise<WalletProfileState> {
-    await this.initialize()
-    if (!this.#privacyUpgradePending) return this.getProfileState()
-    if (
-      this.#experienceMode !== 'privacy' ||
-      !this.#availableProfiles.anonymous
-    ) {
-      throw new Error('The Privacy focused wallet upgrade is incomplete')
-    }
-    this.#privacyUpgradePending = false
-    await this.#persistSelection()
-    return this.getProfileState()
+    return this.#runExclusive(async () => {
+      await this.initialize()
+      if (!this.#privacyUpgradePending) return this.getProfileState()
+      if (
+        this.#experienceMode !== 'privacy' ||
+        !this.#availableProfiles.anonymous
+      ) {
+        throw new Error('The Privacy focused wallet upgrade is incomplete')
+      }
+      this.#privacyUpgradePending = false
+      await this.#persistSelection()
+      return this.getProfileState()
+    })
   }
 
   async setProfileVisibility(
     profile: SecondaryWalletProfileKind,
     visible: boolean
   ): Promise<WalletProfileState> {
-    await this.initialize()
-    if (!(await this.#engines[profile].getStatus()).hasProfile) {
-      throw new Error(`${this.#profileLabel(profile)} wallet has not been created`)
-    }
-    if (this.#visibleProfiles[profile] === visible) {
-      return this.getProfileState()
-    }
-    if (!visible && this.#activeProfile === profile) {
-      this.getActiveEngine().cancelPendingAuthorizations()
-      this.#activeProfile = 'main'
-    }
-    this.#visibleProfiles[profile] = visible
-    await this.#persistSelection()
-    await Promise.all(
-      [...this.#visibilityListeners].map((listener) =>
-        listener(profile, visible)
+    return this.#runExclusive(async () => {
+      await this.initialize()
+      if (!(await this.#engines[profile].getStatus()).hasProfile) {
+        throw new Error(`${this.#profileLabel(profile)} wallet has not been created`)
+      }
+      if (this.#visibleProfiles[profile] === visible) {
+        return this.getProfileState()
+      }
+      if (!visible && this.#activeProfile === profile) {
+        this.getActiveEngine().cancelPendingAuthorizations()
+        this.#activeProfile = 'main'
+      }
+      this.#visibleProfiles[profile] = visible
+      await this.#persistSelection()
+      await Promise.all(
+        [...this.#visibilityListeners].map((listener) =>
+          listener(profile, visible)
+        )
       )
-    )
-    return this.getProfileState()
+      return this.getProfileState()
+    })
   }
 
   async getLinkedProfileReceiveAddress(request: {
@@ -407,7 +421,17 @@ export class WalletProfileManager {
       const status = await target.getStatus()
       const address = status.profile?.evmAddress
       if (!address) throw new Error(`${label} wallet address is unavailable`)
+      const catalog = await target.getAssetCatalog()
+      const hasNetwork = catalog.customEvmNetworks.some(
+        (network) => network.id === request.networkId
+      )
+      if (!hasNetwork) {
+        throw new Error(`Custom network is not configured on ${label} wallet`)
+      }
       return { ...request, label, address }
+    }
+    if (request.assetId.startsWith('custom-')) {
+      throw new Error('Custom assets require their matching custom network')
     }
     const receive = await target.getReceiveAddress({
       assetId: request.assetId as WalletAssetId,
@@ -570,22 +594,38 @@ export class WalletProfileManager {
   }
 
   async #persistSelection(): Promise<void> {
-    await mkdir(dirname(this.#selectionPath), { recursive: true, mode: 0o700 })
-    await writeFileAtomic(
-      this.#selectionPath,
-      `${JSON.stringify(
-        {
-          version: 4,
-          experienceMode: this.#experienceMode,
-          privacyUpgradePending: this.#privacyUpgradePending,
-          activeProfile: this.#activeProfile,
-          visibleProfiles: this.#visibleProfiles
-        },
-        null,
-        2
-      )}\n`,
-      { encoding: 'utf8', mode: 0o600 }
+    const serialized = `${JSON.stringify(
+      {
+        version: 4,
+        experienceMode: this.#experienceMode,
+        privacyUpgradePending: this.#privacyUpgradePending,
+        activeProfile: this.#activeProfile,
+        visibleProfiles: this.#visibleProfiles
+      },
+      null,
+      2
+    )}\n`
+    const operation = this.#writeQueue.then(async () => {
+      await mkdir(dirname(this.#selectionPath), { recursive: true, mode: 0o700 })
+      await writeFileAtomic(this.#selectionPath, serialized, {
+        encoding: 'utf8',
+        mode: 0o600
+      })
+    })
+    this.#writeQueue = operation.then(
+      () => undefined,
+      () => undefined
     )
+    await operation
+  }
+
+  #runExclusive<T>(operation: () => Promise<T>): Promise<T> {
+    const result = this.#operationQueue.then(operation)
+    this.#operationQueue = result.then(
+      () => undefined,
+      () => undefined
+    )
+    return result
   }
 
   #profileLabel(profile: OperationalWalletProfileKind): string {

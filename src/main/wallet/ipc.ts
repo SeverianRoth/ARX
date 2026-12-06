@@ -122,7 +122,7 @@ const swapSlippageSettingSchema = z
   .strict()
 const swapSettingsPatchSchema = z
   .object({
-    version: z.literal(3).optional(),
+    version: z.literal(9).optional(),
     fromAssetOptionId: swapAssetOptionIdSchema.optional(),
     toAssetOptionId: swapAssetOptionIdSchema.optional(),
     selectedProviderId: z.enum(SWAP_PROVIDER_IDS).optional(),
@@ -158,7 +158,7 @@ const walletRefreshRequestSchema = z
   .strict()
 const walletSendDraftSchema = assetNetworkRequestSchema
   .extend({
-    to: z.string().trim().min(1).max(256),
+    to: z.string().trim().min(1).max(512),
     amount: z.string().trim().min(1).max(120),
     sendMax: z.boolean().optional()
   })
@@ -495,10 +495,17 @@ export function registerWalletIpc(
   handle(ARX_IPC.walletRestore, (_event, mnemonic: unknown) =>
     engine.restoreWallet(mnemonicSchema.parse(mnemonic))
   )
-  handle(ARX_IPC.walletReplace, async (_event, mnemonic: unknown) => {
-    const parsedMnemonic = mnemonicSchema.parse(mnemonic)
-    return engine.replaceWallet(parsedMnemonic)
-  })
+  handle(
+    ARX_IPC.walletReplace,
+    async (_event, mnemonic: unknown, password?: unknown) => {
+      const parsedMnemonic = mnemonicSchema.parse(mnemonic)
+      const parsedPassword =
+        password === undefined || password === ''
+          ? undefined
+          : currentPasswordSchema.parse(password)
+      return engine.replaceWallet(parsedMnemonic, parsedPassword)
+    }
+  )
   handle(ARX_IPC.walletUnlock, (_event, request: unknown) =>
     engine.unlockWallet(walletUnlockRequestSchema.parse(request))
   )
@@ -651,10 +658,16 @@ export function registerWalletIpc(
     }
   )
   handle(ARX_IPC.walletExportPrivateKey, async (_event, request: unknown) => {
-    const parsed = assetNetworkRequestSchema.parse(request)
+    const parsed = assetNetworkRequestSchema
+      .extend({
+        password: currentPasswordSchema.optional()
+      })
+      .strict()
+      .parse(request)
     return engine.exportPrivateKey({
       assetId: parsed.assetId as WalletAssetId,
-      networkId: parsed.networkId as WalletNetworkId
+      networkId: parsed.networkId as WalletNetworkId,
+      ...(parsed.password !== undefined ? { password: parsed.password } : {})
     })
   })
   handle(

@@ -183,7 +183,16 @@ export class AppUpdateService {
       await this.#updater.waitExitThenApplyUpdate(this.#candidate)
       this.#quitApplication()
     } catch (error: unknown) {
-      this.#handleError(error)
+      this.#logger.error('[update] Automatic update installation failed', error)
+      if (this.#candidate) {
+        this.#setState({
+          phase: 'ready',
+          availableVersion: this.#candidate.version,
+          downloadPercent: 100
+        })
+      } else {
+        this.#handleError(error)
+      }
       throw error
     }
     return this.getState()
@@ -191,6 +200,7 @@ export class AppUpdateService {
 
   #handleError(error: unknown): void {
     this.#logger.error('[update] Automatic update failed', error)
+    this.#candidate = null
     this.#setState({
       phase: 'error',
       availableVersion: null,

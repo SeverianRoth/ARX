@@ -1,5 +1,5 @@
 import { styled } from '@linaria/react'
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import type { ARXAppUpdateState } from '../../../shared/update'
 import { isReadyToRestartForUpdate } from '../features/update/updatePresentation'
 
@@ -43,18 +43,26 @@ export function HeaderUpdateAction(): React.JSX.Element | null {
   const [updateState, setUpdateState] =
     useState<ARXAppUpdateState | null>(null)
   const [updateRequested, setUpdateRequested] = useState(false)
+  const mountedRef = useRef(true)
+  const stateSeqRef = useRef(0)
   const updateReady = isReadyToRestartForUpdate(updateState)
 
   useEffect(() => {
-    let mounted = true
-    void window.arxUpdate.getState().then((state) => {
-      if (mounted) setUpdateState(state)
-    })
+    mountedRef.current = true
+    let receivedPush = false
     const unsubscribe = window.arxUpdate.onState((state) => {
-      if (mounted) setUpdateState(state)
+      receivedPush = true
+      stateSeqRef.current += 1
+      if (mountedRef.current) setUpdateState(state)
     })
+    void window.arxUpdate
+      .getState()
+      .then((state) => {
+        if (mountedRef.current && !receivedPush) setUpdateState(state)
+      })
+      .catch(() => undefined)
     return () => {
-      mounted = false
+      mountedRef.current = false
       unsubscribe()
     }
   }, [])
@@ -62,10 +70,18 @@ export function HeaderUpdateAction(): React.JSX.Element | null {
   if (!updateReady && !updateRequested) return null
 
   const applyUpdate = (): void => {
+    const seq = ++stateSeqRef.current
     setUpdateRequested(true)
     void window.arxUpdate.restartAndInstall().catch(() => {
-      setUpdateRequested(false)
-      void window.arxUpdate.getState().then(setUpdateState)
+      if (mountedRef.current) setUpdateRequested(false)
+      void window.arxUpdate
+        .getState()
+        .then((state) => {
+          if (mountedRef.current && stateSeqRef.current === seq) {
+            setUpdateState(state)
+          }
+        })
+        .catch(() => undefined)
     })
   }
 

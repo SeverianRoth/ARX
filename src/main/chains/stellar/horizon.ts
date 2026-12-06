@@ -65,9 +65,15 @@ export interface HorizonPaymentRecord {
   readonly account?: string
   readonly account_muxed?: string
   readonly funder?: string
+  readonly funder_muxed?: string
   readonly into?: string
+  readonly into_muxed?: string
   readonly amount?: string
   readonly starting_balance?: string
+  readonly source_amount?: string
+  readonly source_asset_type?: string
+  readonly source_asset_code?: string
+  readonly source_asset_issuer?: string
   readonly asset_type?: string
   readonly asset_code?: string
   readonly asset_issuer?: string

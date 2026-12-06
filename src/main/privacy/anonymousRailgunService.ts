@@ -61,8 +61,10 @@ export class AnonymousRailgunService {
   readonly #workerEntryPath: string
   readonly #workerClientFactory: typeof RailgunWorkerClient
   readonly #unregisterSessionDisposer: () => void
+  readonly #unregisterProxyRouteChange: () => void
   #client: RailgunWorkerClient | undefined
   #clientIdentity: string | undefined
+  #clientEndpointIdentity: string | undefined
   #status = emptyAnonymousRailgunStatus()
   #startPromise: Promise<void> | undefined
   #retryIdentity: string | undefined
@@ -92,6 +94,17 @@ export class AnonymousRailgunService {
       options.workerClientFactory ?? RailgunWorkerClient
     this.#unregisterSessionDisposer =
       this.#anonymousEngine.registerSessionDisposer(() => this.stop())
+    this.#unregisterProxyRouteChange =
+      this.#proxyService.onRouteChange?.((proxyStatus) => {
+        if (!this.#client && !this.#startPromise) return
+        const nextEndpoint =
+          proxyStatus.ready && proxyStatus.endpoint
+            ? endpointIdentity(proxyStatus.endpoint)
+            : undefined
+        if (!nextEndpoint || nextEndpoint !== this.#clientEndpointIdentity) {
+          void this.stop().catch(() => undefined)
+        }
+      }) ?? (() => undefined)
   }
 
   async getStatus(): Promise<AnonymousRailgunStatus> {
@@ -130,6 +143,7 @@ export class AnonymousRailgunService {
       const failedClient = this.#client
       this.#client = undefined
       this.#clientIdentity = undefined
+      this.#clientEndpointIdentity = undefined
       await failedClient.dispose().catch(() => undefined)
     }
     if (
@@ -171,8 +185,7 @@ export class AnonymousRailgunService {
     const message = await this.#withClient((client) =>
       client.getShieldSignatureMessage()
     )
-    const validator = await (this.#validatorPromise ??=
-      RailgunShieldValidator.create(this.#runtimeDirectory))
+    const validator = await this.#getShieldValidator()
     validator.assertShieldSignatureMessage(message)
     return message
   }
@@ -222,12 +235,7 @@ export class AnonymousRailgunService {
     if (!wallet.unlocked || !wallet.profile) {
       throw new Error('Unlock Anonymous to scan withdrawal activity')
     }
-    const scanner = await (this.#withdrawalScannerPromise ??=
-      RailgunWithdrawalActivityScanner.create({
-        runtimeDirectory: this.#runtimeDirectory,
-        transport: this.#proxyService,
-        network: EVM_NETWORKS.ethereum
-      }))
+    const scanner = await this.#getWithdrawalScanner()
     const report = await scanner.scan({
       asset: input.asset ?? '0zk-usdt',
       selectedNotes: input.selectedNoteEligibilityBlocks.map(
@@ -259,8 +267,7 @@ export class AnonymousRailgunService {
     if (!current.railgunAddress) {
       throw new Error('Anonymous 0zk address is unavailable')
     }
-    const validator = await (this.#validatorPromise ??=
-      RailgunShieldValidator.create(this.#runtimeDirectory))
+    const validator = await this.#getShieldValidator()
     await validator.validate(prepared, {
       amountAtomic: request.amountAtomic,
       asset: request.asset ?? '0zk-usdt',
@@ -278,8 +285,7 @@ export class AnonymousRailgunService {
     if (!current.railgunAddress) {
       throw new Error('Anonymous 0zk address is unavailable')
     }
-    const validator = await (this.#validatorPromise ??=
-      RailgunShieldValidator.create(this.#runtimeDirectory))
+    const validator = await this.#getShieldValidator()
     await validator.validate(prepared, {
       amountAtomic: request.amountAtomic,
       asset: request.asset ?? '0zk-usdt',
@@ -312,8 +318,7 @@ export class AnonymousRailgunService {
     const prepared = await this.#withClient((client) =>
       client.preparePrivateTransfer(request)
     )
-    const validator = await (this.#privateValidatorPromise ??=
-      RailgunPrivateTransactionValidator.create(this.#runtimeDirectory))
+    const validator = await this.#getPrivateTransactionValidator()
     validator.validatePrivateTransfer(prepared, request.estimate)
     return prepared
   }
@@ -325,8 +330,7 @@ export class AnonymousRailgunService {
     const prepared = await this.#withClient((client) =>
       client.preparePrivateSwap(request)
     )
-    const validator = await (this.#privateValidatorPromise ??=
-      RailgunPrivateTransactionValidator.create(this.#runtimeDirectory))
+    const validator = await this.#getPrivateTransactionValidator()
     validator.validatePrivateSwap(prepared, plan)
     return prepared
   }
@@ -355,8 +359,7 @@ export class AnonymousRailgunService {
     const prepared = await this.#withClient((client) =>
       client.prepareUnshield(request)
     )
-    const validator = await (this.#privateValidatorPromise ??=
-      RailgunPrivateTransactionValidator.create(this.#runtimeDirectory))
+    const validator = await this.#getPrivateTransactionValidator()
     validator.validateUnshield(prepared, request.estimate)
     return prepared
   }
@@ -371,8 +374,7 @@ export class AnonymousRailgunService {
         }
       | { readonly kind: 'unshield'; readonly estimate: RailgunUnshieldEstimate }
   ): Promise<RailgunBroadcastPrivateTransactionResult> {
-    const validator = await (this.#privateValidatorPromise ??=
-      RailgunPrivateTransactionValidator.create(this.#runtimeDirectory))
+    const validator = await this.#getPrivateTransactionValidator()
     if (review.kind === 'private-swap') {
       validator.validatePrivateSwap(request.prepared, review.plan)
     } else if (review.kind === 'private-transfer') {
@@ -397,6 +399,7 @@ export class AnonymousRailgunService {
     const client = this.#client
     this.#client = undefined
     this.#clientIdentity = undefined
+    this.#clientEndpointIdentity = undefined
     if (client) {
       // The official Waku client owns process-static polling loops which its
       // stop method does not cancel. Terminate the isolated worker so a later
@@ -410,14 +413,63 @@ export class AnonymousRailgunService {
   }
 
   async dispose(): Promise<void> {
+    this.#unregisterProxyRouteChange()
     this.#unregisterSessionDisposer()
     const client = this.#client
     this.#client = undefined
     this.#clientIdentity = undefined
+    this.#clientEndpointIdentity = undefined
     this.#retryIdentity = undefined
     this.#retryNotBefore = 0
     if (client) await client.dispose()
     this.#status = emptyAnonymousRailgunStatus()
+  }
+
+  #getShieldValidator(): Promise<RailgunShieldValidator> {
+    if (!this.#validatorPromise) {
+      const pending = RailgunShieldValidator.create(
+        this.#runtimeDirectory
+      ).catch((error: unknown) => {
+        if (this.#validatorPromise === pending) {
+          this.#validatorPromise = undefined
+        }
+        throw error
+      })
+      this.#validatorPromise = pending
+    }
+    return this.#validatorPromise
+  }
+
+  #getPrivateTransactionValidator(): Promise<RailgunPrivateTransactionValidator> {
+    if (!this.#privateValidatorPromise) {
+      const pending = RailgunPrivateTransactionValidator.create(
+        this.#runtimeDirectory
+      ).catch((error: unknown) => {
+        if (this.#privateValidatorPromise === pending) {
+          this.#privateValidatorPromise = undefined
+        }
+        throw error
+      })
+      this.#privateValidatorPromise = pending
+    }
+    return this.#privateValidatorPromise
+  }
+
+  #getWithdrawalScanner(): Promise<RailgunWithdrawalActivityScanner> {
+    if (!this.#withdrawalScannerPromise) {
+      const pending = RailgunWithdrawalActivityScanner.create({
+        runtimeDirectory: this.#runtimeDirectory,
+        transport: this.#proxyService,
+        network: EVM_NETWORKS.ethereum
+      }).catch((error: unknown) => {
+        if (this.#withdrawalScannerPromise === pending) {
+          this.#withdrawalScannerPromise = undefined
+        }
+        throw error
+      })
+      this.#withdrawalScannerPromise = pending
+    }
+    return this.#withdrawalScannerPromise
   }
 
   async #start(
@@ -439,6 +491,7 @@ export class AnonymousRailgunService {
       })
     this.#client = client
     this.#clientIdentity = identity
+    this.#clientEndpointIdentity = endpointIdentity(proxyEndpoint)
     const entropy = this.#anonymousEngine.getPrivacySessionEntropy()
     try {
       this.#status = await client.initialize({
@@ -456,6 +509,7 @@ export class AnonymousRailgunService {
       if (this.#client === client && !client.isUsable) {
         this.#client = undefined
         this.#clientIdentity = undefined
+        this.#clientEndpointIdentity = undefined
         await client.dispose()
       }
       this.#status = failedStatus
@@ -478,6 +532,7 @@ export class AnonymousRailgunService {
       if (!client.isUsable && this.#client === client) {
         this.#client = undefined
         this.#clientIdentity = undefined
+        this.#clientEndpointIdentity = undefined
         await client.dispose().catch(() => undefined)
       }
       throw error

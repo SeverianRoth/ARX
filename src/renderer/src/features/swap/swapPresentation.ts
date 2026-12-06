@@ -9,6 +9,8 @@ import {
   swapRecommendationDurationsAreSimilar,
   swapRecommendationValueDifferenceIsMaterial
 } from '../../../../shared/swapRecommendation'
+import { stripIpcErrorPrefix } from '../ipcError'
+import { formatPlainDecimal } from '../wallet/format'
 
 type DestinationAssetForm = NonNullable<
   SwapQuote['crossChainRoute']
@@ -24,21 +26,7 @@ const MAX_SWAP_ERROR_LENGTH = 240
 const FIAT_SCORE_PER_UNIT = 10n ** 24n
 
 export function swapErrorMessage(error: unknown, fallback: string): string {
-  const rawMessage =
-    error instanceof Error
-      ? error.message
-      : typeof error === 'object' &&
-          error !== null &&
-          'message' in error &&
-          typeof error.message === 'string'
-        ? error.message
-        : typeof error === 'string'
-          ? error
-          : fallback
-  const message = rawMessage.replace(
-    /^Error invoking remote method '[^']+': (?:Error|[A-Za-z_$][\w$]*Error): /u,
-    ''
-  )
+  const message = stripIpcErrorPrefix(error, fallback)
   if (/insufficient (?:funds|balance)/iu.test(message)) {
     return 'Source wallet balance is too low to execute this swap.'
   }
@@ -62,10 +50,9 @@ function trimDecimal(value: string): string {
 
 /**
  * Percentage shortcuts are convenience inputs, not an accounting boundary.
- * Keep partial-balance choices readable and always round down so a shortcut
- * never selects more than the requested share. The full-balance shortcut
- * retains up to eight decimals, which is accepted by the cross-chain quote
- * protocols while avoiding unusable 18-decimal floating-point tails.
+ * Keep partial-balance choices readable and always floor via exact decimal
+ * truncation so a shortcut never rounds up above the requested share or
+ * wallet balance. The full-balance shortcut retains up to eight decimals.
  */
 export function roundedSwapFractionAmount(input: {
   balance: number
@@ -98,12 +85,8 @@ export function roundedSwapFractionAmount(input: {
             maximumFractionDigits,
             Math.max(3, Math.ceil(-Math.log10(rawAmount)) + 1)
           )
-  const scale = 10 ** readableFractionDigits
-  const roundedDown = Math.floor(
-    (rawAmount + Number.EPSILON * Math.max(1, rawAmount)) * scale
-  ) / scale
 
-  return trimDecimal(roundedDown.toFixed(readableFractionDigits))
+  return formatPlainDecimal(rawAmount, readableFractionDigits)
 }
 
 const SWAP_NATIVE_FEE_ASSETS = {
@@ -148,9 +131,15 @@ export function maximumSwapInputAmount(input: {
   optionId: string
   quote?: SwapQuote | null
 }): string {
-  const balanceText = roundedSwapFractionAmount({
-    balance: input.balance, fraction: 1, assetDecimals: input.assetDecimals
-  })
+  if (
+    !Number.isFinite(input.balance) ||
+    input.balance <= 0 ||
+    !Number.isInteger(input.assetDecimals) ||
+    input.assetDecimals < 0
+  ) {
+    return '0'
+  }
+  const balanceText = formatPlainDecimal(input.balance, input.assetDecimals)
   const balance = decimalToAtomic(balanceText, input.assetDecimals) ?? 0n
   const quote = input.quote
   let maximum = balance
@@ -167,6 +156,7 @@ export function maximumSwapInputAmount(input: {
       maximum = balance > fee ? balance - fee : 0n
     }
   }
+  if (input.assetDecimals === 0) return maximum.toString()
   const scale = 10n ** BigInt(input.assetDecimals)
   return trimDecimal(
     String(maximum / scale) + '.' +

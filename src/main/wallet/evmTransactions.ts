@@ -56,7 +56,11 @@ import {
   type WalletIntegratedEvmNetworkId,
   type WalletIntegratedEvmNetworkConfig
 } from './evmNetworks'
-import { withEvmProvider } from './evmRpc'
+import {
+  isRetryableEvmProviderError,
+  withEvmProvider,
+  type EvmRpcEndpointMetadata
+} from './evmRpc'
 import { EvmHistoryClient } from './evmHistory'
 import { signEvmTransaction } from './evmSigning'
 import { parseDecimalUnits } from './amounts'
@@ -160,6 +164,7 @@ interface OperationalEvmNetwork {
   readonly nativeSymbol: string
   readonly nativeDecimals: number
   readonly rpcUrls: readonly string[]
+  readonly rpcEndpoints?: readonly EvmRpcEndpointMetadata[]
   readonly fees: EvmFeePolicy
   readonly broadcastEnabled: boolean
   readonly feeWarning?: string
@@ -190,6 +195,7 @@ function operationalStaticNetwork(
     nativeSymbol: network.nativeSymbol,
     nativeDecimals: network.nativeDecimals,
     rpcUrls: network.rpcUrls,
+    rpcEndpoints: network.rpcEndpoints,
     fees: network.fees,
     broadcastEnabled: isEvmBroadcastEnabled(network),
     feeWarning: getEvmFeePreviewWarning(network),
@@ -329,6 +335,27 @@ async function assertErc20TransferSimulation(
   }
 }
 
+async function fetchFeeData(
+  provider: JsonRpcProvider,
+  network: OperationalEvmNetwork
+): Promise<Pick<FeeData, 'gasPrice' | 'maxFeePerGas' | 'maxPriorityFeePerGas'>> {
+  if (!network.fees.acceptedEnvelopes.includes('eip1559')) {
+    const rawGasPrice = await provider.send('eth_gasPrice', [])
+    const gasPrice =
+      typeof rawGasPrice === 'string' ||
+      typeof rawGasPrice === 'number' ||
+      typeof rawGasPrice === 'bigint'
+        ? BigInt(rawGasPrice)
+        : null
+    return {
+      gasPrice,
+      maxFeePerGas: null,
+      maxPriorityFeePerGas: null
+    }
+  }
+  return provider.getFeeData()
+}
+
 async function populateFees(
   provider: JsonRpcProvider,
   network: OperationalEvmNetwork,
@@ -343,7 +370,7 @@ async function populateFees(
       ...request,
       from
     }),
-    provider.getFeeData()
+    fetchFeeData(provider, network)
   ])
   const gasLimit = paddedGasLimit(estimatedGasLimit, request)
   const selected = selectEvmFees(network.fees, request, gasLimit, feeData)
@@ -585,6 +612,7 @@ async function prepareEvmSend(
         )
       } catch (error) {
         if (error instanceof ChainAdapterError) throw error
+        if (isRetryableEvmProviderError(error)) throw error
         throw new ChainAdapterError(
           'broadcast_rejected',
           'EVM node rejected native send-max simulation or fee estimation',
@@ -640,6 +668,7 @@ async function prepareEvmSend(
       populated = await populateFees(provider, network, baseRequest, account.address)
     } catch (error) {
       if (error instanceof ChainAdapterError) throw error
+      if (isRetryableEvmProviderError(error)) throw error
       throw new ChainAdapterError(
         'broadcast_rejected',
         'EVM node rejected transaction simulation or fee estimation',
@@ -857,26 +886,20 @@ async function prepareEvmSweep(
       }
     } else {
       const balance = await provider.getBalance(source.address)
-      const selected = selectEvmFees(
-        network.fees,
+      const populated = await populateNativeSendMax(
+        provider,
+        network,
         {
           chainId: network.chainId,
           nonce,
-          to: destination.address,
-          value: 0n
+          to: destination.address
         },
-        21_000n,
-        await provider.getFeeData()
+        source.address,
+        balance
       )
-      fee = selected.maximumFee
-      amount = balance - fee
-      if (amount <= 0n) {
-        throw new ChainAdapterError(
-          'insufficient_balance',
-          'The source balance is below the network fee'
-        )
-      }
-      transaction = { ...selected.transaction, value: amount }
+      fee = populated.fee
+      amount = populated.amount
+      transaction = populated.transaction
     }
     return createEvmPrepared(context.now, {
       network,
@@ -1102,10 +1125,23 @@ async function broadcastEvm(
       )
       if (!transactionOnChain) throw broadcastError
     } catch {
+      const causeText =
+        broadcastError instanceof Error
+          ? `${broadcastError.message} ${JSON.stringify((broadcastError as { info?: unknown }).info ?? '')}`
+          : String(broadcastError)
+      const definitiveRejection =
+        /(?:insufficient funds|nonce too low|replacement transaction underpriced|transaction underpriced|max fee per gas less than block base fee|intrinsic gas too low|exceeds block gas limit|execution reverted|invalid sender|oversized data|tx fee .* exceeds|gas limit)/iu.test(
+          causeText
+        )
       throw new ChainAdapterError(
         'broadcast_rejected',
         'EVM RPC rejected the prepared transaction',
-        { chainId: 'evm', networkId: verified.prepared.networkId, cause: broadcastError }
+        {
+          chainId: 'evm',
+          networkId: verified.prepared.networkId,
+          retryable: !definitiveRejection,
+          cause: broadcastError
+        }
       )
     }
   }
@@ -1263,9 +1299,22 @@ export async function prepareEvmPendingTransactionAction(
       }
 
       if (action === 'cancel') {
+        let cancelGasLimit = 21_000n
+        try {
+          const estimated = await provider.estimateGas({
+            from: expectedSender,
+            to: expectedSender,
+            value: 0n
+          })
+          if (estimated > cancelGasLimit) {
+            cancelGasLimit = (estimated * 12n + 9n) / 10n
+          }
+        } catch {
+          // Fall back to standard 21,000 gas only if the RPC omits estimateGas.
+        }
         replacement = {
           ...replacement,
-          gasLimit: 21_000n,
+          gasLimit: cancelGasLimit,
           accessList: decoded.accessList === null ? undefined : []
         }
       }
@@ -1355,28 +1404,37 @@ export function createEvmChainAdapter(
     async refreshBalances(request): Promise<BalanceSnapshot> {
       const account = evmAccount(request.account)
       const assets = request.assets ?? []
-      const balances = await Promise.all(
-        assets.map(async (assetId) => {
-          const { network, token } = getConfig(
-            assetId,
-            request.networkId,
-            options
+      if (assets.length === 0) {
+        return {
+          chainId: 'evm',
+          networkId: request.networkId,
+          accountId: account.accountId,
+          observedAt: new Date(context.now()).toISOString(),
+          balances: []
+        }
+      }
+      const configs = assets.map((assetId) => ({
+        assetId,
+        ...getConfig(assetId, request.networkId, options)
+      }))
+      const network = configs[0].network
+      const balances = await withEvmProvider(
+        network,
+        transport,
+        async (provider) =>
+          Promise.all(
+            configs.map(async ({ assetId, token }) => {
+              const amount = token
+                ? await getTokenBalance(provider, token.address, account.address)
+                : await provider.getBalance(account.address, 'pending')
+              return {
+                assetId,
+                symbol: token?.symbol ?? network.nativeSymbol,
+                decimals: token?.decimals ?? network.nativeDecimals,
+                amountAtomic: amount.toString()
+              }
+            })
           )
-          const amount = await withEvmProvider(
-            network,
-            transport,
-            (provider) =>
-              token
-                ? getTokenBalance(provider, token.address, account.address)
-                : provider.getBalance(account.address, 'pending')
-          )
-          return {
-            assetId,
-            symbol: token?.symbol ?? network.nativeSymbol,
-            decimals: token?.decimals ?? network.nativeDecimals,
-            amountAtomic: amount.toString()
-          }
-        })
       )
       return {
         chainId: 'evm',

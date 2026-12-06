@@ -188,7 +188,7 @@ describe('THORChain and MayaChain Bitcoin settlement recovery', () => {
     'persists a visible $label outbound while Bitcoin confirmation is pending',
     async (provider) => {
       const fetch = vi.fn().mockResolvedValue(
-        new Response(JSON.stringify({ confirmed: false }), {
+        new Response(JSON.stringify({ txid: OUTBOUND_HASH, status: { confirmed: false } }), {
           status: 200,
           headers: { 'content-type': 'application/json' }
         })
@@ -205,7 +205,7 @@ describe('THORChain and MayaChain Bitcoin settlement recovery', () => {
       expect(state.persisted).toHaveLength(1)
       expect(fetch).toHaveBeenCalledTimes(1)
       expect(fetch.mock.calls[0]?.[0]).toBe(
-        `https://blockstream.info/api/tx/${OUTBOUND_HASH}/status`
+        `https://blockstream.info/api/tx/${OUTBOUND_HASH}`
       )
     }
   )
@@ -219,9 +219,12 @@ describe('THORChain and MayaChain Bitcoin settlement recovery', () => {
         .mockResolvedValueOnce(
           new Response(
             JSON.stringify({
-              confirmed: true,
-              block_height: 912_345,
-              block_hash: BLOCK_HASH
+              txid: OUTBOUND_HASH,
+              status: {
+                confirmed: true,
+                block_height: 912_345,
+                block_hash: BLOCK_HASH
+              }
             }),
             {
               status: 200,
@@ -242,8 +245,8 @@ describe('THORChain and MayaChain Bitcoin settlement recovery', () => {
       expect(result.completedAt).toBeDefined()
       expect(state.persisted).toHaveLength(1)
       expect(fetch.mock.calls.map(([url]) => url)).toEqual([
-        `https://blockstream.info/api/tx/${OUTBOUND_HASH}/status`,
-        `https://mempool.space/api/tx/${OUTBOUND_HASH}/status`
+        `https://blockstream.info/api/tx/${OUTBOUND_HASH}`,
+        `https://mempool.space/api/tx/${OUTBOUND_HASH}`
       ])
     }
   )

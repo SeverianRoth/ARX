@@ -171,10 +171,10 @@ function networkLabel(networkId: string): string {
     'zcash-mainnet': 'Zcash'
   }
   if (labels[networkId]) return labels[networkId]
+  if (networkId.startsWith('bitcoin-cash-')) return 'Bitcoin Cash'
   if (networkId.startsWith('bitcoin-')) return 'Bitcoin'
   if (networkId.startsWith('dogecoin-')) return 'Dogecoin'
   if (networkId.startsWith('litecoin-')) return 'Litecoin'
-  if (networkId.startsWith('bitcoin-cash-')) return 'Bitcoin Cash'
   return networkId
 }
 
@@ -611,15 +611,21 @@ export class NotificationService {
     body: string,
     nativeItems: ARXNotificationItem[]
   ): boolean {
-    if (!pushLimited(this.#data.eventKeys, eventKey, MAX_EVENT_KEYS)) {
+    const normalizedKey = eventKey.trim().slice(0, 600)
+    const normalizedTitle = (title.trim() || 'ARX notification').slice(0, 120)
+    const normalizedBody = (body.trim() || normalizedTitle).slice(0, 320)
+    if (
+      !normalizedKey ||
+      !pushLimited(this.#data.eventKeys, normalizedKey, MAX_EVENT_KEYS)
+    ) {
       return false
     }
     if (!this.#data.preferences.enabled[kind]) return true
     const item: ARXNotificationItem = {
       id: randomUUID(),
       kind,
-      title,
-      body,
+      title: normalizedTitle,
+      body: normalizedBody,
       createdAt: this.#clock().toISOString(),
       read: false
     }

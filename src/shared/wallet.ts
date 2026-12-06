@@ -1283,7 +1283,10 @@ export interface ARXWalletApi {
   getStatus: () => Promise<WalletRuntimeStatus>
   createWallet: () => Promise<RestoreWalletResult>
   restoreWallet: (mnemonic: string) => Promise<RestoreWalletResult>
-  replaceWallet: (mnemonic: string) => Promise<RestoreWalletResult>
+  replaceWallet: (
+    mnemonic: string,
+    password?: string
+  ) => Promise<RestoreWalletResult>
   unlockWallet: (request: WalletUnlockRequest) => Promise<RestoreWalletResult>
   lockWallet: () => Promise<WalletRuntimeStatus>
   backupSeed: (password?: string) => Promise<{ mnemonic: string }>
@@ -1335,6 +1338,7 @@ export interface ARXWalletApi {
   exportPrivateKey: (request: {
     assetId: WalletAssetId
     networkId: WalletNetworkId
+    password?: string
   }) => Promise<WalletExportedSecret>
   exportBitcoinXpub: (addressType: BtcAddressType) => Promise<string>
   saveTransactionExport: (request: {

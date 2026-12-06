@@ -719,7 +719,7 @@ export class MayanAutomaticSuiRouteAdapter
     return runSuiExclusive(async () => {
       try {
         if (!entropy) throw new Error('Unlock ARX to sign the Sui source route')
-        await this.#recoverOperations(profile)
+        await this.#recoverOperationsUnlocked(profile)
         const unresolved = (
           await this.#store.getCrossChainOperations(profile.id)
         ).find(
@@ -906,7 +906,7 @@ export class MayanAutomaticSuiRouteAdapter
   }
 
   async getHistory(profile: WalletPublicProfile): Promise<SwapHistoryItem[]> {
-    await this.#recoverOperations(profile)
+    await runSuiExclusive(() => this.#recoverOperationsUnlocked(profile))
     return this.#settlementTracker.history(profile, this.providerId)
   }
 
@@ -1026,7 +1026,7 @@ export class MayanAutomaticSuiRouteAdapter
     return this.#settlementTracker.track(settling).catch(() => settling)
   }
 
-  async #recoverOperations(profile: WalletPublicProfile): Promise<void> {
+  async #recoverOperationsUnlocked(profile: WalletPublicProfile): Promise<void> {
     const operations = (
       await this.#store.getCrossChainOperations(profile.id)
     ).filter(

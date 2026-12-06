@@ -1,4 +1,4 @@
-import type { NetworkTransport } from '../network/transport'
+import type { NetworkFetchInit, NetworkTransport } from '../network/transport'
 import {
   RAILGUN_PRODUCTION_POI_URL,
   RAILGUN_SCAN_HEAD_LAG_BLOCKS,
@@ -14,6 +14,7 @@ const MAX_REQUEST_BYTES = 4 * 1024 * 1024
 const MAX_STANDARD_RESPONSE_BYTES = 96 * 1024 * 1024
 const MAX_ARTIFACT_RESPONSE_BYTES = 512 * 1024 * 1024
 const MAX_NETWORK_TIMEOUT_MS = 90_000
+const MAX_ARTIFACT_TIMEOUT_MS = 120_000
 const MAX_RPC_FAILURE_ENVELOPE_BYTES = 64 * 1024
 export const RAILGUN_GRAPHQL_RETRY_DELAYS_MS = Object.freeze([250, 750] as const)
 const TRANSIENT_GRAPHQL_STATUS = new Set([408, 429, 500, 502, 503, 504])
@@ -120,13 +121,36 @@ function cleanNetworkError(error: unknown): string {
     .slice(0, 240) || 'RAILGUN proxied request failed'
 }
 
+async function sleepWithSignal(
+  milliseconds: number,
+  signal?: AbortSignal | null
+): Promise<void> {
+  if (signal?.aborted) {
+    throw signal.reason ?? new Error('RAILGUN proxied request was canceled')
+  }
+  await new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort)
+      resolve()
+    }, milliseconds)
+    const onAbort = (): void => {
+      clearTimeout(timer)
+      reject(signal?.reason ?? new Error('RAILGUN proxied request was canceled'))
+    }
+    signal?.addEventListener('abort', onAbort, { once: true })
+  })
+}
+
 async function fetchWithGraphQLRetry(
   transport: NetworkTransport,
   requestClass: RailgunNetworkRequestClass,
   url: string,
-  init: RequestInit
+  init: NetworkFetchInit
 ): Promise<Response> {
   for (let attempt = 0; ; attempt += 1) {
+    if (init.signal?.aborted) {
+      throw init.signal.reason ?? new Error('RAILGUN proxied request was canceled')
+    }
     const response = await transport.fetch(url, init)
     if (
       requestClass !== 'graphql' ||
@@ -136,9 +160,7 @@ async function fetchWithGraphQLRetry(
       return response
     }
     await response.body?.cancel().catch(() => undefined)
-    await new Promise<void>((resolveDelay) =>
-      setTimeout(resolveDelay, RAILGUN_GRAPHQL_RETRY_DELAYS_MS[attempt])
-    )
+    await sleepWithSignal(RAILGUN_GRAPHQL_RETRY_DELAYS_MS[attempt], init.signal)
   }
 }
 
@@ -163,7 +185,8 @@ function filteredHeaders(
 
 async function readResponseWithLimit(
   response: Response,
-  maximumBytes: number
+  maximumBytes: number,
+  signal?: AbortSignal
 ): Promise<ArrayBuffer> {
   const contentLength = Number(response.headers.get('content-length'))
   if (Number.isFinite(contentLength) && contentLength > maximumBytes) {
@@ -173,8 +196,16 @@ async function readResponseWithLimit(
   const reader = response.body.getReader()
   const chunks: Uint8Array[] = []
   let size = 0
+  const onAbort = (): void => {
+    void reader.cancel().catch(() => undefined)
+  }
+  signal?.addEventListener('abort', onAbort, { once: true })
   try {
     for (;;) {
+      if (signal?.aborted) {
+        await reader.cancel().catch(() => undefined)
+        throw signal.reason ?? new Error('RAILGUN proxied request was canceled')
+      }
       const { done, value } = await reader.read()
       if (done) break
       size += value.byteLength
@@ -190,6 +221,7 @@ async function readResponseWithLimit(
       combined.byteOffset + combined.byteLength
     )
   } finally {
+    signal?.removeEventListener('abort', onAbort)
     reader.releaseLock()
   }
 }
@@ -360,19 +392,36 @@ function normalizeRailgunScanHead(
 export async function performRailgunNetworkRequest(
   transport: NetworkTransport,
   policy: RailgunNetworkPolicy,
-  request: RailgunWorkerNetworkRequest
+  request: RailgunWorkerNetworkRequest,
+  abortSignal?: AbortSignal
 ): Promise<RailgunWorkerNetworkResponse> {
   try {
+    if (abortSignal?.aborted) {
+      throw abortSignal.reason ?? new Error('RAILGUN proxied request was canceled')
+    }
     const requestClass = policy.classify(request.url, request.method)
     const body = request.body ? Buffer.from(request.body) : undefined
     if (body && body.byteLength > MAX_REQUEST_BYTES) {
       throw new Error('RAILGUN proxied request exceeds its admitted size')
     }
-    const timeoutMs = Math.max(
-      1_000,
-      Math.min(request.timeoutMs, MAX_NETWORK_TIMEOUT_MS)
-    )
+    const maxBytes =
+      requestClass === 'artifact'
+        ? MAX_ARTIFACT_RESPONSE_BYTES
+        : MAX_STANDARD_RESPONSE_BYTES
+    const requestedTimeoutMs = Number.isFinite(request.timeoutMs)
+      ? request.timeoutMs
+      : MAX_NETWORK_TIMEOUT_MS
+    const timeoutMs =
+      requestClass === 'artifact'
+        ? MAX_ARTIFACT_TIMEOUT_MS
+        : Math.max(1_000, Math.min(requestedTimeoutMs, MAX_NETWORK_TIMEOUT_MS))
     const controller = new AbortController()
+    const onExternalAbort = (): void => {
+      controller.abort(
+        abortSignal?.reason ?? new Error('RAILGUN proxied request was canceled')
+      )
+    }
+    abortSignal?.addEventListener('abort', onExternalAbort, { once: true })
     const timer = setTimeout(() => controller.abort(), timeoutMs)
     try {
       const response = await fetchWithGraphQLRetry(
@@ -387,7 +436,9 @@ export async function performRailgunNetworkRequest(
           ),
           body,
           redirect: 'error',
-          signal: controller.signal
+          signal: controller.signal,
+          maxResponseBytes: maxBytes,
+          timeoutMs
         }
       )
       if (response.status >= 300 && response.status < 400) {
@@ -395,9 +446,8 @@ export async function performRailgunNetworkRequest(
       }
       let responseBody = await readResponseWithLimit(
         response,
-        requestClass === 'artifact'
-          ? MAX_ARTIFACT_RESPONSE_BYTES
-          : MAX_STANDARD_RESPONSE_BYTES
+        maxBytes,
+        controller.signal
       )
       if (requestClass === 'rpc') {
         const normalized = normalizeRailgunScanHead(body, responseBody)
@@ -437,6 +487,7 @@ export async function performRailgunNetworkRequest(
       }
     } finally {
       clearTimeout(timer)
+      abortSignal?.removeEventListener('abort', onExternalAbort)
       body?.fill(0)
     }
   } catch (error) {

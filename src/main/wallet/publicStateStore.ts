@@ -1,8 +1,10 @@
-import { mkdir, readFile } from 'node:fs/promises'
+import { mkdir, readFile, stat } from 'node:fs/promises'
 import { dirname } from 'node:path'
 
 import writeFileAtomic from 'write-file-atomic'
 import { z } from 'zod'
+
+const MAX_PUBLIC_STATE_BYTES = 64 * 1024 * 1024
 
 import type { WalletAssetCatalog } from '../../shared/assets'
 import {
@@ -1448,6 +1450,7 @@ export function mergeKnownMayachainZcashHistory(
 export class PublicStateStore {
   readonly #filePath: string
   #state: ARXPublicState | null = null
+  #loadPromise: Promise<ARXPublicState> | null = null
   #writeQueue: Promise<void> = Promise.resolve()
   #mutationQueue: Promise<void> = Promise.resolve()
 
@@ -1455,33 +1458,50 @@ export class PublicStateStore {
     this.#filePath = filePath
   }
 
-  async load(): Promise<ARXPublicState> {
-    if (this.#state) return cloneState(this.#state)
-
-    try {
-      const serialized = await readFile(this.#filePath, 'utf8')
-      const stored = JSON.parse(serialized) as unknown
-      this.#state = publicStateSchema.parse(stored)
-      if (JSON.stringify(stored) !== JSON.stringify(this.#state)) {
-        await this.#write(this.#state)
-      }
-    } catch (error) {
-      if (
-        typeof error === 'object' &&
-        error !== null &&
-        'code' in error &&
-        error.code === 'ENOENT'
-      ) {
-        this.#state = createDefaultState()
-        await this.#write(this.#state)
-      } else {
-        throw new Error('ARX public state is invalid or unreadable', {
-          cause: error
-        })
-      }
+  async #ensureLoaded(): Promise<ARXPublicState> {
+    if (this.#state) return this.#state
+    if (!this.#loadPromise) {
+      this.#loadPromise = (async () => {
+        try {
+          const info = await stat(this.#filePath)
+          if (!info.isFile() || info.size > MAX_PUBLIC_STATE_BYTES) {
+            throw new Error(
+              'ARX public state exceeds the safe file-size limit'
+            )
+          }
+          const serialized = await readFile(this.#filePath, 'utf8')
+          const stored = JSON.parse(serialized) as unknown
+          const parsed = publicStateSchema.parse(stored)
+          this.#state = parsed
+          if (JSON.stringify(stored) !== JSON.stringify(parsed)) {
+            await this.#write(parsed)
+          }
+          return parsed
+        } catch (error) {
+          if (
+            typeof error === 'object' &&
+            error !== null &&
+            'code' in error &&
+            error.code === 'ENOENT'
+          ) {
+            const fresh = createDefaultState()
+            this.#state = fresh
+            await this.#write(fresh)
+            return fresh
+          }
+          this.#loadPromise = null
+          throw new Error('ARX public state is invalid or unreadable', {
+            cause: error
+          })
+        }
+      })()
     }
+    return this.#loadPromise
+  }
 
-    return cloneState(this.#state)
+  async load(): Promise<ARXPublicState> {
+    const state = await this.#ensureLoaded()
+    return cloneState(state)
   }
 
   async getState(): Promise<ARXPublicState> {
@@ -1667,7 +1687,7 @@ export class PublicStateStore {
   async getEvmTransactions(
     profileId?: string
   ): Promise<EvmOutgoingTransaction[]> {
-    const state = await this.getState()
+    const state = await this.#ensureLoaded()
     return structuredClone(
       profileId
         ? state.evmTransactions.filter((entry) => entry.profileId === profileId)
@@ -1709,7 +1729,7 @@ export class PublicStateStore {
   async getTronTransactions(
     profileId?: string
   ): Promise<TronOutgoingTransaction[]> {
-    const state = await this.getState()
+    const state = await this.#ensureLoaded()
     return structuredClone(
       profileId
         ? state.tronTransactions.filter((entry) => entry.profileId === profileId)
@@ -1747,7 +1767,7 @@ export class PublicStateStore {
   async getXrpTransactions(
     profileId?: string
   ): Promise<XrpOutgoingTransaction[]> {
-    const state = await this.getState()
+    const state = await this.#ensureLoaded()
     return structuredClone(
       profileId
         ? state.xrpTransactions.filter((entry) => entry.profileId === profileId)
@@ -1880,7 +1900,7 @@ export class PublicStateStore {
   }
 
   async getSwapHistory(): Promise<SwapHistoryItem[]> {
-    const state = await this.getState()
+    const state = await this.#ensureLoaded()
     return structuredClone(
       mergeKnownMayachainZcashHistory(
         state.swapHistory,
@@ -1890,7 +1910,7 @@ export class PublicStateStore {
   }
 
   async getSwapExecutions(): Promise<SwapExecutionCheckpoint[]> {
-    const state = await this.getState()
+    const state = await this.#ensureLoaded()
     return structuredClone(state.swapExecutions)
   }
 
@@ -1924,7 +1944,7 @@ export class PublicStateStore {
   async getCrossChainOperations(
     profileId?: string
   ): Promise<CrossChainSwapOperation[]> {
-    const state = await this.getState()
+    const state = await this.#ensureLoaded()
     return structuredClone(
       profileId
         ? state.crossChainOperations.filter(
@@ -1941,7 +1961,7 @@ export class PublicStateStore {
     }
   ): Promise<T> {
     const operation = this.#mutationQueue.then(async () => {
-      const current = await this.load()
+      const current = cloneState(await this.#ensureLoaded())
       const { state, result } = mutation(current)
       await this.#write(state)
       this.#state = state

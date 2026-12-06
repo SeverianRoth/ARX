@@ -43,11 +43,18 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 function writeBytes(stream: Writable, bytes: Buffer): Promise<void> {
+  if (stream.destroyed || stream.writableEnded) {
+    return Promise.reject(new Error('Zcash sidecar stdin stream is closed'))
+  }
   return new Promise((resolve, reject) => {
-    stream.write(bytes, (error?: Error | null) => {
-      if (error) reject(error)
-      else resolve()
-    })
+    try {
+      stream.write(bytes, (error?: Error | null) => {
+        if (error) reject(error)
+        else resolve()
+      })
+    } catch (error) {
+      reject(error)
+    }
   })
 }
 
@@ -128,6 +135,20 @@ export class ZcashSidecarClient {
   ) {
     this.#process = process
     this.#terminateProcess = terminateProcess
+    process.stdin.on('error', (error) => {
+      if (!this.#disposing || this.#pending) {
+        this.#fail(
+          new Error('The Zcash sidecar stdin stream failed', { cause: error })
+        )
+      }
+    })
+    process.stdout.on('error', (error) => {
+      if (!this.#disposing || this.#pending) {
+        this.#fail(
+          new Error('The Zcash sidecar stdout stream failed', { cause: error })
+        )
+      }
+    })
     process.stdout.on('data', (chunk: Buffer | Uint8Array | string) => {
       try {
         this.#receive(Buffer.from(chunk))

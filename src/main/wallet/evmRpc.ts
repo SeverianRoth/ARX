@@ -4,10 +4,18 @@ import type { NetworkTransport } from '../network/transport'
 import { bindEthersTransport } from '../network/transport'
 const EVM_RPC_TIMEOUT_MS = 12_000
 
+export interface EvmRpcEndpointMetadata {
+  readonly url: string
+  readonly capabilities?: {
+    readonly batchRequests?: string
+  }
+}
+
 export interface EvmRpcNetwork {
   readonly chainId: number
   readonly name: string
   readonly rpcUrls: readonly string[]
+  readonly rpcEndpoints?: readonly EvmRpcEndpointMetadata[]
 }
 
 export interface EvmRpcOperationOptions {
@@ -27,11 +35,15 @@ const RETRYABLE_EVM_PROVIDER_CODES = new Set([
   'ECONNREFUSED',
   'EHOSTUNREACH',
   'ENETUNREACH',
-  'ETIMEDOUT'
+  'ETIMEDOUT',
+  'ABORT_ERR',
+  'network_unavailable'
 ])
 
+const NON_RETRYABLE_EVM_PROVIDER_CODES = new Set(['network_blocked'])
+
 const RETRYABLE_EVM_RPC_MESSAGES =
-  /(?:over rate limit|rate limit exceeded|too many requests|temporarily unavailable|request aborted|cannot fulfill request|resource [a-z0-9_]+ is not available|method [a-z0-9_]+ is not available)/iu
+  /(?:over rate limit|rate limit exceeded|too many requests|temporarily unavailable|request aborted|operation was aborted|timed out|cannot fulfill request|resource [a-z0-9_]+ is not available|method [a-z0-9_]+ is not available|endpoint is unavailable through the configured proxy|net::ERR_|fetch failed|socket hang up)/iu
 
 const RETRYABLE_EVM_HTTP_STATUSES = new Set([429, 502, 503, 504])
 
@@ -45,8 +57,17 @@ export function isRetryableEvmProviderError(error: unknown): boolean {
     const code = Reflect.get(current, 'code')
     if (
       typeof code === 'string' &&
+      NON_RETRYABLE_EVM_PROVIDER_CODES.has(code)
+    ) {
+      return false
+    }
+    if (
+      typeof code === 'string' &&
       RETRYABLE_EVM_PROVIDER_CODES.has(code)
     ) {
+      return true
+    }
+    if (Reflect.get(current, 'name') === 'AbortError') {
       return true
     }
     const status =
@@ -72,16 +93,29 @@ export function isRetryableEvmProviderError(error: unknown): boolean {
   return false
 }
 
+function supportsBatchRequests(
+  network: EvmRpcNetwork,
+  rpcUrl: string
+): boolean {
+  const endpoint = network.rpcEndpoints?.find(
+    (candidate) => candidate.url === rpcUrl
+  )
+  if (!endpoint?.capabilities?.batchRequests) return true
+  return endpoint.capabilities.batchRequests === 'supported'
+}
+
 function createProvider(
   rpcUrl: string,
   chainId: number,
-  transport: NetworkTransport
+  transport: NetworkTransport,
+  batchRequestsSupported: boolean
 ): JsonRpcProvider {
   const request = new FetchRequest(rpcUrl)
   request.timeout = EVM_RPC_TIMEOUT_MS
   request.getUrlFunc = bindEthersTransport(transport)
   return new JsonRpcProvider(request, chainId, {
-    staticNetwork: true
+    staticNetwork: true,
+    ...(batchRequestsSupported ? {} : { batchMaxCount: 1 })
   })
 }
 
@@ -122,13 +156,25 @@ export async function withEvmProvider<T>(
   // Local fork harnesses can replace rpcUrls. Production values are derived
   // from the validated rpcEndpoints matrix.
   for (const rpcUrl of network.rpcUrls) {
-    const provider = createProvider(rpcUrl, network.chainId, transport)
+    const provider = createProvider(
+      rpcUrl,
+      network.chainId,
+      transport,
+      supportsBatchRequests(network, rpcUrl)
+    )
     try {
       const reportedChainId = await provider.send('eth_chainId', [])
       assertEvmRpcChainId(network, reportedChainId)
     } catch (error) {
       lastError = error
       provider.destroy()
+      if (
+        error &&
+        typeof error === 'object' &&
+        Reflect.get(error, 'code') === 'network_blocked'
+      ) {
+        throw error
+      }
       continue
     }
 

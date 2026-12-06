@@ -228,17 +228,23 @@ export class AgentWalletBridgeServer {
   readonly #wallets: Record<AgentBridgeProfile, WalletEngine>
   readonly #discoveryPath: string
   readonly #anonymousAccess: AgentWalletAnonymousAccess | undefined
+  readonly #isProfileEnabled: ((profile: AgentBridgeProfile) => boolean) | undefined
+  readonly #activeSockets = new Set<Socket>()
   #server: Server | null = null
   #discovery: BridgeDiscovery | null = null
 
   constructor(
     wallets: Record<AgentBridgeProfile, WalletEngine>,
     discoveryPath: string,
-    anonymousAccess?: AgentWalletAnonymousAccess
+    anonymousAccess?: AgentWalletAnonymousAccess,
+    options?: {
+      readonly isProfileEnabled?: (profile: AgentBridgeProfile) => boolean
+    }
   ) {
     this.#wallets = wallets
     this.#discoveryPath = discoveryPath
     this.#anonymousAccess = anonymousAccess
+    this.#isProfileEnabled = options?.isProfileEnabled
   }
 
   async start(): Promise<void> {
@@ -260,12 +266,17 @@ export class AgentWalletBridgeServer {
       pid: process.pid,
       startedAt: new Date().toISOString()
     }
-    await mkdir(dirname(this.#discoveryPath), { recursive: true, mode: 0o700 })
-    await writeFileAtomic(
-      this.#discoveryPath,
-      `${JSON.stringify(discovery, null, 2)}\n`,
-      { encoding: 'utf8', mode: 0o600 }
-    )
+    try {
+      await mkdir(dirname(this.#discoveryPath), { recursive: true, mode: 0o700 })
+      await writeFileAtomic(
+        this.#discoveryPath,
+        `${JSON.stringify(discovery, null, 2)}\n`,
+        { encoding: 'utf8', mode: 0o600 }
+      )
+    } catch (error) {
+      await new Promise<void>((resolve) => server.close(() => resolve()))
+      throw error
+    }
     this.#server = server
     this.#discovery = discovery
   }
@@ -275,6 +286,10 @@ export class AgentWalletBridgeServer {
     const discovery = this.#discovery
     this.#server = null
     this.#discovery = null
+    for (const socket of this.#activeSockets) {
+      socket.destroy()
+    }
+    this.#activeSockets.clear()
     if (server) {
       await new Promise<void>((resolve) => server.close(() => resolve()))
     }
@@ -299,25 +314,53 @@ export class AgentWalletBridgeServer {
   }
 
   #handleSocket(socket: Socket, token: string): void {
+    this.#activeSockets.add(socket)
     let buffered = Buffer.alloc(0)
-    socket.setTimeout(30_000, () => socket.destroy())
+    let handled = false
+    const safeEnd = (payload: string): void => {
+      if (!socket.destroyed && socket.writable) {
+        socket.end(payload)
+      }
+    }
+    const cleanup = (): void => {
+      buffered.fill(0)
+      buffered = Buffer.alloc(0)
+      this.#activeSockets.delete(socket)
+    }
+    socket.on('error', () => {
+      cleanup()
+      socket.destroy()
+    })
+    socket.once('close', cleanup)
+    socket.setTimeout(30_000, () => {
+      cleanup()
+      socket.destroy()
+    })
     socket.on('data', (chunk: Buffer) => {
+      if (handled) return
       buffered = Buffer.concat([buffered, chunk])
       if (buffered.length > MAX_REQUEST_BYTES) {
-        socket.end(
+        handled = true
+        socket.pause()
+        buffered.fill(0)
+        buffered = Buffer.alloc(0)
+        safeEnd(
           `${JSON.stringify({ id: null, error: 'Agent wallet request is too large' })}\n`
         )
+        socket.destroy()
         return
       }
       const newline = buffered.indexOf(0x0a)
       if (newline < 0) return
+      handled = true
+      socket.pause()
       const serialized = buffered.subarray(0, newline).toString('utf8')
       buffered.fill(0)
       buffered = Buffer.alloc(0)
       void this.#handleSerializedRequest(serialized, token)
-        .then((response) => socket.end(`${JSON.stringify(response)}\n`))
+        .then((response) => safeEnd(`${JSON.stringify(response)}\n`))
         .catch((error: unknown) =>
-          socket.end(
+          safeEnd(
             `${JSON.stringify({ id: null, error: textError(error) })}\n`
           )
         )
@@ -356,6 +399,9 @@ export class AgentWalletBridgeServer {
     method: z.infer<typeof bridgeRequestSchema>['method'],
     params: unknown
   ): Promise<unknown> {
+    if (this.#isProfileEnabled && !this.#isProfileEnabled(profile)) {
+      throw new Error(`The ${profile} profile is not enabled for bridge access`)
+    }
     if (method === 'anonymous-privacy-status') {
       requireBridgeProfile(profile, 'anonymous', 'Anonymous privacy status')
       const parsed = anonymousStatusParamsSchema.parse(params ?? {})

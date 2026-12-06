@@ -36,6 +36,12 @@ import {
 import type { CrossChainRouteAdapter } from './crossChainRouteCoordinator'
 import { getDirectEvmSwapRuntime } from './directEvmSwapServices'
 import {
+  erc20SourceBalanceCheck,
+  recoverEvmCrossChainSourceOperation,
+  reviewedCrossChainGasFeeCapAtomic,
+  runEvmCrossChainExclusiveWithProviders
+} from './evmCrossChainGuard'
+import {
   expectedEvmGasPrice,
   maximumEvmGasPrice
 } from './evmGasPricing'
@@ -160,22 +166,47 @@ function estimatedDuration(
   }
 }
 
+function alignStargateGrossAmountToSharedDecimals(
+  grossAmountInAtomic: bigint,
+  conversionRate: bigint,
+  isNative: boolean
+): bigint {
+  if (conversionRate <= 1n || grossAmountInAtomic <= 0n) {
+    return grossAmountInAtomic
+  }
+  const netFor = (gross: bigint): bigint => {
+    const arxFee = (gross * BigInt(ARX_SWAP_FEE_BASIS_POINTS)) / 10_000n
+    const wrapperFee = isNative ? 0n : (gross * 2n) / 10_000n
+    return gross - arxFee - wrapperFee
+  }
+  let candidate = grossAmountInAtomic
+  for (let step = 0; step < 8 && candidate > 0n; step += 1) {
+    const remainder = netFor(candidate) % conversionRate
+    if (remainder === 0n) return candidate
+    if (candidate <= remainder) return 0n
+    candidate -= remainder
+  }
+  return candidate
+}
+
 export class StargateV2EvmRouteAdapter implements CrossChainRouteAdapter {
   readonly providerId = 'stargate' as const
   readonly supportedPairs = STARGATE_V2_PAIRS
   readonly supportedNetworkIds = STARGATE_V2_NETWORKS
   readonly #transport: NetworkTransport
   readonly #store: PublicStateStore
+  readonly #evmTransactions: EvmTransactionCoordinator
   readonly #settlement: StargateV2SettlementTracker
   readonly #quotes = new Map<string, InternalStargateQuote>()
 
   constructor(
     transport: NetworkTransport,
     store: PublicStateStore,
-    _evmTransactions: EvmTransactionCoordinator
+    evmTransactions: EvmTransactionCoordinator
   ) {
     this.#transport = transport
     this.#store = store
+    this.#evmTransactions = evmTransactions
     this.#settlement = new StargateV2SettlementTracker(transport, store)
   }
 
@@ -198,7 +229,10 @@ export class StargateV2EvmRouteAdapter implements CrossChainRouteAdapter {
     }
     const sourceAddress = profile.evmAddress
     const destinationAddress = profile.evmAddress
-    const amountInAtomic = parseDecimalUnits(request.amount, sourceAsset.decimals)
+    const requestedAmountInAtomic = parseDecimalUnits(
+      request.amount,
+      sourceAsset.decimals
+    )
     const slippageBasisPoints =
       request.slippage.mode === 'custom'
         ? request.slippage.basisPoints
@@ -217,6 +251,18 @@ export class StargateV2EvmRouteAdapter implements CrossChainRouteAdapter {
               sourceAsset,
               destinationAsset
             )
+            const conversionRate =
+              10n ** BigInt(sourceAsset.decimals - topology.sharedDecimals)
+            const amountInAtomic = alignStargateGrossAmountToSharedDecimals(
+              requestedAmountInAtomic,
+              conversionRate,
+              sourceAsset.native
+            )
+            if (amountInAtomic <= 0n) {
+              throw new Error(
+                `The post-fee Stargate amount supports at most ${topology.sharedDecimals} decimal places`
+              )
+            }
             const protocol = await quoteStargateV2(
               sourceProvider,
               sourceAsset,
@@ -231,8 +277,6 @@ export class StargateV2EvmRouteAdapter implements CrossChainRouteAdapter {
             ) {
               throw new Error('Stargate V2 has insufficient live path credit')
             }
-            const conversionRate =
-              10n ** BigInt(sourceAsset.decimals - topology.sharedDecimals)
             if (protocol.bridgeAmountInAtomic % conversionRate !== 0n) {
               throw new Error(
                 `The post-fee Stargate amount supports at most ${topology.sharedDecimals} decimal places`
@@ -450,9 +494,22 @@ export class StargateV2EvmRouteAdapter implements CrossChainRouteAdapter {
       }
       const runtime = getDirectEvmSwapRuntime(internal.sourceAsset.networkId)
       let durable = false
-      return this.#withExecutionProviders(
+      const reviewedMaxGasFeeAtomic = reviewedCrossChainGasFeeCapAtomic(
+        internal.publicQuote
+      )
+      const tokenBalanceCheck = erc20SourceBalanceCheck({
+        isNative: internal.sourceAsset.native,
+        tokenAddress: internal.sourceAsset.address,
+        requiredAmount: internal.amountInAtomic,
+        tokenSymbol: internal.sourceAsset.symbol
+      })
+      const next = await runEvmCrossChainExclusiveWithProviders({
+        evmTransactions: this.#evmTransactions,
         runtime,
-        async (publicProvider, privateProvider) => {
+        transport: this.#transport,
+        owner: signer.address,
+        shouldRetry: () => !durable,
+        operation: async (publicProvider, privateProvider) => {
           const topology = await withEvmProvider(
             EVM_NETWORKS[internal.destinationAsset.networkId],
             this.#transport,
@@ -529,7 +586,11 @@ export class StargateV2EvmRouteAdapter implements CrossChainRouteAdapter {
             authorizations: authorization.intents,
             sourceTransaction: internal.sourceTransaction,
             sourceGasLimit: internal.sourceGasLimit,
-            sourceExpiresAt: internal.publicQuote.expiresAt
+            sourceExpiresAt: internal.publicQuote.expiresAt,
+            ...(tokenBalanceCheck ? { tokenBalanceCheck } : {}),
+            ...(reviewedMaxGasFeeAtomic !== undefined
+              ? { reviewedMaxGasFeeAtomic }
+              : {})
           })
           const now = new Date().toISOString()
           const operation: UnifiedCrossChainSwapOperation = {
@@ -584,7 +645,7 @@ export class StargateV2EvmRouteAdapter implements CrossChainRouteAdapter {
             validateSource: (transaction) =>
               this.#validatePersistedSource(transaction, operation)
           })
-          const next =
+          const settled =
             submitted.status === 'source-confirmed'
               ? ({
                   ...submitted,
@@ -594,55 +655,54 @@ export class StargateV2EvmRouteAdapter implements CrossChainRouteAdapter {
                   updatedAt: new Date().toISOString()
                 } satisfies UnifiedCrossChainSwapOperation)
               : submitted
-          if (next !== submitted) await this.#settlement.persist(next)
-          const reconciled =
-            next.status === 'settling'
-              ? await this.#settlement.track(next).catch(() => next)
-              : next
-          return {
-            txHash: reconciled.sourceTransaction.txHash,
-            status:
-              reconciled.status === 'source-confirmed' ||
-              reconciled.status === 'settling' ||
-              reconciled.status === 'completed'
-                ? 'confirmed'
-                : 'submitted',
-            explorerUrl: explorerUrl(
-              internal.sourceAsset.networkId,
-              reconciled.sourceTransaction.txHash
-            ),
-            ...(reconciled.sourceBlockNumber !== undefined
-              ? { blockNumber: reconciled.sourceBlockNumber }
-              : {}),
-            ...(reconciled.destinationTxHash
-              ? {
-                  destinationTxHash: reconciled.destinationTxHash,
-                  destinationExplorerUrl:
-                    reconciled.destinationExplorerUrl
-                }
-              : {}),
-            ...(reconciled.authorizationTransactions.find(
-              (entry) => entry.kind === 'reset'
-            )
-              ? {
-                  resetTxHash: reconciled.authorizationTransactions.find(
-                    (entry) => entry.kind === 'reset'
-                  )!.txHash
-                }
-              : {}),
-            ...(reconciled.authorizationTransactions.find(
-              (entry) => entry.kind === 'approval'
-            )
-              ? {
-                  approvalTxHash: reconciled.authorizationTransactions.find(
-                    (entry) => entry.kind === 'approval'
-                  )!.txHash
-                }
-              : {})
-          }
-        },
-        () => !durable
-      )
+          if (settled !== submitted) await this.#settlement.persist(settled)
+          return settled
+        }
+      })
+      const reconciled =
+        next.status === 'settling'
+          ? await this.#settlement.track(next).catch(() => next)
+          : next
+      return {
+        txHash: reconciled.sourceTransaction.txHash,
+        status:
+          reconciled.status === 'source-confirmed' ||
+          reconciled.status === 'settling' ||
+          reconciled.status === 'completed'
+            ? 'confirmed'
+            : 'submitted',
+        explorerUrl: explorerUrl(
+          internal.sourceAsset.networkId,
+          reconciled.sourceTransaction.txHash
+        ),
+        ...(reconciled.sourceBlockNumber !== undefined
+          ? { blockNumber: reconciled.sourceBlockNumber }
+          : {}),
+        ...(reconciled.destinationTxHash
+          ? {
+              destinationTxHash: reconciled.destinationTxHash,
+              destinationExplorerUrl: reconciled.destinationExplorerUrl
+            }
+          : {}),
+        ...(reconciled.authorizationTransactions.find(
+          (entry) => entry.kind === 'reset'
+        )
+          ? {
+              resetTxHash: reconciled.authorizationTransactions.find(
+                (entry) => entry.kind === 'reset'
+              )!.txHash
+            }
+          : {}),
+        ...(reconciled.authorizationTransactions.find(
+          (entry) => entry.kind === 'approval'
+        )
+          ? {
+              approvalTxHash: reconciled.authorizationTransactions.find(
+                (entry) => entry.kind === 'approval'
+              )!.txHash
+            }
+          : {})
+      }
     } finally {
       seed.fill(0)
     }
@@ -655,27 +715,6 @@ export class StargateV2EvmRouteAdapter implements CrossChainRouteAdapter {
 
   dispose(): void {
     this.#quotes.clear()
-  }
-
-  async #withExecutionProviders<T>(
-    runtime: ReturnType<typeof getDirectEvmSwapRuntime>,
-    operation: (
-      publicProvider: JsonRpcProvider,
-      privateProvider: JsonRpcProvider
-    ) => Promise<T>,
-    shouldRetry: () => boolean
-  ): Promise<T> {
-    return withEvmProvider(
-      runtime.network,
-      this.#transport,
-      (publicProvider) =>
-        runtime.withPrivateProvider(
-          this.#transport,
-          (privateProvider) => operation(publicProvider, privateProvider),
-          { shouldRetryOperation: shouldRetry }
-        ),
-      { shouldRetryOperation: shouldRetry }
-    )
   }
 
   #validatePersistedSource(
@@ -744,30 +783,18 @@ export class StargateV2EvmRouteAdapter implements CrossChainRouteAdapter {
         const sourceAsset = getStargateV2Asset(initial.fromAssetOptionId)
         if (!sourceAsset) continue
         const runtime = getDirectEvmSwapRuntime(sourceAsset.networkId)
-        let current = await this.#withExecutionProviders(
+        const current = await recoverEvmCrossChainSourceOperation({
+          evmTransactions: this.#evmTransactions,
+          store: this.#store,
           runtime,
-          (publicProvider, privateProvider) =>
-            submitSignedEvmCrossChainOperation({
-              operation: initial,
-              runtime,
-              publicProvider,
-              privateProvider,
-              persist: (next) => this.#settlement.persist(next),
-              validateSource: (transaction) =>
-                this.#validatePersistedSource(transaction, initial)
-            }),
-          () => false
-        )
-        if (current.status === 'source-confirmed') {
-          current = {
-            ...current,
-            status: 'settling',
-            statusMessage:
-              'Source confirmed; Stargate V2 Taxi delivery is in progress',
-            updatedAt: new Date().toISOString()
-          }
-          await this.#settlement.persist(current)
-        }
+          transport: this.#transport,
+          initial,
+          settlingMessage:
+            'Source confirmed; Stargate V2 Taxi delivery is in progress',
+          persist: (next) => this.#settlement.persist(next),
+          validateSource: (transaction, operation) =>
+            this.#validatePersistedSource(transaction, operation)
+        })
         if (current.status === 'settling') await this.#settlement.track(current)
       } catch {
         // The exact signed bytes and route identity remain durable for retry.

@@ -81,6 +81,7 @@ import {
   normalizeMnemonic,
   wipeBtcPrivateNode
 } from './derivation'
+import type { ChainPublicAccount } from '../chains/foundation/adapter'
 import { BLOCKED_NETWORK_TRANSPORT } from '../network/transport'
 import { discoverNextBitcoinReceiveIndex } from './bitcoinReceive'
 import { PublicStateStore } from './publicStateStore'
@@ -489,6 +490,8 @@ export class WalletEngine {
   #authorizationGeneration = 0
   readonly #swapAuthorizations = new Map<string, SwapQuote>()
   readonly #sessionDisposers = new Set<() => void | Promise<void>>()
+  readonly #derivedPublicAccounts = new Map<string, ChainPublicAccount>()
+  readonly #missingLogoCheckedAt = new Map<string, number>()
   #seed: Buffer | null = null
   #entropy: Buffer | null = null
   #privacySeed: Buffer | null = null
@@ -689,9 +692,12 @@ export class WalletEngine {
     }
   }
 
-  async replaceWallet(mnemonic: string): Promise<RestoreWalletResult> {
+  async replaceWallet(
+    mnemonic: string,
+    password?: string
+  ): Promise<RestoreWalletResult> {
     if (this.#preservePrivacyIdentity) {
-      return this.replacePublicWalletPreservingPrivacy(mnemonic)
+      return this.replacePublicWalletPreservingPrivacy(mnemonic, password)
     }
     await this.initialize()
     this.#requireSeed()
@@ -718,13 +724,16 @@ export class WalletEngine {
           await this.#store.replaceWalletProfile(profile)
         }
       )
-      await this.#portfolioCache?.clear().catch(() => undefined)
-      await this.#disposeSessionExtensions()
-      await this.#transactions.disposeAndWaitForPrivacyWallet()
+      // Commit new in-memory secrets immediately once the vault is replaced so
+      // a privacy-lease disposal error can never leave the old seed live.
       this.cancelPendingAuthorizations()
       this.#swaps.dispose()
+      this.#derivedPublicAccounts.clear()
       this.#automaticUnlockError = undefined
       this.#replaceSessionSecrets(secrets)
+      await this.#portfolioCache?.clear().catch(() => undefined)
+      await this.#disposeSessionExtensions().catch(() => undefined)
+      await this.#transactions.disposeAndWaitForPrivacyWallet().catch(() => undefined)
       return { status: await this.getStatus() }
     } catch (error) {
       if (this.#seed !== secrets.seed) wipeSessionSecrets(secrets)
@@ -783,15 +792,18 @@ export class WalletEngine {
           await this.#store.replaceWalletProfile(profile)
         }
       )
-      await this.#portfolioCache?.clear().catch(() => undefined)
-      await this.#disposeSessionExtensions()
-      await this.#transactions.disposeAndWaitForPrivacyWallet()
+      // Commit new in-memory secrets immediately once the vault is replaced so
+      // a privacy-lease disposal error can never leave the old seed live.
       this.cancelPendingAuthorizations()
       this.#swaps.dispose()
+      this.#derivedPublicAccounts.clear()
       this.#automaticUnlockError = undefined
       // No privacy secret is passed here: the existing in-memory 0zk identity
       // remains live and the vault atomically preserved the same phrase.
       this.#replaceSessionSecrets(secrets)
+      await this.#portfolioCache?.clear().catch(() => undefined)
+      await this.#disposeSessionExtensions().catch(() => undefined)
+      await this.#transactions.disposeAndWaitForPrivacyWallet().catch(() => undefined)
       return { status: await this.getStatus() }
     } catch (error) {
       if (this.#seed !== secrets.seed) wipeSessionSecrets(secrets)
@@ -964,11 +976,8 @@ export class WalletEngine {
     await this.initialize()
     const profile = await this.#requireProfile()
     if (request.authorization.method === 'password') {
-      await this.#vault.changePassword(
+      const vaultSecrets = await this.#vault.changePassword(
         request.authorization.password,
-        request.newPassword
-      )
-      const vaultSecrets = await this.#vault.unlockPasswordSecrets(
         request.newPassword
       )
       const secrets = this.#assertMnemonicMatchesProfile(
@@ -1080,11 +1089,18 @@ export class WalletEngine {
   }
 
   async lockWallet(): Promise<WalletRuntimeStatus> {
+    // Wipe in-memory secrets synchronously before any await so an active
+    // privacy lease or disposal failure can never leave master seeds unlocked.
     this.cancelPendingAuthorizations()
-    await this.#disposeSessionExtensions()
-    await this.#transactions.disposeAndWaitForPrivacyWallet()
     this.#swaps.dispose()
+    this.#derivedPublicAccounts.clear()
     this.#clearSessionSecrets()
+    try {
+      await this.#disposeSessionExtensions().catch(() => undefined)
+      await this.#transactions.disposeAndWaitForPrivacyWallet().catch(() => undefined)
+    } finally {
+      this.#clearSessionSecrets()
+    }
     return this.getStatus()
   }
 
@@ -1179,8 +1195,16 @@ export class WalletEngine {
   async exportPrivateKey(request: {
     assetId: WalletAssetId
     networkId: WalletNetworkId
+    password?: string
   }): Promise<WalletExportedSecret> {
     assertAssetNetwork(request.assetId, request.networkId)
+    const vaultMetadata = await this.#vault.getMetadata()
+    if (vaultMetadata?.mode === 'password') {
+      if (!request.password) {
+        throw new Error('Enter the wallet password to export a private key')
+      }
+      await this.#vault.unlockPasswordSecrets(request.password)
+    }
     const seed = this.#requireSeed()
     const profile = await this.#requireProfile()
 
@@ -1195,7 +1219,8 @@ export class WalletEngine {
       )
       try {
         return {
-          ...request,
+          assetId: request.assetId,
+          networkId: request.networkId,
           format: 'wif',
           value: node.toWIF()
         }
@@ -1208,7 +1233,8 @@ export class WalletEngine {
       const keypair = deriveSolanaKeypair(seed, profile.accountIndex)
       try {
         return {
-          ...request,
+          assetId: request.assetId,
+          networkId: request.networkId,
           format: 'base58-secret-key',
           value: bs58.encode(keypair.secretKey)
         }
@@ -1244,7 +1270,8 @@ export class WalletEngine {
     const privateKey = deriveEvmPrivateKey(seed)
     try {
       return {
-        ...request,
+        assetId: request.assetId,
+        networkId: request.networkId,
         format: 'hex-private-key',
         value: `0x${privateKey.toString('hex')}`
       }
@@ -1275,10 +1302,16 @@ export class WalletEngine {
     const brandingChanged = brandedAssets.some(
       (asset, index) => asset !== catalog.customAssets[index]
     )
+    const nowMs = Date.now()
+    const MISSING_LOGO_TTL_MS = 60 * 60_000
     const candidates = brandedAssets
-      .filter(
-        (asset) => !asset.logoDataUrl && trustWalletAssetLogoUrl(asset)
-      )
+      .filter((asset) => {
+        if (asset.logoDataUrl || !trustWalletAssetLogoUrl(asset)) return false
+        const lastMissed = this.#missingLogoCheckedAt.get(asset.id)
+        return (
+          lastMissed === undefined || nowMs - lastMissed >= MISSING_LOGO_TTL_MS
+        )
+      })
       .slice(0, 16)
     if (candidates.length === 0 && !brandingChanged) return catalog
 
@@ -1286,9 +1319,14 @@ export class WalletEngine {
       candidates.map((asset) => this.#customAssets.enrichLogo(asset))
     )
     const logos = new Map(
-      enriched.flatMap((asset) =>
-        asset.logoDataUrl ? [[asset.id, asset.logoDataUrl] as const] : []
-      )
+      enriched.flatMap((asset) => {
+        if (asset.logoDataUrl) {
+          this.#missingLogoCheckedAt.delete(asset.id)
+          return [[asset.id, asset.logoDataUrl] as const]
+        }
+        this.#missingLogoCheckedAt.set(asset.id, nowMs)
+        return []
+      })
     )
     if (logos.size === 0 && !brandingChanged) return catalog
 
@@ -1699,12 +1737,23 @@ export class WalletEngine {
     if (shouldRefreshTron) {
       for (const networkId of TRON_WALLET_NETWORK_IDS) {
         if (!wantsNetwork(networkId)) continue
-        accountOverrides[networkId] =
-          await this.#transactions.deriveTronPublicAccount(
+        const cacheKey = `${profile.id}:${networkId}`
+        const cached = this.#derivedPublicAccounts.get(cacheKey)
+        if (cached) {
+          accountOverrides[networkId] = cached
+          continue
+        }
+        try {
+          const derived = await this.#transactions.deriveTronPublicAccount(
             profile,
             this.getSessionEntropy(),
             networkId
           )
+          this.#derivedPublicAccounts.set(cacheKey, derived)
+          accountOverrides[networkId] = derived
+        } catch {
+          // Isolate per-network derivation failure so remaining chains still refresh.
+        }
       }
     }
     const utxoLeases: UtxoProductAccountLease[] = []
@@ -1733,36 +1782,56 @@ export class WalletEngine {
         for (const assetId of selectedAssets) {
           for (const networkId of walletCoreProductNetworksForAsset(assetId)) {
             if (!wantsNetwork(networkId)) continue
-            accountOverrides[networkId] =
-              await this.#transactions.deriveWalletCoreProductPublicAccount(
-                profile,
-                this.getSessionEntropy(),
-                networkId
-              )
+            const cacheKey = `${profile.id}:${networkId}`
+            const cached = this.#derivedPublicAccounts.get(cacheKey)
+            if (cached) {
+              accountOverrides[networkId] = cached
+              continue
+            }
+            try {
+              const derived =
+                await this.#transactions.deriveWalletCoreProductPublicAccount(
+                  profile,
+                  this.getSessionEntropy(),
+                  networkId
+                )
+              this.#derivedPublicAccounts.set(cacheKey, derived)
+              accountOverrides[networkId] = derived
+            } catch {
+              // Isolate single-chain WalletCore failure from the rest of the portfolio.
+            }
           }
           for (const networkId of utxoProductNetworksForAsset(assetId)) {
             if (!wantsNetwork(networkId)) continue
-            const lease =
-              await this.#transactions.acquireUtxoProductAccountLease(
-                profile,
-                this.getSessionSeed(),
-                networkId
-              )
-            utxoLeases.push(lease)
-            accountOverrides[networkId] = lease.account
+            try {
+              const lease =
+                await this.#transactions.acquireUtxoProductAccountLease(
+                  profile,
+                  this.getSessionSeed(),
+                  networkId
+                )
+              utxoLeases.push(lease)
+              accountOverrides[networkId] = lease.account
+            } catch {
+              // Isolate UTXO lease failure from other assets.
+            }
           }
           for (const networkId of privacyProductNetworksForAsset(assetId)) {
             if (!wantsNetwork(networkId)) continue
             if (openedPrivacyNetworks.has(networkId)) continue
-            const lease =
-              await this.#transactions.acquirePrivacyProductAccountLease(
-                profile,
-                this.getSessionSeed(),
-                networkId
-              )
-            privacyLeases.push(lease)
-            openedPrivacyNetworks.add(networkId)
-            accountOverrides[networkId] = lease.account
+            try {
+              const lease =
+                await this.#transactions.acquirePrivacyProductAccountLease(
+                  profile,
+                  this.getSessionSeed(),
+                  networkId
+                )
+              privacyLeases.push(lease)
+              openedPrivacyNetworks.add(networkId)
+              accountOverrides[networkId] = lease.account
+            } catch {
+              // Isolate privacy sidecar contention/startup failure from other assets.
+            }
           }
         }
       }
@@ -1965,11 +2034,8 @@ export class WalletEngine {
   ): Promise<WalletSignedTransactionResult> {
     this.#requireSeed()
     this.getTransactionAuthorization(previewId, 'walletconnect')
-    try {
-      return await this.#transactions.signOnly(previewId)
-    } finally {
-      this.#transactionAuthorizations.delete(previewId)
-    }
+    this.#transactionAuthorizations.delete(previewId)
+    return await this.#transactions.signOnly(previewId)
   }
 
   async signWalletConnectPersonalMessage(request: {
@@ -1989,8 +2055,12 @@ export class WalletEngine {
     }
 
     const seed = this.getSessionSeed()
-    const privateKey = deriveEvmPrivateKey(seed)
-    seed.fill(0)
+    let privateKey: Buffer | null = null
+    try {
+      privateKey = deriveEvmPrivateKey(seed)
+    } finally {
+      seed.fill(0)
+    }
     try {
       const signer = new Wallet(`0x${privateKey.toString('hex')}`)
       if (getAddress(signer.address) !== getAddress(profile.evmAddress)) {
@@ -2024,8 +2094,12 @@ export class WalletEngine {
       throw new Error('WalletConnect Solana message exceeds the 64 KiB signing limit')
     }
     const seed = this.getSessionSeed()
-    const keypair = deriveSolanaKeypair(seed, profile.accountIndex)
-    seed.fill(0)
+    let keypair: ReturnType<typeof deriveSolanaKeypair>
+    try {
+      keypair = deriveSolanaKeypair(seed, profile.accountIndex)
+    } finally {
+      seed.fill(0)
+    }
     try {
       if (keypair.publicKey.toBase58() !== profile.solanaAddress) {
         throw new Error(
@@ -2088,8 +2162,12 @@ export class WalletEngine {
     }
 
     const seed = this.getSessionSeed()
-    const privateKey = deriveEvmPrivateKey(seed)
-    seed.fill(0)
+    let privateKey: Buffer | null = null
+    try {
+      privateKey = deriveEvmPrivateKey(seed)
+    } finally {
+      seed.fill(0)
+    }
     try {
       const signer = new Wallet(`0x${privateKey.toString('hex')}`)
       if (getAddress(signer.address) !== getAddress(profile.evmAddress)) {
@@ -2190,11 +2268,8 @@ export class WalletEngine {
   ): Promise<WalletBroadcastResult> {
     this.#requireSeed()
     this.getTransactionAuthorization(previewId, owner)
-    try {
-      return await this.#transactions.confirm(previewId)
-    } finally {
-      this.#transactionAuthorizations.delete(previewId)
-    }
+    this.#transactionAuthorizations.delete(previewId)
+    return await this.#transactions.confirm(previewId)
   }
 
   cancelTransaction(

@@ -709,6 +709,9 @@ class MoneroWalletRuntime {
       this.#network.id,
       input.accountIndex
     )
+    if (this.#wallet && !this.available) {
+      await this.stop()
+    }
     const openWallet = this.#wallet
     if (openWallet) {
       const matchesWallet = openWallet.walletKey === walletKey
@@ -1323,6 +1326,11 @@ export class MoneroWalletRpcHost implements PrivacyWalletHost {
     const verified = this.#verified ?? (await this.handshake().then(() => this.#verified))
     if (!verified) throw new Error('Monero runtime verification did not complete')
     let runtime = this.#runtimes.get(network.id)
+    if (runtime && !runtime.available) {
+      this.#evictRuntime(network.id, runtime)
+      await runtime.stop().catch(() => undefined)
+      runtime = undefined
+    }
     if (!runtime) {
       runtime = new MoneroWalletRuntime({
         network,
@@ -1859,6 +1867,7 @@ export class MoneroWalletRpcHost implements PrivacyWalletHost {
       if (!isRpcTimeout(error)) throw error
       session.synced = false
       await session.runtime.resetAfterHungRequest()
+      this.#evictRuntime(session.networkId, session.runtime)
       throw new ChainAdapterError(
         'network_unavailable',
         'The Monero node stalled while building the private transaction. ARX reset the native wallet; retry the transaction.',
@@ -2012,12 +2021,40 @@ export class MoneroWalletRpcHost implements PrivacyWalletHost {
     this.#daemonHeightCache.clear()
   }
 
+  #evictRuntime(
+    networkId: MoneroNetworkId,
+    runtime: MoneroWalletRuntime
+  ): void {
+    if (this.#runtimes.get(networkId) === runtime) {
+      this.#runtimes.delete(networkId)
+    }
+    const removedSessions = new Set<string>()
+    for (const [sessionId, session] of this.#sessions.entries()) {
+      if (session.runtime === runtime) {
+        this.#sessions.delete(sessionId)
+        removedSessions.add(sessionId)
+      }
+    }
+    for (const [recordKey, record] of this.#prepared.entries()) {
+      if (removedSessions.has(record.sessionId)) {
+        this.#prepared.delete(recordKey)
+      }
+    }
+  }
+
   #requireSession(sessionId: string): HostSession {
     const session = this.#sessions.get(sessionId)
     if (!session) {
       throw new ChainAdapterError(
         'signer_unavailable',
         'The Monero native wallet session is missing or locked'
+      )
+    }
+    if (!session.runtime.available) {
+      this.#evictRuntime(session.networkId, session.runtime)
+      throw new ChainAdapterError(
+        'signer_unavailable',
+        'The Monero wallet sidecar is not running'
       )
     }
     return session

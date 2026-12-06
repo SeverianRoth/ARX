@@ -192,6 +192,10 @@ input {
   }
 }
 
+.spin {
+  animation: spin 800ms linear infinite;
+}
+
 @keyframes toast-in {
   from {
     opacity: 0;

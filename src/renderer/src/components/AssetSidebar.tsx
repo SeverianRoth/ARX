@@ -8,9 +8,21 @@ import {
 } from 'lucide-react'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { useAppDispatch, useAppSelector } from '../hooks'
+import { stripIpcErrorPrefix } from '../features/ipcError'
 import { AssetIcon } from './AssetIcon'
 import { AddCoinModal } from './AddCoinModal'
 import { formatCurrency, formatTokenAmount } from '../features/wallet/format'
+import {
+  selectCustomEvmNetworks,
+  selectHiddenAssetIds,
+  selectOnlyWithBalance,
+  selectRuntimeStatus,
+  selectSelectedAssetId,
+  selectUsdtPrice,
+  selectWalletAssets,
+  selectWalletSearch,
+  selectWalletSort
+} from '../features/wallet/selectors'
 import type { AssetId, AssetSort } from '../features/wallet/types'
 import {
   getAggregateBalance,
@@ -35,6 +47,37 @@ import {
 
 const PRIVATE_ASSET_VISIBILITY_KEY = 'arx:anonymous:0zk-usdt:visible'
 const PRIVATE_WETH_VISIBILITY_KEY = 'arx:anonymous:0zk-weth:visible'
+
+function visibilityStorageKey(baseKey: string, profileScope: string): string {
+  return `${baseKey}:${profileScope}`
+}
+
+function readPrivateVisibility(baseKey: string, profileScope: string): boolean {
+  try {
+    const scoped = window.localStorage.getItem(
+      visibilityStorageKey(baseKey, profileScope)
+    )
+    if (scoped !== null) return scoped !== 'false'
+    return window.localStorage.getItem(baseKey) !== 'false'
+  } catch {
+    return true
+  }
+}
+
+function writePrivateVisibility(
+  baseKey: string,
+  profileScope: string,
+  visible: boolean
+): void {
+  try {
+    window.localStorage.setItem(
+      visibilityStorageKey(baseKey, profileScope),
+      String(visible)
+    )
+  } catch {
+    // Ignore storage quota or sandbox restrictions.
+  }
+}
 
 const Sidebar = styled.aside`
   position: relative;
@@ -424,35 +467,60 @@ export function AssetSidebar({
   onSelectPrivateAsset
 }: AssetSidebarProps): React.JSX.Element {
   const dispatch = useAppDispatch()
-  const {
-    assets,
-    selectedAssetId,
-    search,
-    sort,
-    onlyWithBalance,
-    hiddenAssetIds,
-    customEvmNetworks
-  } = useAppSelector((state) => state.wallet)
+  const assets = useAppSelector(selectWalletAssets)
+  const selectedAssetId = useAppSelector(selectSelectedAssetId)
+  const search = useAppSelector(selectWalletSearch)
+  const sort = useAppSelector(selectWalletSort)
+  const onlyWithBalance = useAppSelector(selectOnlyWithBalance)
+  const hiddenAssetIds = useAppSelector(selectHiddenAssetIds)
+  const customEvmNetworks = useAppSelector(selectCustomEvmNetworks)
+  const runtimeStatus = useAppSelector(selectRuntimeStatus)
+  const usdtPrice = useAppSelector(selectUsdtPrice)
+  const profileScope = runtimeStatus?.profile?.id ?? activeProfile
   const [menuOpen, setMenuOpen] = useState(false)
   const [managingAssets, setManagingAssets] = useState(false)
   const [addCoinOpen, setAddCoinOpen] = useState(false)
   const [visibilityBusy, setVisibilityBusy] = useState<AssetId | null>(null)
   const [catalogError, setCatalogError] = useState<string | null>(null)
   const [privateStatus, setPrivateStatus] =
-    useState<AnonymousRailgunStatus | null>(null)
+    useState<AnonymousRailgunStatus | undefined>(undefined)
   const [privateStatusLoading, setPrivateStatusLoading] = useState(true)
   const [privateStatusError, setPrivateStatusError] = useState<string | null>(null)
   const [privateAssetVisible, setPrivateAssetVisible] = useState(() =>
-    window.localStorage.getItem(PRIVATE_ASSET_VISIBILITY_KEY) !== 'false'
+    readPrivateVisibility(PRIVATE_ASSET_VISIBILITY_KEY, profileScope)
   )
   const [privateWethVisible, setPrivateWethVisible] = useState(() =>
-    window.localStorage.getItem(PRIVATE_WETH_VISIBILITY_KEY) !== 'false'
+    readPrivateVisibility(PRIVATE_WETH_VISIBILITY_KEY, profileScope)
   )
   const menuRef = useRef<HTMLDivElement>(null)
   const sidebarRef = useRef<HTMLElement>(null)
+  const mountedRef = useRef(true)
+  const profileScopeRef = useRef(profileScope)
+  const activeProfileIdRef = useRef<string | null>(
+    runtimeStatus?.profile?.id ?? null
+  )
+  profileScopeRef.current = profileScope
+  activeProfileIdRef.current = runtimeStatus?.profile?.id ?? null
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
+
+  useEffect(() => {
+    setPrivateAssetVisible(
+      readPrivateVisibility(PRIVATE_ASSET_VISIBILITY_KEY, profileScope)
+    )
+    setPrivateWethVisible(
+      readPrivateVisibility(PRIVATE_WETH_VISIBILITY_KEY, profileScope)
+    )
+  }, [profileScope])
 
   useEffect(() => {
     if (!anonymousBalanceChecksEnabled) {
+      setPrivateStatus(undefined)
       setPrivateStatusLoading(false)
       setPrivateStatusError(null)
       return
@@ -475,7 +543,7 @@ export function AssetSidebar({
       } catch (error) {
         if (mounted) {
           setPrivateStatusError(
-            error instanceof Error ? error.message : 'Private balance unavailable'
+            stripIpcErrorPrefix(error, 'Private balance unavailable')
           )
         }
       } finally {
@@ -486,13 +554,16 @@ export function AssetSidebar({
     setPrivateStatusLoading(true)
     setPrivateStatusError(null)
     void readPrivateStatus()
-    const timer = window.setInterval(
-      () => void readPrivateStatus(),
-      15_000
-    )
+    const poll = (): void => {
+      if (!document.hidden) void readPrivateStatus()
+    }
+    const timer = window.setInterval(poll, 15_000)
+    const onVisibilityChange = (): void => poll()
+    document.addEventListener('visibilitychange', onVisibilityChange)
     return () => {
       mounted = false
       window.clearInterval(timer)
+      document.removeEventListener('visibilitychange', onVisibilityChange)
     }
   }, [activeProfile, anonymousBalanceChecksEnabled])
 
@@ -626,6 +697,8 @@ export function AssetSidebar({
     visible: boolean
   ): Promise<void> => {
     if (visibilityBusy) return
+    const expectedProfileScope = profileScopeRef.current
+    const expectedProfileId = activeProfileIdRef.current
     setVisibilityBusy(assetId)
     setCatalogError(null)
     try {
@@ -633,18 +706,25 @@ export function AssetSidebar({
         assetId,
         visible
       })
+      if (
+        !mountedRef.current ||
+        profileScopeRef.current !== expectedProfileScope ||
+        activeProfileIdRef.current !== expectedProfileId ||
+        (catalog.profileId &&
+          expectedProfileId &&
+          catalog.profileId !== expectedProfileId)
+      ) {
+        return
+      }
       dispatch(applyAssetCatalog(catalog))
     } catch (error) {
-      setCatalogError(
-        error instanceof Error
-          ? error.message.replace(
-              /^Error invoking remote method '[^']+': Error: /u,
-              ''
-            )
-          : 'Unable to change asset visibility'
-      )
+      if (mountedRef.current && profileScopeRef.current === expectedProfileScope) {
+        setCatalogError(
+          stripIpcErrorPrefix(error, 'Unable to change asset visibility')
+        )
+      }
     } finally {
-      setVisibilityBusy(null)
+      if (mountedRef.current) setVisibilityBusy(null)
     }
   }
 
@@ -751,9 +831,10 @@ export function AssetSidebar({
                     event.stopPropagation()
                     const next = !privateAssetVisible
                     setPrivateAssetVisible(next)
-                    window.localStorage.setItem(
+                    writePrivateVisibility(
                       PRIVATE_ASSET_VISIBILITY_KEY,
-                      String(next)
+                      profileScope,
+                      next
                     )
                     if (!next) {
                       if (selectedPrivateAsset === '0zk-usdt') {
@@ -771,7 +852,10 @@ export function AssetSidebar({
                 ? 'Unavailable'
                 : privateBalancePending
                   ? 'Scanning'
-                  : formatCurrency(Number(privateTotalAtomic) / 1_000_000, 0)}
+                  : formatCurrency(
+                      (Number(privateTotalAtomic) / 1_000_000) * usdtPrice,
+                      0
+                    )}
             </AssetFiatBalance>
           </AssetRow>
         )}
@@ -816,9 +900,10 @@ export function AssetSidebar({
                     event.stopPropagation()
                     const next = !privateWethVisible
                     setPrivateWethVisible(next)
-                    window.localStorage.setItem(
+                    writePrivateVisibility(
                       PRIVATE_WETH_VISIBILITY_KEY,
-                      String(next)
+                      profileScope,
+                      next
                     )
                     if (!next) {
                       if (selectedPrivateAsset === '0zk-weth') {
@@ -939,7 +1024,17 @@ export function AssetSidebar({
           assets={assets}
           customEvmNetworks={customEvmNetworks}
           onClose={() => setAddCoinOpen(false)}
-          onCatalog={(catalog) => dispatch(applyAssetCatalog(catalog))}
+          onCatalog={(catalog) => {
+            if (
+              !mountedRef.current ||
+              (catalog.profileId &&
+                activeProfileIdRef.current &&
+                catalog.profileId !== activeProfileIdRef.current)
+            ) {
+              return
+            }
+            dispatch(applyAssetCatalog(catalog))
+          }}
         />
       )}
     </Sidebar>

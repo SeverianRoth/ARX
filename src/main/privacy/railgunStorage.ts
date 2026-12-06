@@ -16,6 +16,30 @@ const AES_KEY_BYTES = 32
 const AES_NONCE_BYTES = 12
 const AES_TAG_BYTES = 16
 const MAX_ENCRYPTED_JSON_BYTES = 16 * 1024 * 1024
+const WINDOWS_FS_RETRY_CODES = new Set(['EPERM', 'EBUSY', 'EACCES'])
+const WINDOWS_FS_RETRY_ATTEMPTS = 8
+
+async function retryWindowsTransientFs<T>(operation: () => Promise<T>): Promise<T> {
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      return await operation()
+    } catch (error) {
+      const code =
+        error && typeof error === 'object' ? Reflect.get(error, 'code') : undefined
+      if (
+        process.platform !== 'win32' ||
+        typeof code !== 'string' ||
+        !WINDOWS_FS_RETRY_CODES.has(code) ||
+        attempt >= WINDOWS_FS_RETRY_ATTEMPTS
+      ) {
+        throw error
+      }
+      await new Promise<void>((resolveDelay) =>
+        setTimeout(resolveDelay, attempt * 15)
+      )
+    }
+  }
+}
 
 interface EncryptedRailgunEnvelope {
   readonly version: 1
@@ -204,10 +228,13 @@ export async function writeEncryptedRailgunJSON(
       tag: tag.toString('base64')
     }
     await mkdir(dirname(filePath), { recursive: true, mode: 0o700 })
-    await writeFileAtomic(filePath, `${JSON.stringify(envelope, null, 2)}\n`, {
-      encoding: 'utf8',
-      mode: 0o600
-    })
+    const serializedEnvelope = `${JSON.stringify(envelope, null, 2)}\n`
+    await retryWindowsTransientFs(() =>
+      writeFileAtomic(filePath, serializedEnvelope, {
+        encoding: 'utf8',
+        mode: 0o600
+      })
+    )
     ciphertext.fill(0)
     tag.fill(0)
   } finally {
@@ -224,10 +251,12 @@ export async function readEncryptedRailgunJSON<T>(
 ): Promise<T | undefined> {
   let serialized: string
   try {
-    serialized = await readFile(filePath, {
-      encoding: 'utf8',
-      flag: 'r'
-    })
+    serialized = await retryWindowsTransientFs(() =>
+      readFile(filePath, {
+        encoding: 'utf8',
+        flag: 'r'
+      })
+    )
   } catch (error) {
     if (
       error &&

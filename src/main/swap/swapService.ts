@@ -76,6 +76,7 @@ export class SwapService implements WalletSwapService {
     }
   >()
   readonly #historyRecoveries = new Map<string, Promise<void>>()
+  readonly #activeRecoverySecrets = new Set<Buffer>()
   #disposed = false
   #sessionGeneration = 0
 
@@ -335,6 +336,10 @@ export class SwapService implements WalletSwapService {
   dispose(): void {
     this.#sessionGeneration++
     this.#disposed = true
+    for (const secret of this.#activeRecoverySecrets) {
+      secret.fill(0)
+    }
+    this.#activeRecoverySecrets.clear()
     this.#quoteLanes.clear()
     for (const service of this.#directEvm.values()) service.dispose()
     this.#solana.dispose()
@@ -351,6 +356,9 @@ export class SwapService implements WalletSwapService {
       sensitive?.fill(0)
       return
     }
+    if (sensitive) {
+      this.#activeRecoverySecrets.add(sensitive)
+    }
     const generation = this.#sessionGeneration
     let task: Promise<void>
     task = Promise.resolve()
@@ -364,7 +372,10 @@ export class SwapService implements WalletSwapService {
         console.error(`[swap:recovery:${lane}] ${diagnostic}`)
       })
       .finally(() => {
-        sensitive?.fill(0)
+        if (sensitive) {
+          sensitive.fill(0)
+          this.#activeRecoverySecrets.delete(sensitive)
+        }
         if (this.#historyRecoveries.get(lane) === task) {
           this.#historyRecoveries.delete(lane)
         }

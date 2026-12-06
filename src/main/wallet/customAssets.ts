@@ -191,6 +191,45 @@ function safeNativeSymbol(value: string): string {
   return symbol
 }
 
+function isPrivateOrLocalHostname(hostname: string): boolean {
+  const normalized = hostname.toLowerCase().replace(/^\[|\]$/gu, '')
+  if (
+    normalized === 'localhost' ||
+    normalized.endsWith('.localhost') ||
+    normalized.endsWith('.local') ||
+    normalized.endsWith('.internal')
+  ) {
+    return true
+  }
+  const ipv4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/u.exec(normalized)
+  if (ipv4) {
+    const [a, b] = [Number(ipv4[1]), Number(ipv4[2])]
+    return (
+      a === 0 ||
+      a === 10 ||
+      a === 127 ||
+      (a === 100 && b >= 64 && b <= 127) ||
+      (a === 169 && b === 254) ||
+      (a === 172 && b >= 16 && b <= 31) ||
+      (a === 192 && b === 168)
+    )
+  }
+  if (normalized.includes(':')) {
+    return (
+      normalized === '::' ||
+      normalized === '::1' ||
+      normalized.startsWith('fc') ||
+      normalized.startsWith('fd') ||
+      normalized.startsWith('fe80:') ||
+      normalized.startsWith('::ffff:127.') ||
+      normalized.startsWith('::ffff:10.') ||
+      normalized.startsWith('::ffff:169.254.') ||
+      normalized.startsWith('::ffff:192.168.')
+    )
+  }
+  return false
+}
+
 function publicHttpsUrl(value: string, label: string): string {
   let url: URL
   try {
@@ -207,6 +246,9 @@ function publicHttpsUrl(value: string, label: string): string {
     (url.pathname !== '' && url.pathname !== '/')
   ) {
     throw new Error(`${label} must be a credential-free HTTPS origin`)
+  }
+  if (isPrivateOrLocalHostname(url.hostname)) {
+    throw new Error(`${label} cannot target a local or private network host`)
   }
   return url.origin
 }

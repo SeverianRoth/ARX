@@ -49,9 +49,10 @@ import {
 import { getSolanaTokenConfig } from './networkConfig'
 import { createSolanaConnection } from './solanaRpc'
 import {
-  createAssociatedTokenAccountInstruction,
+  createAssociatedTokenAccountIdempotentInstruction,
   createTransferCheckedInstruction,
   getAssociatedTokenAddressSync,
+  TOKEN_2022_PROGRAM_ID,
   TOKEN_ACCOUNT_SIZE,
   TOKEN_PROGRAM_ID
 } from './solanaTokenInstructions'
@@ -224,7 +225,7 @@ async function loadSolanaHistory(
     )
   }
   if (request.assets && !request.assets.includes('sol')) {
-    return { items: [], complete: true }
+    return { items: [], complete: false }
   }
   const limit = Math.max(1, Math.min(50, request.limit ?? 20))
   const owner = new PublicKey(account.address)
@@ -332,10 +333,14 @@ export function decodeSolanaSecret(value: string): Buffer {
   } catch {
     throw new Error('Enter a base58 Solana secret key')
   }
-  if (decoded.length !== 32 && decoded.length !== 64) {
-    throw new Error('Solana secret key must decode to 32 or 64 bytes')
+  try {
+    if (decoded.length !== 32 && decoded.length !== 64) {
+      throw new Error('Solana secret key must decode to 32 or 64 bytes')
+    }
+    return Buffer.from(decoded)
+  } finally {
+    decoded.fill(0)
   }
-  return Buffer.from(decoded)
 }
 
 export function keypairFromSolanaSecret(secret: Uint8Array): Keypair {
@@ -427,6 +432,8 @@ async function buildSolanaTransaction(
     'lamport balance'
   )
 
+  let destinationAtaCreated = false
+  const priorityFeeAccounts: PublicKey[] = [payer, recipient]
   if (assetId === 'sol') {
     decimals = SOLANA_DECIMALS
     amount =
@@ -449,7 +456,12 @@ async function buildSolanaTransaction(
     decimals = token.decimals
     const mint = new PublicKey(token.mint)
     const sourceAccount = getAssociatedTokenAddressSync(mint, payer)
-    const destinationAccount = getAssociatedTokenAddressSync(mint, recipient)
+    const destinationAccount = getAssociatedTokenAddressSync(
+      mint,
+      recipient,
+      true
+    )
+    priorityFeeAccounts.push(sourceAccount, destinationAccount, mint)
     await assertTokenAccountUsable(
       connection,
       sourceAccount,
@@ -489,12 +501,13 @@ async function buildSolanaTransaction(
       true
     )
     if (!destinationExists) {
+      destinationAtaCreated = true
       rentLamports = exactRpcInteger(
         await connection.getMinimumBalanceForRentExemption(TOKEN_ACCOUNT_SIZE),
         'token-account rent'
       )
       transaction.add(
-        createAssociatedTokenAccountInstruction(
+        createAssociatedTokenAccountIdempotentInstruction(
           payer,
           destinationAccount,
           recipient,
@@ -516,11 +529,13 @@ async function buildSolanaTransaction(
 
   const computeUnitLimit = Math.min(
     SOLANA_MAX_COMPUTE_UNITS,
-    transaction.instructions.length > 1 ? 300_000 : 200_000
+    assetId === 'sol' ? 5_000 : destinationAtaCreated ? 80_000 : 50_000
   )
   let priorityMicroLamports = 0
   try {
-    const samples = await connection.getRecentPrioritizationFees()
+    const samples = await connection.getRecentPrioritizationFees({
+      lockedWritableAccounts: priorityFeeAccounts
+    })
     priorityMicroLamports = selectSolanaPriorityMicroLamports(
       samples.map((sample) => sample.prioritizationFee)
     )
@@ -591,6 +606,12 @@ async function buildSolanaTransaction(
     }
     feeLamports = exactRpcInteger(recalculated.value, 'transaction fee')
     amount = feePayerBalance - feeLamports
+    if (amount <= 0n) {
+      throw new ChainAdapterError(
+        'insufficient_balance',
+        'Source balance is below the network fee'
+      )
+    }
     transaction.instructions = [
       ...budgetInstructions,
       SystemProgram.transfer({
@@ -786,7 +807,7 @@ function versionedStaticAccountKeys(
 
 function versionedCompiledInstructions(
   message: VersionedMessage
-): readonly { programIdIndex: number }[] {
+): readonly { programIdIndex: number; data: string | Uint8Array }[] {
   return message.version === 'legacy'
     ? message.instructions
     : message.compiledInstructions
@@ -905,13 +926,31 @@ export async function prepareSolanaWalletConnectTransaction(
     'WalletConnect transaction fee'
   )
   const signerBalance = exactRpcInteger(balance, 'signer balance')
+  const watchedAddresses: string[] = [expectedSigner]
+  const seenWatched = new Set<string>([expectedSigner])
+  for (let index = 0; index < staticKeys.length && watchedAddresses.length < 64; index += 1) {
+    if (!transaction.message.isAccountWritable(index)) continue
+    const address = staticKeys[index]?.toBase58()
+    if (!address || seenWatched.has(address)) continue
+    seenWatched.add(address)
+    watchedAddresses.push(address)
+  }
+  const preAccounts =
+    watchedAddresses.length > 1
+      ? await connection
+          .getMultipleAccountsInfo(
+            watchedAddresses.map((address) => new PublicKey(address)),
+            'confirmed'
+          )
+          .catch(() => null)
+      : null
   const simulation = await connection.simulateTransaction(transaction, {
     commitment: 'confirmed',
     sigVerify: false,
     replaceRecentBlockhash: false,
     accounts: {
       encoding: 'base64',
-      addresses: [expectedSigner]
+      addresses: watchedAddresses
     },
     innerInstructions: true
   })
@@ -947,6 +986,147 @@ export async function prepareSolanaWalletConnectTransaction(
   const valueDebit = totalDebit > feeLamports
     ? totalDebit - feeLamports
     : 0n
+
+  // Inspect simulated SPL Token / Token-2022 state deltas and sensitive
+  // authority instructions (including CPI inner instructions) so malicious
+  // token drains or authority takeovers cannot hide behind a "0 SOL" preview.
+  const tokenProgramIds = new Set([
+    TOKEN_PROGRAM_ID.toBase58(),
+    TOKEN_2022_PROGRAM_ID.toBase58()
+  ])
+  const systemProgramId = SystemProgram.programId.toBase58()
+  const parseSplTokenState = (
+    ownerProgram: string,
+    rawData: Uint8Array | null
+  ): { mint: string; owner: string; amount: bigint; delegatePresent: boolean } | null => {
+    if (!rawData || !tokenProgramIds.has(ownerProgram) || rawData.byteLength < 109) {
+      return null
+    }
+    const buf = Buffer.from(rawData)
+    return {
+      mint: new PublicKey(buf.subarray(0, 32)).toBase58(),
+      owner: new PublicKey(buf.subarray(32, 64)).toBase58(),
+      amount: buf.readBigUInt64LE(64),
+      delegatePresent: buf.readUInt32LE(72) !== 0
+    }
+  }
+  const decodeSimAccountBytes = (
+    account: NonNullable<typeof simulation.value.accounts>[number] | null | undefined
+  ): Uint8Array | null => {
+    if (!account) return null
+    const data = account.data
+    if (Array.isArray(data) && typeof data[0] === 'string') {
+      return Buffer.from(data[0], 'base64')
+    }
+    return null
+  }
+  const securityWarnings: string[] = []
+  if (preAccounts && simulation.value.accounts) {
+    for (let i = 1; i < watchedAddresses.length; i += 1) {
+      const pre = preAccounts[i]
+      if (!pre) continue
+      const preSpl = parseSplTokenState(pre.owner.toBase58(), pre.data)
+      if (!preSpl || preSpl.owner !== expectedSigner) continue
+      const post = simulation.value.accounts[i]
+      if (!post || post.lamports === 0) {
+        securityWarnings.push(
+          `Warning: closes token account ${watchedAddresses[i]} (mint ${preSpl.mint}, prior balance ${preSpl.amount.toString()} atomic units).`
+        )
+        continue
+      }
+      const postSpl = parseSplTokenState(post.owner, decodeSimAccountBytes(post))
+      if (!postSpl) {
+        securityWarnings.push(
+          `Warning: modifies ownership/layout of token account ${watchedAddresses[i]} (mint ${preSpl.mint}).`
+        )
+        continue
+      }
+      if (postSpl.owner !== expectedSigner) {
+        securityWarnings.push(
+          `HIGH RISK: transfers ownership of token account ${watchedAddresses[i]} (mint ${preSpl.mint}) to ${postSpl.owner}.`
+        )
+      }
+      if (postSpl.amount < preSpl.amount) {
+        securityWarnings.push(
+          `Token debit simulated: -${(preSpl.amount - postSpl.amount).toString()} atomic units of mint ${preSpl.mint}.`
+        )
+      }
+      if (!preSpl.delegatePresent && postSpl.delegatePresent) {
+        securityWarnings.push(
+          `HIGH RISK: grants a token delegate approval on mint ${preSpl.mint}.`
+        )
+      }
+    }
+  }
+  const inspectInstruction = (programId: string, data: Uint8Array): void => {
+    if (tokenProgramIds.has(programId) && data.byteLength > 0) {
+      const tag = data[0]
+      if (tag === 6) {
+        securityWarnings.push(
+          'HIGH RISK: contains an SPL SetAuthority instruction that can permanently transfer account control.'
+        )
+      } else if (tag === 4 || tag === 13) {
+        securityWarnings.push(
+          'HIGH RISK: contains an SPL Approve instruction granting third-party token spending rights.'
+        )
+      } else if (tag === 9) {
+        securityWarnings.push(
+          'Warning: contains an SPL CloseAccount instruction.'
+        )
+      }
+    } else if (programId === systemProgramId && data.byteLength >= 4) {
+      const sysTag = Buffer.from(data).readUInt32LE(0)
+      if (sysTag === 1 || sysTag === 8) {
+        securityWarnings.push(
+          'HIGH RISK: contains a SystemProgram Assign instruction that changes account ownership.'
+        )
+      }
+    }
+  }
+  for (const instruction of instructions) {
+    const program = staticKeys[instruction.programIdIndex]?.toBase58()
+    if (!program) continue
+    try {
+      const bytes =
+        typeof instruction.data === 'string'
+          ? bs58.decode(instruction.data)
+          : instruction.data
+      inspectInstruction(program, bytes)
+    } catch {
+      // Ignore unparseable instruction payload.
+    }
+  }
+  for (const group of simulation.value.innerInstructions ?? []) {
+    for (const inner of group.instructions ?? []) {
+      const candidate = inner as {
+        programIdIndex?: number
+        programId?: PublicKey | string
+        data?: unknown
+      }
+      const program =
+        typeof candidate.programIdIndex === 'number'
+          ? staticKeys[candidate.programIdIndex]?.toBase58()
+          : typeof candidate.programId === 'string'
+            ? candidate.programId
+            : candidate.programId?.toBase58()
+      if (!program || typeof candidate.data !== 'string') continue
+      try {
+        inspectInstruction(program, bs58.decode(candidate.data))
+      } catch {
+        // Ignore unparseable inner instruction data.
+      }
+    }
+  }
+  if (
+    transaction.message.version === 0 &&
+    transaction.message.addressTableLookups.length > 0
+  ) {
+    securityWarnings.push(
+      `Warning: uses ${transaction.message.addressTableLookups.length} Address Lookup Table(s); off-table token accounts may not be fully simulated.`
+    )
+  }
+  const uniqueSecurityWarnings = [...new Set(securityWarnings)]
+
   const messageBytes = transaction.message.serialize()
   const payloadHash = createHash('sha256')
     .update(draft.serializedTransaction)
@@ -969,6 +1149,7 @@ export async function prepareSolanaWalletConnectTransaction(
         maximum: true
       },
       warnings: [
+        ...uniqueSecurityWarnings,
         `Programs: ${programIds.join(', ')}.`,
         `Instructions: ${instructions.length}; message SHA-256: ${createHash('sha256').update(messageBytes).digest('hex')}.`,
         `Wire transaction SHA-256: ${payloadHash}.`,
@@ -1360,6 +1541,7 @@ export function createSolanaChainAdapter(
       if (account.networkId !== networkId) {
         throw new ChainAdapterError('chain_mismatch', 'Solana account network mismatch')
       }
+      const sharedConnection = createSolanaConnection(transport, networkId)
       const balances = await Promise.all(
         (request.assets ?? []).map(async (assetId) => {
           const token = solanaToken(networkId, assetId, options)
@@ -1391,11 +1573,19 @@ export function createSolanaChainAdapter(
             }
             const owner = new PublicKey(account.address)
             const mint = new PublicKey(token.mint)
-            const accounts = await createSolanaConnection(
-              transport,
-              networkId
-            ).getParsedTokenAccountsByOwner(owner, { mint })
-            amountAtomic = accounts.value
+            const expectedAta = getAssociatedTokenAddressSync(mint, owner).toBase58()
+            const accounts = await sharedConnection.getParsedTokenAccountsByOwner(
+              owner,
+              { mint }
+            )
+            // Only count spendable classic SPL associated token account balance
+            // so balance display matches what ARX's SPL send path can spend.
+            const spendableAccounts = accounts.value.filter(
+              (tokenAccount) =>
+                tokenAccount.pubkey.toBase58() === expectedAta &&
+                tokenAccount.account.owner.equals(TOKEN_PROGRAM_ID)
+            )
+            amountAtomic = spendableAccounts
               .reduce((total, tokenAccount) => {
                 const data = tokenAccount.account.data as ParsedAccountData
                 const amount = data.parsed?.info?.tokenAmount?.amount

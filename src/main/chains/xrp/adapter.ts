@@ -558,7 +558,8 @@ export class XrpAdapter implements XrpChainAdapter {
         const asset = createIssuedAsset({
           currency: line.currency,
           issuer: line.issuer,
-          network
+          network,
+          allowUnverifiedRlusd: true
         })
         if (requested && !requested.has(asset.assetId) && !(
           asset.verifiedRlusd && requested.has('xrp:rlusd')
@@ -2145,7 +2146,12 @@ export class XrpAdapter implements XrpChainAdapter {
           stringValue(issuedAmount.currency, 'Delivered currency')
         )
         const issuer = stringValue(issuedAmount.issuer, 'Delivered issuer')
-        const asset = createIssuedAsset({ currency, issuer, network })
+        const asset = createIssuedAsset({
+          currency,
+          issuer,
+          network,
+          allowUnverifiedRlusd: true
+        })
         assetId = asset.assetId
         amountAtomic = issuedDecimalToAtomic(
           stringValue(issuedAmount.value, 'Delivered issued amount')

@@ -3,6 +3,7 @@ import { Eye, EyeOff, KeyRound, ShieldCheck } from 'lucide-react'
 import { useState } from 'react'
 
 import type { WalletRuntimeStatus } from '../../../shared/wallet'
+import { stripIpcErrorPrefix } from '../features/ipcError'
 
 const Backdrop = styled.div`
   position: fixed;
@@ -159,10 +160,7 @@ const RecoveryButton = styled.button`
 `
 
 function errorMessage(error: unknown): string {
-  if (error instanceof Error) {
-    return error.message.replace(/^Error invoking remote method '[^']+': Error: /u, '')
-  }
-  return 'Unable to unlock wallet'
+  return stripIpcErrorPrefix(error, 'Unable to unlock wallet')
 }
 
 export function WalletUnlock({

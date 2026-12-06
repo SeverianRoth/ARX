@@ -13,6 +13,7 @@ vi.mock('electron', () => ({
 
 import {
   assertMainFrameIpcSender,
+  isTrustedRendererPermission,
   registerTrustedMainWindowIpcSender
 } from '../src/main/ipcSecurity'
 
@@ -88,5 +89,78 @@ describe('privileged Electron IPC origin binding', () => {
     expect(source).toContain(
       'registerTrustedMainWindowIpcSender(mainWindow, rendererUrl)'
     )
+    expect(source).toContain('isTrustedRendererPermission(')
+  })
+
+  it('allows clipboard permissions only for the trusted main-frame renderer and denies all others', () => {
+    const rendererUrl =
+      'file:///D:/ARX/resources/app.asar/out/renderer/index.html'
+    const { window, event } = fixture(rendererUrl)
+    registerTrustedMainWindowIpcSender(window, rendererUrl)
+
+    expect(
+      isTrustedRendererPermission(event.sender, 'clipboard-read', {
+        isMainFrame: true,
+        requestingUrl: rendererUrl
+      })
+    ).toBe(true)
+    expect(
+      isTrustedRendererPermission(event.sender, 'clipboard-sanitized-write', {
+        isMainFrame: true,
+        requestingUrl: rendererUrl
+      })
+    ).toBe(true)
+    expect(
+      isTrustedRendererPermission(event.sender, 'clipboard-read', {
+        isMainFrame: true,
+        requestingUrl: 'file:///'
+      })
+    ).toBe(true)
+    expect(
+      isTrustedRendererPermission(
+        event.sender,
+        'deprecated-sync-clipboard-read',
+        {
+          isMainFrame: true,
+          requestingUrl: rendererUrl
+        }
+      )
+    ).toBe(true)
+    expect(
+      isTrustedRendererPermission(null, 'clipboard-sanitized-write', {
+        isMainFrame: true,
+        requestingUrl: rendererUrl
+      })
+    ).toBe(true)
+
+    // Non-clipboard permissions remain denied
+    for (const denied of ['geolocation', 'media', 'notifications', 'hid', 'openExternal']) {
+      expect(
+        isTrustedRendererPermission(event.sender, denied, {
+          isMainFrame: true,
+          requestingUrl: rendererUrl
+        })
+      ).toBe(false)
+    }
+
+    // Subframes and untrusted URLs remain denied even for clipboard
+    expect(
+      isTrustedRendererPermission(event.sender, 'clipboard-read', {
+        isMainFrame: false,
+        requestingUrl: rendererUrl
+      })
+    ).toBe(false)
+    expect(
+      isTrustedRendererPermission(event.sender, 'clipboard-sanitized-write', {
+        isMainFrame: true,
+        requestingUrl: 'https://attacker.example/'
+      })
+    ).toBe(false)
+    expect(
+      isTrustedRendererPermission(null, 'clipboard-read', {
+        isMainFrame: true,
+        requestingUrl: 'https://attacker.example/'
+      })
+    ).toBe(false)
   })
 })

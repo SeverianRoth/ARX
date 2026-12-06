@@ -375,16 +375,6 @@ const matrix = Object.freeze({
         }
       ),
       publicRpc(
-        'https://bsc-dataseed-public.bnbchain.org',
-        'BNB Chain',
-        'official',
-        {
-          feeHistory: 'unsupported',
-          maxPriorityFeePerGas: 'unsupported',
-          webSocket: 'unsupported'
-        }
-      ),
-      publicRpc(
         'https://bsc-rpc.publicnode.com',
         'PublicNode',
         'third-party',
@@ -394,6 +384,41 @@ const matrix = Object.freeze({
           maxPriorityFeePerGas: 'unsupported',
           historicalState: 'provider-dependent',
           webSocket: 'available-separately'
+        }
+      ),
+      publicRpc(
+        'https://bsc-dataseed1.defibit.io',
+        'BNB Chain (Defibit)',
+        'official',
+        {
+          batchRequests: 'supported',
+          feeHistory: 'unsupported',
+          maxPriorityFeePerGas: 'unsupported',
+          historicalState: 'provider-dependent',
+          webSocket: 'unsupported'
+        }
+      ),
+      publicRpc(
+        'https://bsc-dataseed1.ninicoin.io',
+        'BNB Chain (NiniCoin)',
+        'official',
+        {
+          batchRequests: 'supported',
+          feeHistory: 'unsupported',
+          maxPriorityFeePerGas: 'unsupported',
+          historicalState: 'provider-dependent',
+          webSocket: 'unsupported'
+        }
+      ),
+      publicRpc(
+        'https://bsc-dataseed-public.bnbchain.org',
+        'BNB Chain',
+        'official',
+        {
+          batchRequests: 'unsupported',
+          feeHistory: 'unsupported',
+          maxPriorityFeePerGas: 'unsupported',
+          webSocket: 'unsupported'
         }
       )
     ],

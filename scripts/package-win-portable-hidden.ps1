@@ -1,7 +1,9 @@
 $ErrorActionPreference = 'Stop'
 
 $projectDirectory = Split-Path -Parent $PSScriptRoot
-$nodePath = 'D:\nodejs\node.exe'
+$nodeCommand = Get-Command node.exe -ErrorAction SilentlyContinue
+$nodePath = if ($nodeCommand) { $nodeCommand.Source } elseif (Test-Path 'D:\nodejs\node.exe') { 'D:\nodejs\node.exe' } else { throw 'Windows node.exe was not found on PATH or at D:\nodejs\node.exe' }
+$nodeDirectory = Split-Path -Parent $nodePath
 $logDirectory = Join-Path $projectDirectory '.tmp'
 $windowsBinDirectory = Join-Path $PSScriptRoot 'windows-bin'
 $builderCacheDirectory = Join-Path $logDirectory 'electron-builder-cache'
@@ -124,7 +126,7 @@ foreach ($existingFirstRunDataDirectory in $existingFirstRunDataDirectories) {
 
 New-Item -ItemType Directory -Force -Path $logDirectory | Out-Null
 New-Item -ItemType Directory -Force -Path $builderCacheDirectory | Out-Null
-$env:Path = "D:\nodejs;$windowsBinDirectory;$env:Path"
+$env:Path = "$nodeDirectory;$windowsBinDirectory;$env:Path"
 $env:PATHEXT = ".PS1;$env:PATHEXT"
 $env:ELECTRON_BUILDER_CACHE = $builderCacheDirectory
 

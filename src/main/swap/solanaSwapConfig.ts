@@ -57,3 +57,4 @@ export function getSolanaSwapAsset(
 ): SolanaSwapAsset | undefined {
   return SOLANA_SWAP_ASSETS.find((asset) => asset.optionId === optionId)
 }
+

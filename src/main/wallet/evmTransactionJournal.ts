@@ -281,6 +281,8 @@ function transactionDecimals(transaction: EvmOutgoingTransaction): number {
   )
 }
 
+const MAX_SIGNED_RECOVERY_AGE_MS = 15 * 60_000
+
 function receiptConfirmsJournalIntent(
   receipt: TransactionReceipt,
   network: JournalNetwork,
@@ -295,13 +297,20 @@ function receiptConfirmsJournalIntent(
   const amount = BigInt(transaction.amountAtomic)
   return receipt.logs.some((log) => {
     try {
-      return (
-        log.address.toLowerCase() === token.address.toLowerCase() &&
-        log.topics[0]?.toLowerCase() === ERC20_TRANSFER_TOPIC &&
-        log.topics[1]?.toLowerCase() === fromTopic &&
-        log.topics[2]?.toLowerCase() === toTopic &&
-        BigInt(log.data) === amount
-      )
+      if (
+        log.address.toLowerCase() !== token.address.toLowerCase() ||
+        log.topics[0]?.toLowerCase() !== ERC20_TRANSFER_TOPIC ||
+        log.topics[1]?.toLowerCase() !== fromTopic ||
+        log.topics[2]?.toLowerCase() !== toTopic
+      ) {
+        return false
+      }
+      const transferred = BigInt(log.data)
+      // Allow exact matches and fee-on-transfer/rebasing tokens where a
+      // confirmed receipt delivers a strictly positive amount <= requested.
+      return amount === 0n
+        ? transferred === 0n
+        : transferred > 0n && transferred <= amount
     } catch {
       return false
     }
@@ -496,6 +505,19 @@ export class EvmTransactionJournal {
     )
   }
 
+  async markFailed(
+    entry: EvmOutgoingTransaction
+  ): Promise<EvmOutgoingTransaction> {
+    return this.#store.upsertEvmTransaction({
+      ...entry,
+      status: 'failed',
+      updatedAt: new Date(this.#now()).toISOString(),
+      blockNumber: undefined,
+      blockHash: undefined,
+      reorgedFrom: undefined
+    })
+  }
+
   async getTransaction(
     profileId: string,
     txHash: string
@@ -640,14 +662,21 @@ export class EvmTransactionJournal {
                 if (entry.status === 'replaced') continue
                 const remote = await provider.getTransaction(entry.txHash)
                 if (remote) {
-                  await this.#store.upsertEvmTransaction({
-                    ...entry,
-                    status: 'submitted',
-                    updatedAt: new Date(this.#now()).toISOString(),
-                    blockNumber: undefined,
-                    blockHash: undefined,
-                    reorgedFrom: undefined
-                  })
+                  if (
+                    entry.status !== 'submitted' ||
+                    entry.blockNumber !== undefined ||
+                    entry.blockHash !== undefined ||
+                    entry.reorgedFrom !== undefined
+                  ) {
+                    await this.#store.upsertEvmTransaction({
+                      ...entry,
+                      status: 'submitted',
+                      updatedAt: new Date(this.#now()).toISOString(),
+                      blockNumber: undefined,
+                      blockHash: undefined,
+                      reorgedFrom: undefined
+                    })
+                  }
                   continue
                 }
 
@@ -685,6 +714,16 @@ export class EvmTransactionJournal {
                   (entry.status === 'reorged' &&
                     entry.reorgedFrom !== 'failed')
                 ) {
+                  if (entry.status === 'signed') {
+                    const createdAtMs = Date.parse(entry.createdAt)
+                    if (
+                      Number.isFinite(createdAtMs) &&
+                      this.#now() - createdAtMs > MAX_SIGNED_RECOVERY_AGE_MS
+                    ) {
+                      await this.markFailed(entry)
+                      continue
+                    }
+                  }
                   missingBroadcasts.push(entry)
                 }
               }
@@ -694,7 +733,20 @@ export class EvmTransactionJournal {
           return
         }
 
+        // Deduplicate by (from, nonce) so competing speed-up/cancel transactions
+        // for the same nonce are never simultaneously rebroadcast.
+        const latestByNonce = new Map<string, EvmOutgoingTransaction>()
         for (const entry of missingBroadcasts) {
+          const nonceKey = `${entry.from.toLowerCase()}:${entry.nonce}`
+          const existing = latestByNonce.get(nonceKey)
+          if (
+            !existing ||
+            entry.createdAt.localeCompare(existing.createdAt) > 0
+          ) {
+            latestByNonce.set(nonceKey, entry)
+          }
+        }
+        for (const entry of latestByNonce.values()) {
           await this.#recoverSigned(network, entry)
         }
       })

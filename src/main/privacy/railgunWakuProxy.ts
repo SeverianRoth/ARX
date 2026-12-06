@@ -18,6 +18,7 @@ import {
 } from './railgunProtocol'
 
 const WAKU_TLS_TIMEOUT_MS = 30_000
+const WAKU_TLS_HANDSHAKE_TIMEOUT_MS = 20_000
 export const RAILGUN_BROADCASTER_READY_TIMEOUT_MS = 60_000
 export const RAILGUN_BROADCASTER_TOKEN_READY_TIMEOUT_MS = 15_000
 const RAILGUN_BROADCASTER_READY_POLL_MS = 250
@@ -329,11 +330,13 @@ export class RailgunSocksHttpsAgent extends Agent {
   readonly #endpoint: ARXProxyEndpoint
   readonly #socks: SocksConnector
   readonly #connectTLS: TLSConnector
+  readonly #tlsHandshakeTimeoutMs: number
 
   constructor(
     endpoint: ARXProxyEndpoint,
     socks: SocksConnector,
-    tlsConnector: TLSConnector = connectTLS
+    tlsConnector: TLSConnector = connectTLS,
+    tlsHandshakeTimeoutMs = WAKU_TLS_HANDSHAKE_TIMEOUT_MS
   ) {
     validateProxyEndpoint(endpoint)
     super({
@@ -348,6 +351,7 @@ export class RailgunSocksHttpsAgent extends Agent {
     this.#endpoint = structuredClone(endpoint)
     this.#socks = socks
     this.#connectTLS = tlsConnector
+    this.#tlsHandshakeTimeoutMs = tlsHandshakeTimeoutMs
   }
 
   override createConnection(
@@ -366,9 +370,14 @@ export class RailgunSocksHttpsAgent extends Agent {
     }
 
     let completed = false
+    let handshakeTimer: ReturnType<typeof setTimeout> | undefined
     const finish = (error: Error | null, socket?: Duplex): void => {
       if (completed) return
       completed = true
+      if (handshakeTimer !== undefined) {
+        clearTimeout(handshakeTimer)
+        handshakeTimer = undefined
+      }
       if (error || !socket) {
         callback(
           cleanWakuError(error ?? new Error('RAILGUN Waku TLS socket is missing')),
@@ -392,14 +401,47 @@ export class RailgunSocksHttpsAgent extends Agent {
         set_tcp_nodelay: true
       })
       .then(({ socket }) => {
-        const secureSocket = this.#connectTLS({
-          socket,
-          servername: target.host,
-          rejectUnauthorized: true,
-          minVersion: 'TLSv1.2'
-        })
-        secureSocket.once('secureConnect', () => finish(null, secureSocket))
-        secureSocket.once('error', (error) => finish(error))
+        let secureSocket: TLSSocket
+        try {
+          secureSocket = this.#connectTLS({
+            socket,
+            servername: target.host,
+            rejectUnauthorized: true,
+            minVersion: 'TLSv1.2'
+          })
+        } catch (error) {
+          socket.destroy()
+          finish(cleanWakuError(error))
+          return
+        }
+        const cleanup = (): void => {
+          secureSocket.removeListener('secureConnect', onSecureConnect)
+          secureSocket.removeListener('error', onError)
+          secureSocket.removeListener('close', onClose)
+        }
+        const onSecureConnect = (): void => {
+          cleanup()
+          finish(null, secureSocket)
+        }
+        const onError = (error: Error): void => {
+          cleanup()
+          secureSocket.destroy()
+          finish(error)
+        }
+        const onClose = (): void => {
+          cleanup()
+          finish(
+            new Error('RAILGUN Waku TLS socket closed before handshake completed')
+          )
+        }
+        handshakeTimer = setTimeout(() => {
+          cleanup()
+          secureSocket.destroy()
+          finish(new Error('RAILGUN Waku TLS handshake timed out'))
+        }, this.#tlsHandshakeTimeoutMs)
+        secureSocket.once('secureConnect', onSecureConnect)
+        secureSocket.once('error', onError)
+        secureSocket.once('close', onClose)
       })
       .catch((error) => finish(cleanWakuError(error)))
     return undefined

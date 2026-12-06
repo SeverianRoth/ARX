@@ -196,17 +196,32 @@ export class GostProxyGateway implements ProxyGateway {
   readonly #options: GostProxyGatewayOptions
   #process: ChildProcess | null = null
   #verified: Promise<void> | null = null
+  #exitListeners = new Set<() => void>()
 
   constructor(options: GostProxyGatewayOptions) {
     this.#options = options
+  }
+
+  onUnexpectedExit(listener: () => void): () => void {
+    this.#exitListeners.add(listener)
+    return () => {
+      this.#exitListeners.delete(listener)
+    }
   }
 
   async start(
     upstream?: GostGatewayUpstream
   ): Promise<ARXProxyEndpoint> {
     await this.stop()
-    await (this.#verified ??= this.#verifyExecutable())
+    if (!this.#verified) {
+      this.#verified = this.#verifyExecutable().catch((error: unknown) => {
+        this.#verified = null
+        throw error
+      })
+    }
+    await this.#verified
     const port = await chooseLoopbackPort()
+    let spawnError: Error | null = null
     const child = spawn(this.#options.executablePath, ['-C', '-'], {
       windowsHide: true,
       shell: false,
@@ -215,11 +230,27 @@ export class GostProxyGateway implements ProxyGateway {
     })
     this.#process = child
 
+    child.on('error', (error: Error) => {
+      spawnError = error
+    })
+    child.stdin?.on('error', () => undefined)
     // Consume diagnostics so a noisy child cannot block on a full pipe. Never
     // surface it because GOST may include upstream authentication metadata.
     child.stderr?.on('data', () => undefined)
+    let started = false
     child.once('exit', () => {
-      if (this.#process === child) this.#process = null
+      if (this.#process === child) {
+        this.#process = null
+        if (started) {
+          for (const listener of this.#exitListeners) {
+            try {
+              listener()
+            } catch {
+              // Listener failures must not crash the process.
+            }
+          }
+        }
+      }
     })
     child.stdin?.end(
       JSON.stringify(createGostGatewayConfiguration(port, upstream))
@@ -227,11 +258,13 @@ export class GostProxyGateway implements ProxyGateway {
 
     try {
       await waitForGateway(child, port)
+      if (spawnError) throw spawnError
+      started = true
     } catch (error) {
       if (this.#process === child) this.#process = null
       if (child.exitCode === null) child.kill()
       await waitForExit(child)
-      throw error
+      throw spawnError ?? error
     }
 
     return {

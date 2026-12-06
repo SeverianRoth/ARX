@@ -17,6 +17,14 @@ import { WalletUnlock } from './components/WalletUnlock'
 import { WindowControls } from './components/WindowControls'
 import { useAppDispatch, useAppSelector } from './hooks'
 import {
+  selectAssetCatalogLoaded,
+  selectAssetCatalogProfileId,
+  selectAssetVisibilityKeys,
+  selectRuntimeLoading,
+  selectRuntimeStatus,
+  selectWalletAssets
+} from './features/wallet/selectors'
+import {
   applyPortfolioSnapshot,
   applyAssetCatalog,
   prepareProfileSwitch,
@@ -138,41 +146,17 @@ const Workspace = styled.div`
 
 export default function App(): React.JSX.Element {
   const dispatch = useAppDispatch()
+  const runtimeLoading = useAppSelector(selectRuntimeLoading)
+  const runtimeStatus = useAppSelector(selectRuntimeStatus)
+  const assets = useAppSelector(selectWalletAssets)
+  const assetCatalogLoaded = useAppSelector(selectAssetCatalogLoaded)
+  const assetCatalogProfileId = useAppSelector(selectAssetCatalogProfileId)
   const {
-    runtimeLoading,
-    runtimeStatus,
-    assets,
-    hiddenAssetIds,
-    assetCatalogLoaded,
-    assetCatalogProfileId
-  } = useAppSelector((state) => state.wallet)
-  const visibleBuiltInAssetIdsKey = assets
-    .filter(
-      (asset) =>
-        isBuiltInAssetId(asset.id) && !hiddenAssetIds.includes(asset.id)
-    )
-    .map((asset) => asset.id)
-    .join(',')
-  const hiddenBuiltInAssetIdsKey = assets
-    .filter(
-      (asset) =>
-        isBuiltInAssetId(asset.id) && hiddenAssetIds.includes(asset.id)
-    )
-    .map((asset) => asset.id)
-    .join(',')
-  const visibleCustomAssetIds = new Set<CustomAssetId>()
-  const hiddenCustomAssetIds = new Set<CustomAssetId>()
-  for (const asset of assets) {
-    const target = hiddenAssetIds.includes(asset.id)
-      ? hiddenCustomAssetIds
-      : visibleCustomAssetIds
-    if (asset.custom) target.add(asset.custom.id)
-    for (const network of asset.networks) {
-      if (network.customAsset) target.add(network.customAsset.id)
-    }
-  }
-  const visibleCustomAssetIdsKey = [...visibleCustomAssetIds].join(',')
-  const hiddenCustomAssetIdsKey = [...hiddenCustomAssetIds].join(',')
+    visibleBuiltInAssetIdsKey,
+    hiddenBuiltInAssetIdsKey,
+    visibleCustomAssetIdsKey,
+    hiddenCustomAssetIdsKey
+  } = useAppSelector(selectAssetVisibilityKeys)
   const [windowControlsVisible, setWindowControlsVisible] = useState(false)
   const [activeTab, setActiveTab] = useState<PrimaryTab>('wallet')
   const [swapInitialFromAssetOptionId, setSwapInitialFromAssetOptionId] =
@@ -201,6 +185,7 @@ export default function App(): React.JSX.Element {
     !profileSwitching &&
     walletProfileBalanceChecksEnabled(profileState, 'anonymous')
   const transactionFlowActiveRef = useRef(false)
+  const profileSwitchingRef = useRef(false)
   const portfolioGenerationRef = useRef(0)
   const activeProfileIdRef = useRef<string | null>(null)
   const appDisposedRef = useRef(false)
@@ -210,8 +195,13 @@ export default function App(): React.JSX.Element {
     statuses: ReturnType<typeof snapshotSwapHistoryStatuses>
   } | null>(null)
   const postSwapRefreshTimersRef = useRef(new Set<number>())
+  const retryRefreshTimersRef = useRef(new Set<number>())
   const scheduledPostSwapRefreshesRef = useRef(new Set<string>())
-  const startupRefreshProfileRef = useRef<string | null>(null)
+  const startupRefreshCompletedProfileRef = useRef<string | null>(null)
+  const startupRefreshInFlightRef = useRef<{
+    profileId: string
+    generation: number
+  } | null>(null)
   const customRefreshSignatureRef = useRef('')
   const cachedPortfolioRef = useRef<WalletPortfolioSnapshot | null>(null)
   const deferredVisibilityRef = useRef<{
@@ -219,11 +209,37 @@ export default function App(): React.JSX.Element {
     visible: Set<WalletAssetId>
   } | null>(null)
   const walletAssetsRef = useRef(assets)
+  const assetVisibilityKeysRef = useRef({
+    visibleBuiltInAssetIdsKey,
+    hiddenBuiltInAssetIdsKey,
+    visibleCustomAssetIdsKey,
+    hiddenCustomAssetIdsKey
+  })
   const activeProfileBalanceChecksEnabledRef = useRef(false)
   walletAssetsRef.current = assets
+  assetVisibilityKeysRef.current = {
+    visibleBuiltInAssetIdsKey,
+    hiddenBuiltInAssetIdsKey,
+    visibleCustomAssetIdsKey,
+    hiddenCustomAssetIdsKey
+  }
   activeProfileIdRef.current = runtimeStatus?.profile?.id ?? null
   activeProfileBalanceChecksEnabledRef.current =
     activeProfileBalanceChecksEnabled
+
+  const clearScheduledRefreshState = useCallback((): void => {
+    for (const timer of postSwapRefreshTimersRef.current) {
+      window.clearTimeout(timer)
+    }
+    postSwapRefreshTimersRef.current.clear()
+    for (const timer of retryRefreshTimersRef.current) {
+      window.clearTimeout(timer)
+    }
+    retryRefreshTimersRef.current.clear()
+    swapSettlementWatchersRef.current.clear()
+    swapHistoryStatusesRef.current = null
+    scheduledPostSwapRefreshesRef.current.clear()
+  }, [])
 
   const waitForTransactionFlowIdle = useCallback(async (): Promise<void> => {
     while (transactionFlowActiveRef.current && !appDisposedRef.current) {
@@ -276,12 +292,16 @@ export default function App(): React.JSX.Element {
           : {}),
         includeHistory: options.includeHistory ?? true
       })
-      if (generation === portfolioGenerationRef.current) {
+      if (
+        !appDisposedRef.current &&
+        generation === portfolioGenerationRef.current
+      ) {
         acceptPortfolioSnapshot(snapshot)
       }
 
       if (
         options.retryFailedNetworks &&
+        !appDisposedRef.current &&
         generation === portfolioGenerationRef.current
       ) {
         const failed = snapshot.networks.filter(
@@ -296,14 +316,17 @@ export default function App(): React.JSX.Element {
           (network) => network.networkId
         ) as WalletNetworkId[]
         if (failedAssetIds.length > 0) {
-          window.setTimeout(() => {
+          const retryTimer = window.setTimeout(() => {
+            retryRefreshTimersRef.current.delete(retryTimer)
             void (async () => {
               if (
+                appDisposedRef.current ||
                 generation !== portfolioGenerationRef.current ||
                 !activeProfileBalanceChecksEnabledRef.current
               ) return
               await waitForTransactionFlowIdle()
               if (
+                appDisposedRef.current ||
                 generation !== portfolioGenerationRef.current ||
                 !activeProfileBalanceChecksEnabledRef.current
               ) return
@@ -313,11 +336,15 @@ export default function App(): React.JSX.Element {
                 includeMarket: false,
                 includeHistory: options.includeHistory ?? true
               })
-              if (generation === portfolioGenerationRef.current) {
+              if (
+                !appDisposedRef.current &&
+                generation === portfolioGenerationRef.current
+              ) {
                 acceptPortfolioSnapshot(retry)
               }
             })().catch(() => undefined)
           }, 5_000)
+          retryRefreshTimersRef.current.add(retryTimer)
         }
       }
       return snapshot
@@ -342,16 +369,15 @@ export default function App(): React.JSX.Element {
         ...UTXO_PRODUCT_NETWORK_TARGETS
       ].filter((target) => selected.has(target.assetId))
 
+      const stillCurrent = (): boolean =>
+        !appDisposedRef.current &&
+        generation === portfolioGenerationRef.current &&
+        activeProfileBalanceChecksEnabledRef.current
+
       for (const target of targets) {
-        if (
-          generation !== portfolioGenerationRef.current ||
-          !activeProfileBalanceChecksEnabledRef.current
-        ) return
+        if (!stillCurrent()) return
         await waitForTransactionFlowIdle()
-        if (
-          generation !== portfolioGenerationRef.current ||
-          !activeProfileBalanceChecksEnabledRef.current
-        ) return
+        if (!stillCurrent()) return
         const fetchMarket = includeMarket && !marketLoaded.has(target.assetId)
         const run = (): Promise<WalletPortfolioSnapshot | null> =>
           refreshGroup([target.assetId], {
@@ -369,7 +395,9 @@ export default function App(): React.JSX.Element {
         )
         if (!snapshot || incomplete) {
           await new Promise<void>((resolve) => window.setTimeout(resolve, 5_000))
+          if (!stillCurrent()) return
           await waitForTransactionFlowIdle()
+          if (!stillCurrent()) return
           snapshot = await run()
           if (snapshot) marketLoaded.add(target.assetId)
         }
@@ -668,28 +696,15 @@ export default function App(): React.JSX.Element {
     [dispatch]
   )
 
-  const switchWalletProfile = useCallback(
-    async (profile: OperationalWalletProfileKind): Promise<void> => {
-      if (
-        profileSwitching ||
-        transactionFlowActiveRef.current ||
-        profileState?.activeProfile === profile
-      ) {
-        return
-      }
-      setProfileSwitching(true)
+  const executeProfileSwitch = useCallback(
+    async (profile: OperationalWalletProfileKind): Promise<boolean> => {
       setSettingsOpen(false)
       setSecurityAction(null)
       portfolioGenerationRef.current += 1
       activeProfileIdRef.current = null
-      for (const timer of postSwapRefreshTimersRef.current) {
-        window.clearTimeout(timer)
-      }
-      postSwapRefreshTimersRef.current.clear()
-      swapSettlementWatchersRef.current.clear()
-      swapHistoryStatusesRef.current = null
-      scheduledPostSwapRefreshesRef.current.clear()
-      startupRefreshProfileRef.current = null
+      clearScheduledRefreshState()
+      startupRefreshCompletedProfileRef.current = null
+      startupRefreshInFlightRef.current = null
       customRefreshSignatureRef.current = ''
       cachedPortfolioRef.current = null
       deferredVisibilityRef.current = null
@@ -700,6 +715,7 @@ export default function App(): React.JSX.Element {
         setSelectedPrivateAsset(null)
         setProfileState(next)
         dispatch(setRuntimeStatus(next.activeStatus))
+        return true
       } catch (error) {
         try {
           const current = await window.arxWallet.getProfileState()
@@ -714,15 +730,43 @@ export default function App(): React.JSX.Element {
             )
           )
         }
+        return false
+      }
+    },
+    [clearScheduledRefreshState, dispatch]
+  )
+
+  const switchWalletProfile = useCallback(
+    async (profile: OperationalWalletProfileKind): Promise<boolean> => {
+      if (
+        profileSwitchingRef.current ||
+        profileSwitching ||
+        transactionFlowActiveRef.current ||
+        profileState?.activeProfile === profile
+      ) {
+        return false
+      }
+      profileSwitchingRef.current = true
+      setProfileSwitching(true)
+      try {
+        return await executeProfileSwitch(profile)
       } finally {
+        profileSwitchingRef.current = false
         setProfileSwitching(false)
       }
     },
-    [dispatch, profileState?.activeProfile, profileSwitching]
+    [executeProfileSwitch, profileState?.activeProfile, profileSwitching]
   )
 
   const createAgentWallet = useCallback(async (): Promise<void> => {
-    if (profileSwitching || transactionFlowActiveRef.current) return
+    if (
+      profileSwitchingRef.current ||
+      profileSwitching ||
+      transactionFlowActiveRef.current
+    ) {
+      return
+    }
+    profileSwitchingRef.current = true
     setProfileSwitching(true)
     setSettingsOpen(false)
     try {
@@ -737,12 +781,20 @@ export default function App(): React.JSX.Element {
         )
       )
     } finally {
+      profileSwitchingRef.current = false
       setProfileSwitching(false)
     }
   }, [dispatch, profileSwitching])
 
   const createAnonymousWallet = useCallback(async (): Promise<void> => {
-    if (profileSwitching || transactionFlowActiveRef.current) return
+    if (
+      profileSwitchingRef.current ||
+      profileSwitching ||
+      transactionFlowActiveRef.current
+    ) {
+      return
+    }
+    profileSwitchingRef.current = true
     setProfileSwitching(true)
     setSettingsOpen(false)
     try {
@@ -755,7 +807,8 @@ export default function App(): React.JSX.Element {
       dispatch(applyAssetCatalog(catalog))
       setProfileState(next)
       dispatch(setRuntimeStatus(next.activeStatus))
-      startupRefreshProfileRef.current = null
+      startupRefreshCompletedProfileRef.current = null
+      startupRefreshInFlightRef.current = null
       setProxySettingsOpen(false)
     } catch (error) {
       // Keep a completed or interrupted Privacy upgrade fail-closed. If wallet
@@ -785,13 +838,21 @@ export default function App(): React.JSX.Element {
         )
       )
     } finally {
+      profileSwitchingRef.current = false
       setProfileSwitching(false)
     }
   }, [dispatch, profileSwitching])
 
   const configureWalletExperience = useCallback(
     async (mode: WalletExperienceMode): Promise<void> => {
-      if (profileSwitching || transactionFlowActiveRef.current) return
+      if (
+        profileSwitchingRef.current ||
+        profileSwitching ||
+        transactionFlowActiveRef.current
+      ) {
+        return
+      }
+      profileSwitchingRef.current = true
       setProfileSwitching(true)
       try {
         if (mode === 'privacy') {
@@ -813,8 +874,10 @@ export default function App(): React.JSX.Element {
         dispatch(applyAssetCatalog(catalog))
         setProfileState(next)
         dispatch(setRuntimeStatus(next.activeStatus))
-        startupRefreshProfileRef.current = null
+        startupRefreshCompletedProfileRef.current = null
+        startupRefreshInFlightRef.current = null
       } finally {
+        profileSwitchingRef.current = false
         setProfileSwitching(false)
       }
     },
@@ -826,14 +889,22 @@ export default function App(): React.JSX.Element {
       profile: SecondaryWalletProfileKind,
       visible: boolean
     ): Promise<void> => {
-      if (profileSwitching || transactionFlowActiveRef.current) return
-      setSettingsOpen(false)
-      if (!visible && profileState?.activeProfile === profile) {
-        await switchWalletProfile('main')
+      if (
+        profileSwitchingRef.current ||
+        profileSwitching ||
+        transactionFlowActiveRef.current
+      ) {
+        return
       }
-      if (transactionFlowActiveRef.current) return
+      profileSwitchingRef.current = true
       setProfileSwitching(true)
+      setSettingsOpen(false)
       try {
+        if (!visible && profileState?.activeProfile === profile) {
+          const switched = await executeProfileSwitch('main')
+          if (!switched) return
+        }
+        if (transactionFlowActiveRef.current) return
         const next = await window.arxWallet.setProfileVisibility(
           profile,
           visible
@@ -855,14 +926,15 @@ export default function App(): React.JSX.Element {
           )
         }
       } finally {
+        profileSwitchingRef.current = false
         setProfileSwitching(false)
       }
     },
     [
       dispatch,
+      executeProfileSwitch,
       profileState?.activeProfile,
-      profileSwitching,
-      switchWalletProfile
+      profileSwitching
     ]
   )
 
@@ -870,15 +942,9 @@ export default function App(): React.JSX.Element {
     appDisposedRef.current = false
     return () => {
       appDisposedRef.current = true
-      for (const timer of postSwapRefreshTimersRef.current) {
-        window.clearTimeout(timer)
-      }
-      postSwapRefreshTimersRef.current.clear()
-      swapSettlementWatchersRef.current.clear()
-      swapHistoryStatusesRef.current = null
-      scheduledPostSwapRefreshesRef.current.clear()
+      clearScheduledRefreshState()
     }
-  }, [])
+  }, [clearScheduledRefreshState])
 
   useEffect(() => {
     let active = true
@@ -1048,31 +1114,47 @@ export default function App(): React.JSX.Element {
       cacheHydratedProfileId !== profileId ||
       !assetCatalogLoaded ||
       assetCatalogProfileId !== profileId ||
-      startupRefreshProfileRef.current === profileId
-    ) return
+      startupRefreshCompletedProfileRef.current === profileId
+    ) {
+      return
+    }
+    const generation = portfolioGenerationRef.current
+    if (
+      startupRefreshInFlightRef.current?.profileId === profileId &&
+      startupRefreshInFlightRef.current.generation === generation
+    ) {
+      return
+    }
 
-    startupRefreshProfileRef.current = profileId
-    const visibleAssetIds = visibleBuiltInAssetIdsKey
-      ? (visibleBuiltInAssetIdsKey.split(',') as WalletAssetId[])
+    startupRefreshInFlightRef.current = { profileId, generation }
+    const visibilityKeys = assetVisibilityKeysRef.current
+    const visibleAssetIds = visibilityKeys.visibleBuiltInAssetIdsKey
+      ? (visibilityKeys.visibleBuiltInAssetIdsKey.split(',') as WalletAssetId[])
       : []
-    const hiddenAssetIds = hiddenBuiltInAssetIdsKey
-      ? (hiddenBuiltInAssetIdsKey.split(',') as WalletAssetId[])
+    const hiddenAssetIds = visibilityKeys.hiddenBuiltInAssetIdsKey
+      ? (visibilityKeys.hiddenBuiltInAssetIdsKey.split(',') as WalletAssetId[])
       : []
     const backgroundHiddenAssetIds =
       selectBackgroundHiddenAssetIds(
         hiddenAssetIds,
         profileState?.experienceMode
       )
-    const visibleCustomAssetIds = visibleCustomAssetIdsKey
-      ? (visibleCustomAssetIdsKey.split(',') as CustomAssetId[])
+    const visibleCustomAssetIds = visibilityKeys.visibleCustomAssetIdsKey
+      ? (visibilityKeys.visibleCustomAssetIdsKey.split(',') as CustomAssetId[])
       : []
     const hiddenCustomAssetIds =
-      profileState?.experienceMode !== 'simple' && hiddenCustomAssetIdsKey
-        ? (hiddenCustomAssetIdsKey.split(',') as CustomAssetId[])
+      profileState?.experienceMode !== 'simple' &&
+      visibilityKeys.hiddenCustomAssetIdsKey
+        ? (visibilityKeys.hiddenCustomAssetIdsKey.split(',') as CustomAssetId[])
         : []
-    customRefreshSignatureRef.current = `${profileId}:${visibleCustomAssetIdsKey}`
+    customRefreshSignatureRef.current = `${profileId}:${visibilityKeys.visibleCustomAssetIdsKey}`
 
-    let active = true
+    const isCurrent = (): boolean =>
+      !appDisposedRef.current &&
+      portfolioGenerationRef.current === generation &&
+      activeProfileIdRef.current === profileId &&
+      activeProfileBalanceChecksEnabledRef.current
+
     dispatch(setPortfolioRefreshing(true))
     void (async () => {
       try {
@@ -1083,18 +1165,21 @@ export default function App(): React.JSX.Element {
           refreshAssetPhase(visibleAssetIds, false, true),
           refreshCustomAssets(visibleCustomAssetIds)
         ])
-        if (!active) return
+        if (!isCurrent()) return
         dispatch(setPortfolioRefreshing(false))
         await refreshAssetPhase(visibleAssetIds, true, false)
-        if (!active) return
+        if (!isCurrent()) return
         await Promise.all([
           refreshAssetPhase(backgroundHiddenAssetIds, false, true),
           refreshCustomAssets(hiddenCustomAssetIds)
         ])
-        if (!active) return
+        if (!isCurrent()) return
         await refreshAssetPhase(backgroundHiddenAssetIds, true, false)
+        if (isCurrent()) {
+          startupRefreshCompletedProfileRef.current = profileId
+        }
       } catch (error) {
-        if (!active) return
+        if (!isCurrent()) return
         dispatch(
           setRuntimeError(
             error instanceof Error
@@ -1103,28 +1188,32 @@ export default function App(): React.JSX.Element {
           )
         )
       } finally {
-        if (active) dispatch(setPortfolioRefreshing(false))
+        if (
+          startupRefreshInFlightRef.current?.profileId === profileId &&
+          startupRefreshInFlightRef.current.generation === generation
+        ) {
+          startupRefreshInFlightRef.current = null
+        }
+        if (
+          !appDisposedRef.current &&
+          portfolioGenerationRef.current === generation
+        ) {
+          dispatch(setPortfolioRefreshing(false))
+        }
       }
     })()
-    return () => {
-      active = false
-    }
   }, [
     assetCatalogLoaded,
     assetCatalogProfileId,
     activeProfileBalanceChecksEnabled,
     cacheHydratedProfileId,
     dispatch,
-    hiddenBuiltInAssetIdsKey,
-    hiddenCustomAssetIdsKey,
     proxyStatus?.ready,
     profileState?.experienceMode,
     refreshAssetPhase,
     refreshCustomAssets,
     runtimeStatus?.profile?.id,
-    runtimeStatus?.unlocked,
-    visibleBuiltInAssetIdsKey,
-    visibleCustomAssetIdsKey
+    runtimeStatus?.unlocked
   ])
 
   useEffect(() => {
@@ -1283,7 +1372,10 @@ export default function App(): React.JSX.Element {
 
   const acceptProxy = useCallback(
     (status: ARXProxyStatus): void => {
-      if (status.ready) startupRefreshProfileRef.current = null
+      if (status.ready) {
+        startupRefreshCompletedProfileRef.current = null
+        startupRefreshInFlightRef.current = null
+      }
       setProxyStatus(status)
     },
     []
@@ -1324,6 +1416,7 @@ export default function App(): React.JSX.Element {
             />
             {selectedPrivateAsset && anonymousBalanceChecksEnabled ? (
               <PrivateAssetView
+                key={selectedPrivateAsset}
                 activeProfile={activeProfile}
                 asset={selectedPrivateAsset}
                 unlocked={Boolean(runtimeStatus?.unlocked)}
@@ -1337,6 +1430,7 @@ export default function App(): React.JSX.Element {
                   setActiveTab('swap')
                 }}
                 onTransactionFlowChange={setTransactionFlowActive}
+                onRuntimeStatusUpdated={acceptStatus}
                 activeProfile={activeProfile}
                 agentProfileVisible={isAgentProfileVisible(profileState)}
               />
@@ -1344,9 +1438,11 @@ export default function App(): React.JSX.Element {
           </>
         ) : activeTab === 'swap' ? (
           <SwapPage
+            key={runtimeStatus?.profile?.id ?? activeProfile}
             initialFromAssetOptionId={swapInitialFromAssetOptionId ?? undefined}
             onTransactionFlowChange={setTransactionFlowActive}
             onSwapExecution={acceptSwapExecution}
+            onRuntimeStatusUpdated={acceptStatus}
           />
         ) : null}
       </Workspace>
@@ -1384,7 +1480,16 @@ export default function App(): React.JSX.Element {
             const replacedWallet =
               securityAction === 'restore-wallet' ||
               securityAction === 'create-anonymous-public'
-            if (replacedWallet) dispatch(resetWalletPortfolio())
+            if (replacedWallet) {
+              portfolioGenerationRef.current += 1
+              clearScheduledRefreshState()
+              startupRefreshCompletedProfileRef.current = null
+              startupRefreshInFlightRef.current = null
+              customRefreshSignatureRef.current = ''
+              cachedPortfolioRef.current = null
+              deferredVisibilityRef.current = null
+              dispatch(resetWalletPortfolio())
+            }
             acceptStatus(status)
           }}
           onClose={() => setSecurityAction(null)}

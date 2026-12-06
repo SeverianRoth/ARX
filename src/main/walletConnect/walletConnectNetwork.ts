@@ -47,16 +47,40 @@ export function createProxyBoundWebSocket(
   return ProxyBoundWebSocket as unknown as typeof WebSocket
 }
 
+function extractFetchUrl(input: string | URL | Request): URL {
+  if (typeof input === 'string') return new URL(input)
+  if (input instanceof URL) return new URL(input.toString())
+  return new URL(input.url)
+}
+
+function isLoopbackHttpUrl(url: URL): boolean {
+  if (url.protocol !== 'http:') return false
+  const hostname = url.hostname.toLowerCase()
+  return (
+    hostname === '127.0.0.1' ||
+    hostname === 'localhost' ||
+    hostname === '::1' ||
+    hostname === '[::1]'
+  )
+}
+
 async function proxyBoundFetch(
   proxyService: ProxyService,
+  originalFetch: typeof fetch | undefined,
   input: string | URL | Request,
   init?: RequestInit
 ): Promise<Response> {
-  const request = new Request(input, init)
-  const url = new URL(request.url)
+  const url = extractFetchUrl(input)
+  if (isLoopbackHttpUrl(url)) {
+    if (!originalFetch) {
+      throw new Error('Loopback HTTP fetch transport is unavailable')
+    }
+    return originalFetch(input, init)
+  }
   if (url.protocol !== 'https:') {
     throw new Error('WalletConnect HTTP requests require HTTPS')
   }
+  const request = new Request(input, init)
   const method = request.method.toUpperCase()
   const body =
     method === 'GET' || method === 'HEAD'
@@ -92,6 +116,10 @@ export function installWalletConnectNetworkBoundary(
     globalThis,
     'WebSocket'
   )
+  const originalFetch =
+    typeof globalThis.fetch === 'function'
+      ? globalThis.fetch.bind(globalThis)
+      : undefined
   const ProxyBoundWebSocket = createProxyBoundWebSocket(() =>
     proxyService.getStatus()
   )
@@ -100,7 +128,7 @@ export function installWalletConnectNetworkBoundary(
     configurable: true,
     writable: true,
     value: (input: string | URL | Request, init?: RequestInit) =>
-      proxyBoundFetch(proxyService, input, init)
+      proxyBoundFetch(proxyService, originalFetch, input, init)
   })
   Object.defineProperty(globalThis, 'WebSocket', {
     configurable: true,

@@ -1299,7 +1299,7 @@ describe('existing adapter deterministic RPC behavior', () => {
     } as never)
     expect(prepared.intent.fee?.amountAtomic).toBe('2044780')
     expect(prepared.intent.warnings.join(' ')).toMatch(/Priority fee: 5000/u)
-    expect(prepared.intent.warnings.join(' ')).toMatch(/Compute-unit limit: 300000/u)
+    expect(prepared.intent.warnings.join(' ')).toMatch(/Compute-unit limit: 80000/u)
     const messagePrograms = Message.from(prepared.signing.payload)
       .programIds()
       .map((program) => program.toBase58())

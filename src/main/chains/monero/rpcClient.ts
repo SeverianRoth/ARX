@@ -156,44 +156,54 @@ export class MoneroRpcError extends Error {
 }
 
 /** Preserve every JSON integer as text; Monero serializes uint64 values as numbers. */
-function parseLosslessJson(value: string): unknown {
-  let output = ''
+const LOSSLESS_NUMBER_PATTERN =
+  /-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?/uy
+const EXACT_INTEGER_PATTERN = /^-?(?:0|[1-9][0-9]*)$/u
+
+export function parseLosslessJson(value: string): unknown {
+  const parts: string[] = []
+  let copyStart = 0
   let index = 0
-  let inString = false
-  let escaped = false
   while (index < value.length) {
     const character = value[index]
-    if (inString) {
-      output += character
-      if (escaped) escaped = false
-      else if (character === '\\') escaped = true
-      else if (character === '"') inString = false
-      index += 1
-      continue
-    }
     if (character === '"') {
-      inString = true
-      output += character
       index += 1
+      let escaped = false
+      while (index < value.length) {
+        const current = value[index]
+        if (escaped) escaped = false
+        else if (current === '\\') escaped = true
+        else if (current === '"') {
+          index += 1
+          break
+        }
+        index += 1
+      }
       continue
     }
     if (character === '-' || (character >= '0' && character <= '9')) {
-      const match = /^-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?/u.exec(
-        value.slice(index)
-      )
+      LOSSLESS_NUMBER_PATTERN.lastIndex = index
+      const match = LOSSLESS_NUMBER_PATTERN.exec(value)
       if (match) {
         const token = match[0]
-        output += /^-?(?:0|[1-9][0-9]*)$/u.test(token)
-          ? JSON.stringify(token)
-          : token
+        if (EXACT_INTEGER_PATTERN.test(token)) {
+          if (index > copyStart) parts.push(value.slice(copyStart, index))
+          parts.push(`"${token}"`)
+          copyStart = index + token.length
+        }
         index += token.length
         continue
       }
     }
-    output += character
     index += 1
   }
-  return JSON.parse(output) as unknown
+  if (copyStart === 0) {
+    return JSON.parse(value) as unknown
+  }
+  if (copyStart < value.length) {
+    parts.push(value.slice(copyStart))
+  }
+  return JSON.parse(parts.join('')) as unknown
 }
 
 /** Loopback-only JSON-RPC client with RFC 7616 Digest authentication. */

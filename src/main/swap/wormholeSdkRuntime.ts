@@ -150,12 +150,16 @@ async function createWormholeSdkRuntime(
 export function getWormholeSdkRuntime(
   transport: NetworkTransport
 ): Promise<Wormhole<'Mainnet'>> {
-  let runtime = wormholeRuntimes.get(transport)
-  if (!runtime) {
-    runtime = createWormholeSdkRuntime(transport)
-    wormholeRuntimes.set(transport, runtime)
-  }
-  return runtime
+  const cached = wormholeRuntimes.get(transport)
+  if (cached) return cached
+  const created = createWormholeSdkRuntime(transport).catch((error: unknown) => {
+    if (wormholeRuntimes.get(transport) === created) {
+      wormholeRuntimes.delete(transport)
+    }
+    throw error
+  })
+  wormholeRuntimes.set(transport, created)
+  return created
 }
 
 function tokenId(asset: WormholeAutomaticAsset): TokenId {

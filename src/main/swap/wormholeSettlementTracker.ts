@@ -137,31 +137,39 @@ export class WormholeSettlementTracker {
         status.chainId === toChainId(sourceAsset.chain)
     )
     if (!matching) return initial
-    if (
-      matching.status === 'failed' ||
-      matching.status === 'unsupported' ||
-      matching.status === 'underpaid' ||
-      matching.status === 'aborted'
-    ) {
-      const failed: UnifiedCrossChainSwapOperation = {
-        ...initial,
-        status: 'failed',
-        statusMessage:
-          `Wormhole automatic delivery reported ${matching.status}; ` +
-          'the source bridge commitment remains independently recoverable by the protocol',
-        updatedAt: new Date().toISOString(),
-        completedAt: new Date().toISOString()
-      }
-      await this.persist(failed)
-      return failed
-    }
     const destinationTransaction = matching.txs?.find(
       (transaction) =>
         transaction.chainId === toChainId(destinationAsset.chain) &&
         transaction.txHash.toLowerCase() !==
           initial.sourceTransaction.txHash.toLowerCase()
     )
-    if (!destinationTransaction) return initial
+    if (!destinationTransaction) {
+      if (
+        matching.status === 'failed' ||
+        matching.status === 'unsupported' ||
+        matching.status === 'underpaid' ||
+        matching.status === 'aborted'
+      ) {
+        // Source funds are already locked/burned on-chain and remain
+        // redeemable via VAA/CCTP manual recovery or a later relay retry.
+        // Keep the operation non-terminal ('settling') so recovery polling
+        // detects completion if redeemed later instead of stranding funds.
+        const recoverableMessage =
+          `Wormhole automatic delivery reported ${matching.status}; ` +
+          'source funds remain locked/burned on-chain and redeemable via protocol recovery'
+        if (initial.statusMessage !== recoverableMessage) {
+          const recoverable: UnifiedCrossChainSwapOperation = {
+            ...initial,
+            status: 'settling',
+            statusMessage: recoverableMessage,
+            updatedAt: new Date().toISOString()
+          }
+          await this.persist(recoverable)
+          return recoverable
+        }
+      }
+      return initial
+    }
     const amount = await this.#verifyDestination(
       initial,
       destinationAsset,

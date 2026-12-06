@@ -214,39 +214,56 @@ function baseAddressOrOriginal(address: string | undefined): string | undefined 
   }
 }
 
-function historyAssetId(record: HorizonPaymentRecord): string {
-  if (!record.asset_type || record.asset_type === 'native') {
+function historyAssetId(
+  record: HorizonPaymentRecord,
+  useSourceAsset = false
+): string {
+  const assetType = useSourceAsset
+    ? record.source_asset_type
+    : record.asset_type
+  const assetCode = useSourceAsset
+    ? record.source_asset_code
+    : record.asset_code
+  const assetIssuer = useSourceAsset
+    ? record.source_asset_issuer
+    : record.asset_issuer
+  if (!assetType || assetType === 'native') {
     return STELLAR_NATIVE_ASSET_ID
   }
   return stellarAssetIdFromHorizon({
-    asset_type: record.asset_type,
-    asset_code: record.asset_code,
-    asset_issuer: record.asset_issuer
+    asset_type: assetType,
+    asset_code: assetCode,
+    asset_issuer: assetIssuer
   })
-}
-
-function paymentAmountAtomic(record: HorizonPaymentRecord): string | undefined {
-  const amount = record.amount ?? record.starting_balance
-  return amount === undefined
-    ? undefined
-    : stellarDecimalToAtomic(amount, 'History amount').toString()
 }
 
 function mapHistoryRecord(
   record: HorizonPaymentRecord,
   accountAddress: string
 ): ChainHistoryItem | undefined {
-  if (record.type !== 'payment' && record.type !== 'create_account') return undefined
-  const amountAtomic = paymentAmountAtomic(record)
-  if (amountAtomic === undefined) return undefined
+  const isPathPayment =
+    record.type === 'path_payment_strict_send' ||
+    record.type === 'path_payment_strict_receive'
+  if (
+    record.type !== 'payment' &&
+    record.type !== 'create_account' &&
+    record.type !== 'account_merge' &&
+    !isPathPayment
+  ) {
+    return undefined
+  }
   const source =
     record.type === 'create_account'
-      ? record.funder
-      : record.from_muxed ?? record.from
+      ? record.funder_muxed ?? record.funder
+      : record.type === 'account_merge'
+        ? record.account_muxed ?? record.account
+        : record.from_muxed ?? record.from
   const destination =
     record.type === 'create_account'
-      ? record.account
-      : record.to_muxed ?? record.to
+      ? record.account_muxed ?? record.account
+      : record.type === 'account_merge'
+        ? record.into_muxed ?? record.into
+        : record.to_muxed ?? record.to
   const sourceBase = baseAddressOrOriginal(source)
   const destinationBase = baseAddressOrOriginal(destination)
   if (sourceBase !== accountAddress && destinationBase !== accountAddress) {
@@ -261,6 +278,21 @@ function mapHistoryRecord(
       : destinationBase === accountAddress
         ? 'received'
         : 'sent'
+  const useSourceAsset =
+    isPathPayment &&
+    direction === 'sent' &&
+    record.source_amount !== undefined
+  const rawAmount =
+    record.type === 'account_merge'
+      ? record.amount ?? '0'
+      : useSourceAsset
+        ? record.source_amount
+        : record.amount ?? record.starting_balance
+  if (rawAmount === undefined) return undefined
+  const amountAtomic = stellarDecimalToAtomic(
+    rawAmount,
+    'History amount'
+  ).toString()
   const counterparty = direction === 'received' ? source : destination
   const transactionId = requiredString(
     record.transaction_hash,
@@ -277,7 +309,10 @@ function mapHistoryRecord(
     transactionId,
     status: record.transaction_successful === false ? 'failed' : 'confirmed',
     direction,
-    assetId: historyAssetId(record),
+    assetId:
+      record.type === 'account_merge'
+        ? STELLAR_NATIVE_ASSET_ID
+        : historyAssetId(record, useSourceAsset),
     amountAtomic,
     counterparty,
     timestamp: record.created_at,
@@ -594,6 +629,15 @@ class BoundStellarAdapter implements StellarAdapter {
       : undefined
     const balances: ChainBalance[] = []
     for (const item of account.balances) {
+      if (
+        item.asset_type !== 'native' &&
+        item.asset_type !== 'credit_alphanum4' &&
+        item.asset_type !== 'credit_alphanum12'
+      ) {
+        // Non-native, non-credit entries (e.g. AMM liquidity_pool_shares) are
+        // not wallet asset balances and must not fail balance refreshes.
+        continue
+      }
       const asset = parseStellarAssetId(stellarAssetIdFromHorizon(item))
       if (filters && !filters.has(asset.id)) continue
       balances.push({

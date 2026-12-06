@@ -14,7 +14,21 @@ const PACKAGING_STRIPPED_METADATA_BASENAMES = new Set([
   '.DS_Store',
   '.gitkeep'
 ])
+const PACKAGING_STRIPPED_NODE_MODULE_SUFFIXES = [
+  '.map',
+  '.d.ts',
+  '.d.mts',
+  '.d.cts'
+]
 let strippedMetadataFiles = 0
+
+function shouldStripRailgunNodeModuleFile(relativePath, name) {
+  if (PACKAGING_STRIPPED_METADATA_BASENAMES.has(name)) return true
+  if (!relativePath.startsWith('node_modules/')) return false
+  return PACKAGING_STRIPPED_NODE_MODULE_SUFFIXES.some((suffix) =>
+    name.endsWith(suffix)
+  )
+}
 
 await applyRailgunRuntimePatches()
 
@@ -44,7 +58,7 @@ async function collectFiles(directory, relativeDirectory = '') {
     }
     if (
       entry.isFile() &&
-      PACKAGING_STRIPPED_METADATA_BASENAMES.has(entry.name)
+      shouldStripRailgunNodeModuleFile(relativePath, entry.name)
     ) {
       await unlink(absolutePath)
       strippedMetadataFiles += 1

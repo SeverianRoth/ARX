@@ -596,7 +596,25 @@ export class ThorMayaNativeAdapter
         )
       }
     }
-    const state = await this.#planningState(source.address)
+    const [state, balanceSnapshot] = await Promise.all([
+      this.#planningState(source.address),
+      this.refreshBalances({
+        networkId: this.#config.networkId,
+        account: source,
+        assets: [this.#config.nativeAssetId]
+      })
+    ])
+    const nativeBalance = BigInt(
+      balanceSnapshot.balances.find(
+        (entry) => entry.assetId === this.#config.nativeAssetId
+      )?.amountAtomic ?? '0'
+    )
+    if (nativeBalance < amount + state.nativeFeeAtomic) {
+      throw new ChainAdapterError(
+        'insufficient_balance',
+        `Insufficient ${this.#config.symbol} balance to cover the amount and network fee`
+      )
+    }
     const gasLimit = BigInt(
       transactionKind === 'deposit'
         ? this.#config.depositGasLimit
@@ -702,63 +720,86 @@ export class ThorMayaNativeAdapter
         'The native Cosmos transaction hash changed before broadcast'
       )
     }
-    const url = endpoint(
-      this.#config.balanceEndpoints[0],
-      '/cosmos/tx/v1beta1/txs'
+    let lastNetworkError: unknown = new ChainAdapterError(
+      'network_unavailable',
+      `${this.#config.displayName} broadcast endpoint is unavailable`
     )
-    const response = await this.#context.transport.fetch('broadcast', url, {
-      method: 'POST',
-      headers: {
-        accept: 'application/json',
-        'content-type': 'application/json'
-      },
-      body: JSON.stringify({
-        tx_bytes: Buffer.from(transaction.signed.encoded).toString('base64'),
-        mode: 'BROADCAST_MODE_SYNC'
-      }),
-      redirect: 'error',
-      credentials: 'omit',
-      signal: AbortSignal.timeout(20_000)
-    })
-    const body = await boundedJson(
-      response,
-      this.#config,
-      'broadcast response'
-    )
-    if (!response.ok) {
-      throw new ChainAdapterError(
-        'broadcast_rejected',
-        `${this.#config.displayName} node rejected the signed transaction`,
-        { diagnostic: `HTTP ${response.status}` }
+    for (const base of this.#config.balanceEndpoints) {
+      const url = endpoint(base, '/cosmos/tx/v1beta1/txs')
+      let response: Response
+      try {
+        response = await this.#context.transport.fetch('broadcast', url, {
+          method: 'POST',
+          headers: {
+            accept: 'application/json',
+            'content-type': 'application/json'
+          },
+          body: JSON.stringify({
+            tx_bytes: Buffer.from(transaction.signed.encoded).toString('base64'),
+            mode: 'BROADCAST_MODE_SYNC'
+          }),
+          redirect: 'error',
+          credentials: 'omit',
+          signal: AbortSignal.timeout(20_000)
+        })
+      } catch (error) {
+        lastNetworkError = error
+        continue
+      }
+      if (response.status >= 500 || response.status === 429) {
+        lastNetworkError = new ChainAdapterError(
+          'network_unavailable',
+          `${this.#config.displayName} broadcast node returned HTTP ${response.status}`
+        )
+        continue
+      }
+      const body = await boundedJson(
+        response,
+        this.#config,
+        'broadcast response'
       )
+      if (!response.ok) {
+        throw new ChainAdapterError(
+          'broadcast_rejected',
+          `${this.#config.displayName} node rejected the signed transaction`,
+          { diagnostic: `HTTP ${response.status}` }
+        )
+      }
+      const root = object(body, 'broadcast response')
+      const txResponse = object(root.tx_response, 'transaction response')
+      const code = exactUnsignedValue(txResponse.code ?? 0, 'broadcast code')
+      const returnedHash = txResponse.txhash
+      if (
+        code !== 0n ||
+        typeof returnedHash !== 'string' ||
+        returnedHash.toUpperCase() !== verified.transactionId
+      ) {
+        const rawLog =
+          typeof txResponse.raw_log === 'string'
+            ? txResponse.raw_log.replaceAll(/\s+/gu, ' ').slice(0, 300)
+            : ''
+        throw new ChainAdapterError(
+          code === 0n ? 'verification_failed' : 'broadcast_rejected',
+          code === 0n
+            ? `${this.#config.displayName} returned another transaction hash`
+            : `${this.#config.displayName} rejected the signed transaction`,
+          { diagnostic: rawLog || `Cosmos code ${code}` }
+        )
+      }
+      return {
+        transactionId: verified.transactionId,
+        acceptedAt: new Date(this.#context.now()).toISOString(),
+        endpointClass: 'broadcast',
+        metadata: { mode: 'BROADCAST_MODE_SYNC', endpoint: url.host }
+      }
     }
-    const root = object(body, 'broadcast response')
-    const txResponse = object(root.tx_response, 'transaction response')
-    const code = exactUnsignedValue(txResponse.code ?? 0, 'broadcast code')
-    const returnedHash = txResponse.txhash
-    if (
-      code !== 0n ||
-      typeof returnedHash !== 'string' ||
-      returnedHash.toUpperCase() !== verified.transactionId
-    ) {
-      const rawLog =
-        typeof txResponse.raw_log === 'string'
-          ? txResponse.raw_log.replaceAll(/\s+/gu, ' ').slice(0, 300)
-          : ''
-      throw new ChainAdapterError(
-        code === 0n ? 'verification_failed' : 'broadcast_rejected',
-        code === 0n
-          ? `${this.#config.displayName} returned another transaction hash`
-          : `${this.#config.displayName} rejected the signed transaction`,
-        { diagnostic: rawLog || `Cosmos code ${code}` }
-      )
-    }
-    return {
-      transactionId: verified.transactionId,
-      acceptedAt: new Date(this.#context.now()).toISOString(),
-      endpointClass: 'broadcast',
-      metadata: { mode: 'BROADCAST_MODE_SYNC', endpoint: url.host }
-    }
+    throw lastNetworkError instanceof ChainAdapterError
+      ? lastNetworkError
+      : new ChainAdapterError(
+          'network_unavailable',
+          `${this.#config.displayName} broadcast endpoints are unavailable`,
+          { cause: lastNetworkError }
+        )
   }
 
   async #planningState(address: string): Promise<NativePlanningState> {
@@ -851,16 +892,27 @@ export class ThorMayaNativeAdapter
       available.some(
         (state) =>
           state.protocolChainId !== this.#config.protocolChainId ||
-          state.accountNumber !== available[0].accountNumber ||
-          state.sequence !== available[0].sequence ||
-          state.nativeFeeAtomic !== available[0].nativeFeeAtomic
+          state.accountNumber !== available[0].accountNumber
       )
     ) {
       throw new ChainAdapterError(
         'verification_failed',
-        `${this.#config.displayName} nodes disagree on chain, account sequence, or native fee`
+        `${this.#config.displayName} nodes disagree on chain or account identity`
       )
     }
-    return available[0]
+    // Tolerate 1-block sequence/fee lag between public endpoints by taking the
+    // highest observed account sequence and conservative maximum native fee.
+    const latest = available.reduce((best, current) =>
+      current.sequence > best.sequence ? current : best
+    )
+    const conservativeNativeFeeAtomic = available.reduce(
+      (maxFee, current) =>
+        current.nativeFeeAtomic > maxFee ? current.nativeFeeAtomic : maxFee,
+      latest.nativeFeeAtomic
+    )
+    return {
+      ...latest,
+      nativeFeeAtomic: conservativeNativeFeeAtomic
+    }
   }
 }
